@@ -32,9 +32,11 @@ or run the test binary directly (Catch2 flags such as test-name filters and
 ## Run
 
 The project is currently at milestone M0 (architecture and foundations): a
-header-only simulation core under `include/barricade/core/` plus its test
-suite. There is no game executable yet — the test binary above is the only
-runnable artefact. Later milestones add the simulation runtime.
+simulation core under `include/barricade/core/` (ids, time, geometry, the
+entt-backed entity registry) and the world-state layer under
+`include/barricade/world/`, with implementations in `src/`. There is no game
+executable yet — the test binary above is the only runnable artefact. Later
+milestones add the simulation runtime.
 
 ## API documentation
 
@@ -65,9 +67,13 @@ The generated output lands in `docs/html/`; open `index.html` to browse.
 ## Project layout
 
 ```
-include/barricade/core/   # core simulation types (header-only)
+include/barricade/core/   # core simulation types and entity registry
+include/barricade/world/  # WorldState: authoritative simulation state
+src/                      # implementations (entity registry, world state)
 tests/                    # unit tests (Catch2)
 docs/types/               # type reference documentation
+docs/systems/             # high-level system documentation
 docs/proposals/           # implementation proposals
 third_party/catch2/       # vendored test framework
+third_party/entt/         # vendored ECS library (v4.0.0)
 ```

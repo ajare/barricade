@@ -21,7 +21,8 @@ entity identity.
 The registry is **identity only** — no components, payloads or type tags.
 State-owning systems attach entt components through the documented
 `enttRegistry()` seam (guardrail: identity operations never route through
-it; systems receive the registry via `WorldState`, SIM-003).
+it; systems receive the registry via `WorldState`, SIM-003 — see
+[world-state.md](world-state.md)).
 
 ## ID scheme and the SIM-001 bridge
 

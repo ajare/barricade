@@ -2,6 +2,7 @@ add_executable(barricade_tests
   test_main.cpp
   test_core_types.cpp
   test_entity_registry.cpp
+  test_world_state.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE

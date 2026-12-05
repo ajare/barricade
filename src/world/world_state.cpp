@@ -1,0 +1,44 @@
+// SIM-003: WorldState implementation. See world_state.hpp for the
+// ownership model and access contract.
+
+#include "barricade/world/world_state.hpp"
+
+#include <limits>
+
+namespace barricade {
+
+WorldState::WorldState() = default;
+
+EntityRegistry &WorldState::entities() noexcept { return entities_; }
+
+const EntityRegistry &WorldState::entities() const noexcept {
+  return entities_;
+}
+
+Environment &WorldState::environment() noexcept { return environment_; }
+
+const Environment &WorldState::environment() const noexcept {
+  return environment_;
+}
+
+SimTimePoint WorldState::now() const noexcept { return now_; }
+
+Status WorldState::advance(SimDuration delta) {
+  if (delta.count() < 0) {
+    // Time never runs backwards; reject and leave state untouched.
+    return Status::kFailure;
+  }
+  // Overflow guard: reject a delta that would push now() past the duration
+  // range instead of invoking signed-overflow UB. Practically unreachable
+  // (~292 billion years of sim seconds) but keeps the "time only moves
+  // forward" guarantee sanitizer-clean for every input.
+  const auto maxCount = std::numeric_limits<SimDuration::rep>::max();
+  const auto elapsed = (now_ - SimTimePoint{}).count();
+  if (delta.count() > maxCount - elapsed) {
+    return Status::kFailure;
+  }
+  now_ += delta; // zero delta is a kOk no-op
+  return Status::kOk;
+}
+
+} // namespace barricade

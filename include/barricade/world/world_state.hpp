@@ -1,0 +1,116 @@
+#pragma once
+
+/// \file
+/// \brief WorldState: the root container for authoritative simulation state
+/// (SIM-003).
+///
+/// \par What this is
+/// \c WorldState is the single authoritative owner of simulation state. It
+/// is the root container every system reaches state through: entity
+/// identity, environment data and simulation time all live inside it, and
+/// nothing else in the library holds a second copy or a global reference.
+///
+/// \par Ownership
+/// One owner per state category, each held **by value** inside the world:
+/// - entity identity (characters, threats, world objects) ->
+///   \c EntityRegistry (SIM-002);
+/// - entity component state -> entt storages on registry entities, reached
+///   through the \c EntityRegistry::enttRegistry() seam;
+/// - environment (rooms, doors, connectivity) -> \c Environment (explicit
+///   data structures, never entities — the SIM-002 scope rule);
+/// - simulation time -> the world's own \c SimTimePoint.
+///
+/// \par Access contract
+/// Systems receive state, they never own it: an entry point takes
+/// \c WorldState& (or \c const WorldState& for read-only phases) as a
+/// parameter. There are no global or singleton state holders. Reads go
+/// through const accessors; writes go through the owning category's
+/// accessor. Who invokes systems, and in what order, belongs to the
+/// scheduler (SIM-004) — not to this class.
+///
+/// \par Time
+/// The world starts at the epoch and only moves forward, via \c advance().
+/// In production the sole advancer will be the SIM-004 scheduler; tests
+/// advance directly.
+///
+/// \par Layering and independence
+/// The \c world layer depends only on \c core (ids, time, status, registry);
+/// nothing in \c core depends on \c world, so the dependency graph is
+/// acyclic. The world layer contains no UI, rendering, input or asset types.
+
+#include "barricade/core/entity_registry.hpp"
+#include "barricade/core/status.hpp"
+#include "barricade/core/time.hpp"
+
+namespace barricade {
+
+/// \brief Ownership boundary for environment data (rooms, doors,
+/// connectivity).
+///
+/// Deliberately empty in SIM-003: its purpose is to pin the ownership
+/// decision — environment data has exactly one owner, and it lives here.
+/// SIM-008 (room definitions) and SIM-009 (doors and environment-side
+/// object data) add members to this class; they never introduce a second
+/// environment owner.
+///
+/// Per the SIM-002 scope rule, rooms and doors are explicit data
+/// structures, not entities: they never touch \c EntityRegistry or entt.
+/// World-object *entity instances* (characters, threats, objects that are
+/// entities) remain registry-backed — \c Environment holds no parallel
+/// object store.
+class Environment {
+};
+
+/// \brief Root container for authoritative simulation state.
+///
+/// Non-copyable and non-movable: entity tokens, observer registrations and
+/// component references are only meaningful within one world instance.
+/// Default construction yields an empty world at simulation epoch — the
+/// programmatic entry point for test worlds (SIM-007 builds harness
+/// fixtures on top of this).
+class WorldState {
+public:
+  /// \brief Construct an empty world: no entities, time at epoch.
+  WorldState();
+
+  WorldState(const WorldState &) = delete;
+  WorldState &operator=(const WorldState &) = delete;
+  WorldState(WorldState &&) = delete;
+  WorldState &operator=(WorldState &&) = delete;
+
+  /// \brief The world's entity registry (identity authority).
+  ///
+  /// All entity creation, destruction and lookup goes through this; it is
+  /// the same registry SIM-002 defines, not a wrapper around it. Component
+  /// state is attached via its \c enttRegistry() seam.
+  EntityRegistry &entities() noexcept;
+  const EntityRegistry &entities() const noexcept;
+
+  /// \brief The world's environment data (rooms, doors, connectivity).
+  ///
+  /// Currently an empty ownership boundary; SIM-008/SIM-009 extend it.
+  Environment &environment() noexcept;
+  const Environment &environment() const noexcept;
+
+  /// \brief The current simulation time.
+  ///
+  /// Starts at the epoch; moves only via \c advance().
+  SimTimePoint now() const noexcept;
+
+  /// \brief Advance simulation time by \c delta.
+  ///
+  /// \return \c Status::kOk and \c now() increased for positive deltas;
+  /// \c kOk with no change for a zero delta; \c Status::kFailure with no
+  /// state change for a negative delta — simulation time never runs
+  /// backwards — or for a delta that would push \c now() past the
+  /// duration range (overflow guard; practically unreachable, but keeps
+  /// the forward-only guarantee defined for every input).
+  Status advance(SimDuration delta);
+
+private:
+  EntityRegistry entities_;
+  Environment environment_;
+  SimTimePoint now_{}; ///< Current simulation time; epoch on construction.
+};
+
+} // namespace barricade
