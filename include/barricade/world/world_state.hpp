@@ -30,8 +30,8 @@
 ///
 /// \par Time
 /// The world starts at the epoch and only moves forward, via \c advance().
-/// In production the sole advancer will be the SIM-004 scheduler; tests
-/// advance directly.
+/// In production the sole advancer is the SIM-004 scheduler (by
+/// convention); tests advance directly.
 ///
 /// \par Layering and independence
 /// The \c world layer depends only on \c core (ids, time, status, registry);

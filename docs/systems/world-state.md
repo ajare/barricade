@@ -45,8 +45,8 @@ Two consequences of the SIM-002 scope rule shape this table:
 - Component state is attached and read through the existing SIM-002 seam:
   `world.entities().enttRegistry()`. `WorldState` adds no second seam.
 - Who invokes systems, and in what order, is the scheduler's business
-  (SIM-004). SIM-003 only guarantees the state is reachable and unambiguously
-  owned.
+  (SIM-004 — see [scheduler.md](scheduler.md)). SIM-003 only guarantees the
+  state is reachable and unambiguously owned.
 
 ## Time
 
@@ -55,7 +55,8 @@ positive deltas advance time, zero is a no-op, negative deltas are rejected
 (`kFailure`, no change) — simulation time never runs backwards. (A delta
 so large it would overflow the duration range is rejected the same way;
 practically unreachable, but the guarantee holds for every input.) In
-production the sole advancer will be the SIM-004 scheduler; tests advance
+production the sole advancer is the SIM-004 scheduler (by convention —
+see [scheduler.md](scheduler.md)); tests advance
 the world directly, which is also how test worlds get built: construct an
 empty `WorldState`, populate it through `entities()`, advance it, inspect it.
 No renderer or external I/O is involved.
@@ -77,5 +78,6 @@ No renderer or external I/O is involved.
 - Ticket: [#3 — SIM-003](https://github.com/ajare/barricade/issues/3)
 - Proposal: `docs/proposals/sim-003-world-state.md`
 - Tests: `tests/test_world_state.cpp`
-- Related: [entity-system.md](entity-system.md) (SIM-002),
+- Related: [scheduler.md](scheduler.md) (SIM-004),
+  [entity-system.md](entity-system.md) (SIM-002),
   [core-types.md](../types/core-types.md) (SIM-001)

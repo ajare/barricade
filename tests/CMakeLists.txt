@@ -3,6 +3,7 @@ add_executable(barricade_tests
   test_core_types.cpp
   test_entity_registry.cpp
   test_world_state.cpp
+  test_scheduler.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE
