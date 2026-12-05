@@ -21,6 +21,7 @@ One owner per state category, each held **by value** inside the world:
 | Entity identity (characters, threats, world objects) | `EntityRegistry` (SIM-002) |
 | Entity component state (position, health, …) | entt storages on registry entities, via the `enttRegistry()` seam |
 | Environment (rooms, doors, connectivity) | `Environment` |
+| Typed events (the queue and the subscription table) | `EventBus` (SIM-005) |
 | Simulation time | the world's own `SimTimePoint` |
 
 Two consequences of the SIM-002 scope rule shape this table:
@@ -40,7 +41,7 @@ Two consequences of the SIM-002 scope rule shape this table:
   read-only phase — **as a parameter**. Systems are stateless or own only
   their own scratch data.
 - Reads go through the const accessors; writes go through the owning
-  category's accessor (`entities()`, `advance()`). There is no
+  category's accessor (`entities()`, `events()`, `advance()`). There is no
   "mutate anything" handle.
 - Component state is attached and read through the existing SIM-002 seam:
   `world.entities().enttRegistry()`. `WorldState` adds no second seam.
@@ -79,5 +80,6 @@ No renderer or external I/O is involved.
 - Proposal: `docs/proposals/sim-003-world-state.md`
 - Tests: `tests/test_world_state.cpp`
 - Related: [scheduler.md](scheduler.md) (SIM-004),
+  [event-system.md](event-system.md) (SIM-005),
   [entity-system.md](entity-system.md) (SIM-002),
   [core-types.md](../types/core-types.md) (SIM-001)

@@ -7,7 +7,13 @@
 
 namespace barricade {
 
-WorldState::WorldState() = default;
+WorldState::WorldState() : bridge_(events_) {
+  // SIM-005: wire the registry lifecycle seam to this world's event bus,
+  // so create()/destroy() automatically enqueue EntityCreated /
+  // EntityDestroyed. Publishing only enqueues, so this is safe even if
+  // lifecycle operations happen during event resolution.
+  entities_.addObserver(bridge_);
+}
 
 EntityRegistry &WorldState::entities() noexcept { return entities_; }
 
@@ -20,6 +26,10 @@ Environment &WorldState::environment() noexcept { return environment_; }
 const Environment &WorldState::environment() const noexcept {
   return environment_;
 }
+
+EventBus &WorldState::events() noexcept { return events_; }
+
+const EventBus &WorldState::events() const noexcept { return events_; }
 
 SimTimePoint WorldState::now() const noexcept { return now_; }
 

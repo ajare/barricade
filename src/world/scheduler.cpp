@@ -82,8 +82,13 @@ Status Scheduler::step(WorldState &world) {
     systems_[i](world);
   }
 
-  // Phase 5: event resolution — deliberately empty in SIM-004; the
-  // extension point for SIM-005 (event system) to resolve queued events.
+  // Phase 5: event resolution (SIM-005). Deliver everything queued during
+  // phases 1-4 (plus anything left over from earlier failed steps). The
+  // bus detaches its queue first, so events published by handlers during
+  // this drain are resolved in the NEXT step's phase 5 — the recursion
+  // guard, extending the anti-cascade rule above to events.
+  world.events().resolve(world);
+
   return Status::kOk;
 }
 

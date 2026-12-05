@@ -4,6 +4,7 @@ add_executable(barricade_tests
   test_entity_registry.cpp
   test_world_state.cpp
   test_scheduler.cpp
+  test_event_bus.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE

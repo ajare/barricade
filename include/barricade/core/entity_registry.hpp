@@ -70,7 +70,9 @@ namespace barricade {
 ///
 /// Callbacks are synchronous and fire inside \c EntityRegistry::create /
 /// \c destroy, after the underlying state change. The registry does not
-/// queue; SIM-005's event system may implement an observer that enqueues.
+/// queue; SIM-005 realises the enqueuing option: \c WorldState registers
+/// an internal bridge observer that turns creations and destructions into
+/// \c EntityCreated/\c EntityDestroyed events on the world's event bus.
 /// Observers must not destroy entities from within their callbacks (the
 /// notification list is snapshotted, but re-entrant identity mutation is
 /// undefined behaviour territory).

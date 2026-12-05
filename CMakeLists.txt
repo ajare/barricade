@@ -24,6 +24,7 @@ add_library(barricade_core STATIC
   src/core/entity_registry.cpp
   src/world/world_state.cpp
   src/world/scheduler.cpp
+  src/world/event_bus.cpp
 )
 target_include_directories(barricade_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(barricade_core PUBLIC entt)

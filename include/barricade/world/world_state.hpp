@@ -18,6 +18,8 @@
 ///   through the \c EntityRegistry::enttRegistry() seam;
 /// - environment (rooms, doors, connectivity) -> \c Environment (explicit
 ///   data structures, never entities — the SIM-002 scope rule);
+/// - typed events (the queue and the subscription table) -> \c EventBus
+///   (SIM-005);
 /// - simulation time -> the world's own \c SimTimePoint.
 ///
 /// \par Access contract
@@ -41,6 +43,8 @@
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/core/status.hpp"
 #include "barricade/core/time.hpp"
+
+#include "barricade/world/event_bus.hpp"
 
 namespace barricade {
 
@@ -92,6 +96,13 @@ public:
   Environment &environment() noexcept;
   const Environment &environment() const noexcept;
 
+  /// \brief The world's typed event bus (SIM-005).
+  ///
+  /// Systems publish and subscribe here; the scheduler's phase 5 calls
+  /// \c resolve() once per step. One bus per world.
+  EventBus &events() noexcept;
+  const EventBus &events() const noexcept;
+
   /// \brief The current simulation time.
   ///
   /// Starts at the epoch; moves only via \c advance().
@@ -108,8 +119,36 @@ public:
   Status advance(SimDuration delta);
 
 private:
+  /// \brief Internal bridge: registry lifecycle notifications -> events.
+  ///
+  /// Registered on the world's \c EntityRegistry in the constructor, so
+  /// \c entities().create()/destroy() automatically enqueue
+  /// \c EntityCreated/\c EntityDestroyed into the same world's bus — the
+  /// option SIM-002's observer seam anticipated. Publishing only enqueues
+  /// (never dispatches), so firing the bridge from inside create/destroy
+  /// — even nested inside a handler — is safe. The bridge holds no state
+  /// of its own and is destroyed with the world; the registry's observer
+  /// list is never consulted again during destruction.
+  class LifecycleBridge final : public EntityLifecycleObserver {
+  public:
+    explicit LifecycleBridge(EventBus &bus) noexcept : bus_(bus) {}
+
+    void onEntityCreated(EntityId id) override {
+      bus_.publish(EntityCreated{id});
+    }
+    void onEntityDestroyed(EntityId id) override {
+      bus_.publish(EntityDestroyed{id});
+    }
+
+  private:
+    EventBus &bus_; ///< The world's bus; outlives the bridge (declaration
+                    ///< order), valid for the world's whole lifetime.
+  };
+
   EntityRegistry entities_;
   Environment environment_;
+  EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
+  LifecycleBridge bridge_; ///< Registered on entities_ in the constructor.
   SimTimePoint now_{}; ///< Current simulation time; epoch on construction.
 };
 

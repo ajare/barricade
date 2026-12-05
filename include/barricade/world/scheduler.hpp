@@ -31,13 +31,16 @@
 ///    in (due time, insertion order), then is discarded (one-shot).
 /// 4. **System update** — every registered system runs, in registration
 ///    order.
-/// 5. **Event resolution** — no-op extension point. SIM-005 (event system)
-///    fills this with queued typed-event resolution.
+/// 5. **Event resolution** — deliver every queued typed event to its
+///    subscribers via \c EventBus::resolve() (SIM-005). Events published
+///    during phases 1–4 (and anything left over from a previously failed
+///    step) resolve here; events published *during* this phase resolve in
+///    the next step (the recursion guard).
 ///
-/// Phases 1 and 5 are deliberately empty in SIM-004: the ticket requires
-/// the phases to be *defined*, and defining them as ordered, documented
-/// slots is the deliverable. Snapshot and event machinery would be
-/// speculative until SIM-065/SIM-005 land.
+/// Phase 1 is deliberately empty: the ticket required the phases to be
+/// *defined*, and defining them as ordered, documented slots is the
+/// deliverable. Snapshot machinery would be speculative until SIM-065
+/// lands. Phase 5 was filled by SIM-005 (event system).
 ///
 /// \par Ordering rules (explicit and testable)
 /// - Systems run every step in registration order. No priorities, no
@@ -52,12 +55,18 @@
 ///   cascades inside one step. The same rule applies to systems added
 ///   during a step: they start running on the next step.
 ///
-/// \par Scheduled tasks vs SIM-005 events
+/// \par Scheduled tasks vs events (two orthogonal mechanisms)
 /// "Scheduled events" in this ticket means **time-based one-shot work**: a
-/// callback with a due time. Typed event publication/subscription
-/// (\c EntityCreated, \c ThreatDetected, …) is SIM-005's event system;
-/// SIM-004 only provides the timer mechanism and the lifecycle phase where
-/// queued events will be resolved. The two must not be conflated.
+/// callback with a due time, owned by the code that scheduled it, always
+/// run. Typed event publication/subscription (\c EntityCreated,
+/// \c ThreatDetected, …) is the SIM-005 \c EventBus: a notification
+/// carrying data, published by one system and delivered by type to
+/// subscribers it never references. The practical test: *"at time T, do
+/// this"* → scheduled task; *"X happened and several systems might care"*
+/// → event. The two compose freely — a task may publish events, and the
+/// scheduler merely hosts the resolution point (phase 5) where the bus
+/// delivers them. The full discussion lives in \c event_bus.hpp and
+/// docs/systems/event-system.md; the two must not be conflated.
 ///
 /// \par Deliberate limits
 /// No task cancellation or handles (a scheduled task always runs); no
@@ -134,8 +143,8 @@ public:
   /// \brief Run one fixed simulation step.
   ///
   /// Phases, in order: snapshot preparation (no-op), time advancement,
-  /// due scheduled tasks, system updates, event resolution (no-op). See
-  /// the file-level documentation.
+  /// due scheduled tasks, system updates, event resolution (bus drain).
+  /// See the file-level documentation.
   ///
   /// \return \c Status::kOk on a completed step; \c Status::kFailure with
   /// no side effects if the step size is non-positive, or (from phase 2)

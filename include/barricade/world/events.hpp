@@ -1,0 +1,118 @@
+#pragma once
+
+/// \file
+/// \brief The SIM-005 event catalog: payload structs and the \c AnyEvent
+/// union.
+///
+/// \par What this is
+/// The complete list of things that can *happen* in the simulation as far
+/// the event system is concerned. Each event is a plain payload struct
+/// carrying by-value data (identifiers, positions); it holds no behaviour
+/// and knows nothing about the bus that queues it or the handlers that
+/// receive it. \c AnyEvent is the closed \c std::variant union of all of
+/// them — the single type the event queue stores.
+///
+/// \par Events vs scheduled tasks (the conceptual difference)
+/// Events and SIM-004 scheduled tasks are orthogonal mechanisms:
+/// - A **scheduled task** answers *"when"*: deferred work with a due time,
+///   owned by the code that scheduled it, always run, no payload.
+/// - An **event** answers *"what happened"*: a notification carrying data,
+///   published by one system and delivered by type to any number of
+///   subscribers that the publisher neither knows nor references.
+/// See \c event_bus.hpp and docs/systems/event-system.md for the full
+/// discussion; the two compose freely (a task may publish events).
+///
+/// \par Extending the catalog
+/// Adding an event type is a deliberate three-place change: define the
+/// payload struct, add it to the \c AnyEvent variant **and** to the
+/// \c kIsAnyEventAlternative specialisations below. The trait exists so
+/// \c EventBus::subscribe/publish reject unknown types with a clear
+/// diagnostic at the call site instead of a deep template error; forgetting
+/// to update it fails to compile (fail-closed).
+///
+/// \par Payload semantics
+/// Ids inside events are **data, not live tokens**: notably an
+/// \c EntityDestroyed payload's id no longer resolves
+/// (\c EntityRegistry::valid() is false for it). Handlers must treat every
+/// payload field as a snapshot of the moment of publication.
+
+#include "barricade/core/ids.hpp"
+#include "barricade/core/vec2.hpp"
+
+#include <variant>
+
+namespace barricade {
+
+/// \brief An entity was created (registry-backed: character, threat, object).
+struct EntityCreated {
+  EntityId entity; ///< The entity that came into existence.
+};
+
+/// \brief An entity was destroyed.
+///
+/// The payload id is a snapshot: it does **not** resolve after the
+/// destruction (the registry rejects it), it identifies *what* was
+/// destroyed.
+struct EntityDestroyed {
+  EntityId entity; ///< The entity that ceased to exist.
+};
+
+/// \brief A character changed position.
+struct CharacterMoved {
+  CharacterId character; ///< Who moved.
+  Vec2 from;             ///< Position before the move.
+  Vec2 to;               ///< Position after the move.
+};
+
+/// \brief A character entered a room.
+///
+/// Rooms are environment data, not entities (SIM-002 scope rule); \c RoomId
+/// is the room's identity type and nothing more.
+struct CharacterEnteredRoom {
+  CharacterId character; ///< Who entered.
+  RoomId room;           ///< The room entered.
+};
+
+/// \brief An action began (M2 payload; declared from SIM-005 onward).
+struct ActionStarted {
+  ActionId action; ///< The action that started.
+  CharacterId actor; ///< Who started it.
+};
+
+/// \brief An action completed (M2 payload; declared from SIM-005 onward).
+struct ActionCompleted {
+  ActionId action; ///< The action that completed.
+  CharacterId actor; ///< Who completed it.
+};
+
+/// \brief A threat detected a character.
+struct ThreatDetected {
+  ThreatId threat;   ///< The threat doing the detecting.
+  CharacterId observer; ///< The character that was spotted.
+};
+
+/// \brief True iff \c T is one of the \c AnyEvent alternatives.
+///
+/// Explicit specialisations per event type (fail-closed: a type without a
+/// specialisation is rejected by \c EventBus::subscribe/publish with a
+/// clear static_assert at the call site). Keep in sync with \c AnyEvent.
+template <typename T>
+inline constexpr bool kIsAnyEventAlternative = false;
+
+template <> inline constexpr bool kIsAnyEventAlternative<EntityCreated> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<EntityDestroyed> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<CharacterMoved> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<CharacterEnteredRoom> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ActionStarted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ActionCompleted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ThreatDetected> = true;
+
+/// \brief The closed union of all event types.
+///
+/// The event queue is homogeneous in this type; handlers receive the
+/// concrete payload via \c std::get_if inside the bus's dispatch wrappers.
+using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
+                              CharacterEnteredRoom, ActionStarted,
+                              ActionCompleted, ThreatDetected>;
+
+} // namespace barricade
