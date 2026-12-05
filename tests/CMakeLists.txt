@@ -5,6 +5,7 @@ add_executable(barricade_tests
   test_world_state.cpp
   test_scheduler.cpp
   test_event_bus.cpp
+  test_random.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE

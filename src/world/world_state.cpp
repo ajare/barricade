@@ -7,7 +7,7 @@
 
 namespace barricade {
 
-WorldState::WorldState() : bridge_(events_) {
+WorldState::WorldState(std::uint64_t seed) : random_(seed), bridge_(events_) {
   // SIM-005: wire the registry lifecycle seam to this world's event bus,
   // so create()/destroy() automatically enqueue EntityCreated /
   // EntityDestroyed. Publishing only enqueues, so this is safe even if
@@ -30,6 +30,10 @@ const Environment &WorldState::environment() const noexcept {
 EventBus &WorldState::events() noexcept { return events_; }
 
 const EventBus &WorldState::events() const noexcept { return events_; }
+
+RandomService &WorldState::random() noexcept { return random_; }
+
+const RandomService &WorldState::random() const noexcept { return random_; }
 
 SimTimePoint WorldState::now() const noexcept { return now_; }
 

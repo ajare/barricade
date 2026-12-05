@@ -20,6 +20,8 @@
 ///   data structures, never entities — the SIM-002 scope rule);
 /// - typed events (the queue and the subscription table) -> \c EventBus
 ///   (SIM-005);
+/// - random streams (the master seed and every stream's generator state)
+///   -> \c RandomService (SIM-006);
 /// - simulation time -> the world's own \c SimTimePoint.
 ///
 /// \par Access contract
@@ -45,6 +47,9 @@
 #include "barricade/core/time.hpp"
 
 #include "barricade/world/event_bus.hpp"
+#include "barricade/world/random_service.hpp"
+
+#include <cstdint>
 
 namespace barricade {
 
@@ -75,7 +80,13 @@ class Environment {
 class WorldState {
 public:
   /// \brief Construct an empty world: no entities, time at epoch.
-  WorldState();
+  ///
+  /// \param seed the master seed for the world's \c RandomService
+  ///   (SIM-006). Defaults to the fixed \c kDefaultSimulationSeed so
+  ///   default construction stays valid and reproducible; production and
+  ///   test harnesses pass explicit seeds to make runs reproducible from
+  ///   their setup.
+  explicit WorldState(std::uint64_t seed = kDefaultSimulationSeed);
 
   WorldState(const WorldState &) = delete;
   WorldState &operator=(const WorldState &) = delete;
@@ -102,6 +113,15 @@ public:
   /// \c resolve() once per step. One bus per world.
   EventBus &events() noexcept;
   const EventBus &events() const noexcept;
+
+  /// \brief The world's deterministic random-number service (SIM-006).
+  ///
+  /// Systems draw variation here, per named stream:
+  /// \c world.random().stream(key). … One service per world; its master
+  /// seed was fixed at construction (or via \c reseed(), a test/diagnostic
+  /// operation).
+  RandomService &random() noexcept;
+  const RandomService &random() const noexcept;
 
   /// \brief The current simulation time.
   ///
@@ -148,6 +168,7 @@ private:
   EntityRegistry entities_;
   Environment environment_;
   EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
+  RandomService random_; ///< Master seed + random streams (SIM-006).
   LifecycleBridge bridge_; ///< Registered on entities_ in the constructor.
   SimTimePoint now_{}; ///< Current simulation time; epoch on construction.
 };
