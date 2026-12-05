@@ -36,6 +36,32 @@ header-only simulation core under `include/barricade/core/` plus its test
 suite. There is no game executable yet — the test binary above is the only
 runnable artefact. Later milestones add the simulation runtime.
 
+## API documentation
+
+The core headers carry Doxygen-style comments (`///`, `\brief`, etc.). To
+generate HTML API docs:
+
+```sh
+# Install doxygen if not already present (e.g. apt install doxygen, brew install doxygen)
+doxygen -g Doxyfile          # generate default config (first time only)
+doxygen Doxyfile             # produce docs/html/
+xdg-open docs/html/index.html   # or open in your browser
+```
+
+A minimal `Doxyfile` for this project should set:
+
+```ini
+PROJECT_NAME       = "Barricade"
+INPUT              = include src
+RECURSIVE          = YES
+GENERATE_HTML      = YES
+HTML_OUTPUT        = docs/html
+EXTRACT_ALL        = NO
+WARN_IF_UNDOCUMENTED = YES
+```
+
+The generated output lands in `docs/html/`; open `index.html` to browse.
+
 ## Project layout
 
 ```

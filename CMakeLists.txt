@@ -18,14 +18,23 @@ add_compile_options(-Wall -Wextra)
 # ---------------------------------------------------------------------------
 # barricade_core: simulation core (platform-independent, no UI/rendering deps)
 #
-# SIM-001 is header-only. When implementation sources are added under src/,
-# switch this to:
-#   add_library(barricade_core STATIC src/....cpp)
-# and list every source file explicitly (no globbing).
+# Explicit source list; no globbing. Add new .cpp files here as they appear.
 # ---------------------------------------------------------------------------
-add_library(barricade_core INTERFACE)
-target_include_directories(barricade_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_features(barricade_core INTERFACE cxx_std_20)
+add_library(barricade_core STATIC
+  src/core/entity_registry.cpp
+)
+target_include_directories(barricade_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(barricade_core PUBLIC entt)
+target_compile_features(barricade_core PUBLIC cxx_std_20)
+
+# ---------------------------------------------------------------------------
+# entt: vendored ECS library (module tree from tag v4.0.0, unmodified).
+# See third_party/entt/VERSION and MANIFEST.sha256. Header-only consumption;
+# entt's own CMake (min 3.28) is deliberately not used.
+# ---------------------------------------------------------------------------
+add_library(entt INTERFACE)
+target_include_directories(entt INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/entt)
+target_compile_features(entt INTERFACE cxx_std_20)
 
 # ---------------------------------------------------------------------------
 # Vendored Catch2 (single header, v2.13.10) in third_party/catch2.

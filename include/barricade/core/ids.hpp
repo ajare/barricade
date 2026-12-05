@@ -5,7 +5,16 @@
 ///
 /// Strongly typed identifiers prevent accidental mixing of domains: an
 /// EntityId cannot be passed where a CharacterId is expected, and no implicit
-/// conversion exists between identifier types or to/from the raw value.
+/// conversion exists between unrelated identifier types or to/from the raw
+/// value.
+///
+/// \par Subtype relationships
+/// Some domains are subtypes of others: a CharacterId *is* an EntityId, and
+/// a ThreatId *is* an EntityId. These relationships are expressed as implicit
+/// conversions (static polymorphism): CharacterId → EntityId compiles, but
+/// EntityId → CharacterId does not. The underlying raw values are identical —
+/// the conversion is zero-cost type reinterpretation with no registry
+/// involvement. See IdUpcastTraits below.
 ///
 /// \par Invalid / null semantics
 /// A default-constructed Id is **invalid**. The invalid representation is the
@@ -17,8 +26,10 @@
 ///
 /// \par Domain separation
 /// Each identifier domain is a distinct instantiation of \c Id<Tag> with its
-/// own tag type. The separation is enforced by the type system: cross-domain
-/// construction and assignment do not compile.
+/// own tag type. Separation between *unrelated* domains is enforced by the
+/// type system: cross-domain construction and assignment do not compile.
+/// Subtype domains (Character→Entity, Threat→Entity) are the explicit
+/// exception, governed by IdUpcastTraits.
 ///
 /// \par Allocation
 /// This header defines identity only. Allocation, generation and lifecycle
@@ -28,8 +39,14 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <type_traits>
 
 namespace barricade {
+
+// Forward declaration: IdUpcastTraits is specialised after domain tags are
+// defined, but must be visible here for the conversion operator in Id<Tag>.
+template <typename FromTag, typename ToTag>
+struct IdUpcastTraits;
 
 /// \brief Strongly typed identifier parameterised by a domain tag.
 ///
@@ -89,8 +106,46 @@ public:
     return std::uint64_t(lhs.value_) < std::uint64_t(rhs.value_);
   }
 
+  // -----------------------------------------------------------------------
+  // Implicit upcast to supertype domains (static polymorphism).
+  //
+  // Enabled only when IdUpcastTraits<Tag, OtherTag>::kUpcasts is true.
+  // Zero-cost: reinterprets the same raw bits under a different type tag.
+  // No registry involvement; the caller is responsible for ensuring the
+  // token actually belongs to the target domain (e.g. a CharacterId was
+  // minted by the registry as an entity).
+  // -----------------------------------------------------------------------
+
+  /// \brief Implicit conversion to a supertype identifier domain.
+  ///
+  /// Only participates in overload resolution when this domain declares an
+  /// upcast to \c OtherTag via IdUpcastTraits.
+  template <typename OtherTag = Tag,
+            typename = std::enable_if_t<IdUpcastTraits<Tag, OtherTag>::kUpcasts>>
+  constexpr operator Id<OtherTag>() const noexcept {
+    return Id<OtherTag>(value_);
+  }
+
 private:
   std::uint64_t value_ = kInvalidRaw;
+};
+
+// ---------------------------------------------------------------------------
+// Upcast traits: declare that one Id domain implicitly converts to another.
+//
+// Specialise this for subtype relationships (e.g. CharacterId → EntityId).
+// The primary template declares "no upcast"; specialisations enable it.
+// When a trait is specialised, Id<Tag> gains an implicit converting
+// constructor from its own raw value to the target Id type.
+// ---------------------------------------------------------------------------
+
+/// \brief Trait declaring whether Id<FromTag> implicitly converts to Id<ToTag>.
+///
+/// Primary template: no upcast (the default for all domains).
+/// Specialise to inherit-style subtyping.
+template <typename FromTag, typename ToTag>
+struct IdUpcastTraits {
+  static constexpr bool kUpcasts = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -124,6 +179,27 @@ using RoomId = Id<RoomTag>;
 using ObjectiveId = Id<ObjectiveTag>;
 /// \brief Identifier for an action.
 using ActionId = Id<ActionTag>;
+
+// ---------------------------------------------------------------------------
+// Subtype relationships (static polymorphism).
+//
+// Characters and threats ARE entities. These specialisations enable implicit
+// upcast from subtype domains to EntityId. The raw values are identical —
+// a CharacterId(5) and EntityId(5) refer to the same underlying token.
+//
+// Direction matters: CharacterId → EntityId compiles; EntityId → CharacterId
+// does not (not every entity is a character).
+// ---------------------------------------------------------------------------
+
+template <>
+struct IdUpcastTraits<CharacterTag, EntityTag> {
+  static constexpr bool kUpcasts = true;
+};
+
+template <>
+struct IdUpcastTraits<ThreatTag, EntityTag> {
+  static constexpr bool kUpcasts = true;
+};
 
 /// \brief Factory for an invalid identifier of the given id type.
 ///

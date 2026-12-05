@@ -97,17 +97,52 @@ TEST_CASE("Ids: domains are distinct, non-convertible types", "[ids]") {
   static_assert(!std::is_same_v<ThreatId, RoomId>);
   static_assert(!std::is_same_v<ObjectiveId, ActionId>);
 
-  // An id from one domain cannot construct or assign into another domain.
+  // Unrelated domains cannot construct or assign into each other.
   static_assert(!std::is_constructible_v<CharacterId, EntityId>);
   static_assert(!std::is_assignable_v<CharacterId &, EntityId>);
   static_assert(!std::is_constructible_v<RoomId, ObjectiveId>);
   static_assert(!std::is_assignable_v<RoomId &, ThreatId>);
+
+  // Subtype upcasts: CharacterId/ThreatId implicitly convert to EntityId.
+  static_assert(std::is_convertible_v<CharacterId, EntityId>);
+  static_assert(std::is_convertible_v<ThreatId, EntityId>);
+
+  // Reverse direction does NOT compile (not every entity is a character/threat).
+  static_assert(!std::is_convertible_v<EntityId, CharacterId>);
+  static_assert(!std::is_convertible_v<EntityId, ThreatId>);
 
   // Ids are not implicitly convertible to/from the raw type either.
   static_assert(!std::is_convertible_v<EntityId, std::uint64_t>);
   static_assert(!std::is_convertible_v<std::uint64_t, EntityId>);
 
   SUCCEED("type-level guarantees hold");
+}
+
+TEST_CASE("Ids: subtype upcast preserves raw value", "[ids]") {
+  // CharacterId and ThreatId share the same token space as EntityId.
+  // Upcasting reinterprets the type without changing the bits.
+  const CharacterId charId(42u);
+  const ThreatId threatId(99u);
+
+  const EntityId asEntity1 = charId;   // implicit upcast
+  const EntityId asEntity2 = threatId; // implicit upcast
+
+  REQUIRE(asEntity1.raw() == 42u);
+  REQUIRE(asEntity2.raw() == 99u);
+  REQUIRE(asEntity1.valid());
+  REQUIRE(asEntity2.valid());
+
+  // Invalid ids also upcast correctly (sentinel preserved).
+  const CharacterId invalidChar;
+  const EntityId asEntity3 = invalidChar;
+  REQUIRE_FALSE(asEntity3.valid());
+  REQUIRE(asEntity3.raw() == EntityId::kInvalidRaw);
+
+  // Equality across domains after upcast works via EntityId comparison.
+  REQUIRE(asEntity1 == EntityId(42u));
+  REQUIRE(asEntity2 == EntityId(99u));
+
+  SUCCEED("upcast is zero-cost type reinterpretation");
 }
 
 // ---------------------------------------------------------------------------

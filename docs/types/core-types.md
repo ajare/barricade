@@ -100,9 +100,15 @@ std::unordered_map<RoomId, int> occupancy;
 occupancy[RoomId(1)] = 3;
 
 // Cross-domain mixing does not compile:
-// CharacterId c = EntityId(1);   // error
+// CharacterId c = EntityId(1);   // error (no downcast)
 // std::uint64_t r = e2;          // error (conversion is explicit)
 std::uint64_t r = e2.raw();       // explicit escape hatch
+
+// Subtype upcasts DO compile (static polymorphism):
+CharacterId charId(5);
+EntityId asEntity = charId;       // implicit: character IS an entity
+ThreatId threatId(7);
+EntityId asEntity2 = threatId;    // implicit: threat IS an entity
 
 // --- Time ---
 SimTimePoint t{std::chrono::seconds(120)};
@@ -133,6 +139,27 @@ Recorded from the SIM-001 review (proposal:
 | Geometry precision | `float` | Review decision; room-scale worlds do not need double |
 | Status values | `kFailure = 0`, `kOk` only | Minimal cross-module vocabulary; fail-safe zero value |
 | Test framework | Vendored Catch2 v2.13.10 single header | Offline/hermetic builds; FetchContent rejected as overkill |
+
+## Entity ids and the registry (SIM-002)
+
+`EntityId`, `CharacterId` and `ThreatId` are the domains backed by the
+entity registry (SIM-002, built on vendored entt). Their `uint64` raw value
+is an opaque **token carrying entt's packed 32-bit generational handle**;
+the registry is the only code that mints or resolves them. Consequences:
+
+- Two validity notions exist: `Id::valid()` ("not the sentinel") vs
+  `EntityRegistry::valid(id)` ("resolves to a live entity"). Use the latter
+  for liveness.
+- Tokens are forgeable by construction; always route them through the
+  registry.
+- **Subtype relationships:** `CharacterId` and `ThreatId` implicitly convert
+  to `EntityId` (a character/threat *is* an entity). The reverse does not
+  compile. This is static polymorphism via `IdUpcastTraits`; the conversion
+  is zero-cost type reinterpretation with no registry involvement.
+- `RoomId`, `ObjectiveId` and `ActionId` are unrelated to entt and remain
+  plain typed ids (rooms/doors are deliberately not entities).
+
+Full details: `docs/systems/entity-system.md`.
 
 ## Extension notes
 
