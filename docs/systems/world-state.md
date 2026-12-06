@@ -61,7 +61,9 @@ production the sole advancer is the SIM-004 scheduler (by convention —
 see [scheduler.md](scheduler.md)); tests advance
 the world directly, which is also how test worlds get built: construct an
 empty `WorldState`, populate it through `entities()`, advance it, inspect it.
-No renderer or external I/O is involved.
+No renderer or external I/O is involved. Since SIM-007 tests usually do
+this through the `SimHarness` fixture — see
+[test-harness.md](test-harness.md).
 
 ## Boundaries
 

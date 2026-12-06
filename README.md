@@ -29,6 +29,12 @@ or run the test binary directly (Catch2 flags such as test-name filters and
 ./build/tests/barricade_tests
 ```
 
+Tests build against a test-only fixtures library (`barricade_test_support`,
+in `tests/support/`): `SimHarness` bundles a seeded world with its scheduler
+for repeatable runs, and `EventRecorder` captures delivered events. The
+conventions — unit/system/scenario test tiers, named seeds, failure
+reproduction — are in [docs/systems/test-harness.md](docs/systems/test-harness.md).
+
 ## Run
 
 The project is currently at milestone M0 (architecture and foundations): a
@@ -70,7 +76,7 @@ The generated output lands in `docs/html/`; open `index.html` to browse.
 include/barricade/core/   # core simulation types and entity registry
 include/barricade/world/  # WorldState: authoritative simulation state
 src/                      # implementations (entity registry, world state)
-tests/                    # unit tests (Catch2)
+tests/                    # unit tests (Catch2) + support/ fixtures (SIM-007)
 docs/types/               # type reference documentation
 docs/systems/             # high-level system documentation
 docs/proposals/           # implementation proposals
