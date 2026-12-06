@@ -1,0 +1,7 @@
+dear imgui, docking branch
+commit: 5635ee045a44345c42ab906d341018a3123568a6
+vendored: imgui/*.h + imgui.cpp/imgui_draw.cpp/imgui_tables.cpp/imgui_widgets.cpp
+  and backends/imgui_impl_glfw.* + backends/imgui_impl_opengl3.*
+  from the docking branch commit above, unmodified.
+note: docking is a branch, not a master-branch flag; imgui_demo.cpp is
+  deliberately not vendored (the editor does not use ShowDemoWindow).

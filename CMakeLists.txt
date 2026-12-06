@@ -50,5 +50,15 @@ target_compile_features(entt INTERFACE cxx_std_20)
 add_library(catch2 INTERFACE)
 target_include_directories(catch2 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/catch2)
 
+# ---------------------------------------------------------------------------
+# Desktop tooling (blueprint editor, issue #69). Default OFF keeps core,
+# test and sanitizer builds hermetic: nothing under tools/ (imgui, GLFW,
+# OpenGL) is ever configured unless the option is explicitly enabled.
+# ---------------------------------------------------------------------------
+option(BARRICADE_BUILD_TOOLS "Build desktop tooling (blueprint editor)" OFF)
+if(BARRICADE_BUILD_TOOLS)
+  add_subdirectory(tools/blueprint_editor)
+endif()
+
 enable_testing()
 add_subdirectory(tests)

@@ -1,0 +1,122 @@
+#pragma once
+
+/// \file
+/// \brief The editor app shell: state shared between the imgui panels and
+/// the viewport, and the GUI entry point (issue #69, proposal §4.1/§5).
+///
+/// The shell is a thin renderer over \c editor_lib: every piece of logic
+/// it needs (rebuild, validation, shared-edge detection, projection)
+/// lives in the library. If this layer ever grows real logic, that logic
+/// moves down first.
+
+#include "barricade_editor/editor_buffer.hpp"
+#include "barricade_editor/rebuild.hpp"
+#include "barricade/world/environment.hpp"
+
+#include "imgui.h"
+
+#include <string>
+
+namespace barricade {
+namespace editor {
+
+/// \brief Viewport camera: world point at the panel centre + scale.
+struct ViewportCamera {
+  Vec2 center{5.0f, 5.0f}; ///< World-space point shown at the panel centre.
+  float zoom = 40.0f;      ///< Screen pixels per world metre.
+};
+
+/// \brief Transient viewport input state (drag / pan machine).
+struct ViewportInteraction {
+  enum Mode {
+    kNone,         ///< Nothing held.
+    kRightPending, ///< Right button held, not yet moved: a click candidate.
+    kPan,          ///< Right button held and moved: panning.
+    kDragVertex,   ///< Left button dragging a room vertex.
+  };
+  Mode mode = kNone;
+  int dragRoom = -1;     ///< Room being dragged (kDragVertex).
+  int dragVertex = -1;   ///< Vertex being dragged (kDragVertex).
+  float pressX = 0.0f;   ///< Screen position at the current press.
+  float pressY = 0.0f;
+  float lastX = 0.0f;    ///< Screen position at the previous frame.
+  float lastY = 0.0f;
+  bool moved = false;    ///< Past the drag threshold since the press.
+};
+
+/// \brief All editor state: the buffer, the last compile, the camera, the
+/// selection, and the UI's transient state.
+struct AppState {
+  // --- Document -----------------------------------------------------------
+  EditBuffer buffer;          ///< The edit buffer: the source of truth.
+  RebuildReport report;       ///< Outcome of the last Apply & compile.
+  Environment env;            ///< Compiled environment (valid once compiled).
+  bool compiled = false;      ///< \c env reflects the current buffer.
+  bool bufferDirty = false;   ///< Buffer changed since the last compile.
+  bool fileDirty = false;     ///< Buffer changed since the last save/load.
+
+  // --- Viewport -----------------------------------------------------------
+  ViewportCamera camera;
+  ViewportInteraction interaction;
+  ImVec2 viewportSize{0.0f, 0.0f}; ///< Last known viewport panel size.
+  bool cameraFitPending = false; ///< Fit once the panel reports a real size
+                                 ///< (a load before the first frame would
+                                 ///< otherwise fit against a placeholder).
+  Vec2 lastMouseWorld{0.0f, 0.0f}; ///< Cursor world position, for readouts.
+  bool hasMouseWorld = false;
+  bool showGrid = true; ///< View > Grid: draw the background grid.
+  bool snapToGrid = false; ///< View > Snap to grid: a dragged vertex snaps to
+                           ///< the nearest visible grid line.
+
+  /// Which representation the viewport renders (View > Runtime view).
+  enum class ViewMode {
+    kDefinition, ///< Authored rooms (the edit buffer).
+    kRuntime,    ///< Compiled environment (walls + doors).
+  };
+  ViewMode viewMode = ViewMode::kDefinition;
+
+  // --- Selection (-1 = none; room/door are buffer indices, wall is a
+  // runtime index) ------------------------------------------------------------
+  int selectedRoom = -1;
+  int selectedDoor = -1;
+  /// Index into \c env.walls() — a *runtime* index, only meaningful in the
+  /// Runtime view. Wall indices are not stable across compiles (walls are
+  /// re-derived from the buffer), so this is dropped on the next compile
+  /// unless the wall it pointed at is unchanged.
+  int selectedWall = -1;
+
+  // --- UI state -------------------------------------------------------------
+  std::string pathInput;      ///< Shared load/save path field.
+  std::string statusMessage;  ///< Last validation / operation message.
+  bool openLoadModal = false;
+  bool openSaveModal = false;
+  std::string modalPath; ///< Path field inside the load/save modals.
+
+  /// Destructive-action confirmation (New; or Load over unsaved work).
+  enum class ConfirmAction { kNone, kNew, kLoad };
+  ConfirmAction confirmAction = ConfirmAction::kNone;
+  bool openConfirmRequest = false; ///< One-shot: open the confirm popup.
+  std::string pendingLoadPath;     ///< Load target stashed behind the confirm.
+};
+
+/// \brief Run the editor GUI (imgui docking + GLFW + OpenGL3).
+///
+/// Blocks until the window closes; returns the process exit code. If
+/// \c loadPath is non-empty it is loaded at startup; a failed load shows
+/// its errors in the status bar and leaves an empty session open (the
+/// tool must never die on a bad file).
+int runApp(const std::string &loadPath);
+
+// --- Viewport panel (viewport.cpp) ------------------------------------------
+
+/// \brief Fit the camera so every room is visible with a margin.
+void fitCameraToBuffer(AppState &state);
+
+/// \brief Render the viewport panel body: grid, then either the definition
+/// view (room outlines / fills / vertices) or the runtime view (compiled
+/// walls + endpoint markers + door markers), plus the ghost door and all
+/// authoring input. Call inside the dockable "Viewport" window.
+void renderViewportPanel(AppState &state);
+
+} // namespace editor
+} // namespace barricade

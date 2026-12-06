@@ -1,0 +1,16 @@
+{
+  "format": "barricade.blueprint",
+  "version": 1,
+  "rooms": [
+    {
+      "name": "hall",
+      "vertices": [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [0.0, 10.0]
+      ]
+    }
+  ],
+  "doors": []
+}

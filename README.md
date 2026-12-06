@@ -16,6 +16,58 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
+## Blueprint editor (optional tooling)
+
+The blueprint editor is a desktop tool for authoring and viewing Blueprints
+(rooms and doors) and for visually validating what `compile()` produces. It
+is gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**), so the build
+above is unaffected — no windowing dependency is configured unless you turn
+the option on.
+
+```sh
+cmake -S . -B build-tools -DBARRICADE_BUILD_TOOLS=ON
+cmake --build build-tools -j
+```
+
+The binary lands at `build-tools/tools/blueprint_editor/blueprint_editor`.
+
+### GLFW dependency
+
+imgui and nlohmann/json are vendored under `third_party/` (nothing is
+fetched at build time), but GLFW is a system dependency:
+
+- If your distribution ships a usable GLFW (`libglfw3-dev`), the commands
+  above are all you need.
+- On Wayland-only systems (or if GLFW is absent), build it from source and
+  point CMake at the install prefix:
+
+  ```sh
+  git clone --branch 3.4 --depth 1 https://github.com/glfw/glfw.git
+  cmake -S glfw -B build-glfw \
+    -DGLFW_BUILD_X11=OFF -DGLFW_BUILD_WAYLAND=ON \
+    -DCMAKE_INSTALL_PREFIX=$HOME/.local
+  cmake --build build-glfw -j && cmake --install build-glfw
+
+  cmake -S . -B build-tools -DBARRICADE_BUILD_TOOLS=ON \
+    -DCMAKE_PREFIX_PATH=$HOME/.local
+  cmake --build build-tools -j
+  ```
+
+No GL development headers are required: the imgui OpenGL3 backend uses its
+own embedded loader, and its X11 code path is auto-disabled at configure
+time when the linked GLFW lacks X11 support.
+
+Verify with the logic tests and the headless fixture check:
+
+```sh
+./build-tools/tests/barricade_tests "[editor]"
+cmake --build build-tools --target check_fixtures
+```
+
+Controls, the `barricade.blueprint` v1 file format, and the `--check` CLI
+are documented in
+[docs/systems/blueprint-editor.md](docs/systems/blueprint-editor.md).
+
 ## Test
 
 ```sh
@@ -76,10 +128,14 @@ The generated output lands in `docs/html/`; open `index.html` to browse.
 include/barricade/core/   # core simulation types and entity registry
 include/barricade/world/  # WorldState: authoritative simulation state
 src/                      # implementations (entity registry, world state)
+tools/blueprint_editor/   # optional desktop editor (BARRICADE_BUILD_TOOLS)
 tests/                    # unit tests (Catch2) + support/ fixtures (SIM-007)
+tests/fixtures/blueprints/ # blueprint editor fixture files (*.json)
 docs/types/               # type reference documentation
 docs/systems/             # high-level system documentation
 docs/proposals/           # implementation proposals
 third_party/catch2/       # vendored test framework
 third_party/entt/         # vendored ECS library (v4.0.0)
+third_party/imgui/        # vendored dear imgui (docking branch)
+third_party/nlohmann/     # vendored nlohmann/json (v3.11.3)
 ```

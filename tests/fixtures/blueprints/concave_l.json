@@ -1,0 +1,18 @@
+{
+  "format": "barricade.blueprint",
+  "version": 1,
+  "rooms": [
+    {
+      "name": "l-room",
+      "vertices": [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 5.0],
+        [5.0, 5.0],
+        [5.0, 10.0],
+        [0.0, 10.0]
+      ]
+    }
+  ],
+  "doors": []
+}

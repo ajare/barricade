@@ -33,4 +33,21 @@ target_link_libraries(barricade_tests PRIVATE
   catch2
 )
 
+# ---------------------------------------------------------------------------
+# Issue #69: the [editor] suite. Only built when the tools are enabled,
+# because the tests link editor_lib; with BARRICADE_BUILD_TOOLS=OFF the
+# core test target is byte-for-byte what it was before (acceptance
+# criterion 1: default build unaffected).
+# ---------------------------------------------------------------------------
+if(BARRICADE_BUILD_TOOLS)
+  target_sources(barricade_tests PRIVATE
+    test_editor.cpp
+    test_editor_fixtures.cpp
+  )
+  target_link_libraries(barricade_tests PRIVATE editor_lib)
+  target_compile_definitions(barricade_tests PRIVATE
+    BARRICADE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/blueprints"
+  )
+endif()
+
 add_test(NAME barricade_tests COMMAND barricade_tests)

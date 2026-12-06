@@ -1,0 +1,25 @@
+{
+  "format": "barricade.blueprint",
+  "version": 1,
+  "rooms": [
+    {
+      "name": "south",
+      "vertices": [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [0.0, 10.0]
+      ]
+    },
+    {
+      "name": "east-wing",
+      "vertices": [
+        [10.0, 5.0],
+        [20.0, 5.0],
+        [20.0, 15.0],
+        [10.0, 15.0]
+      ]
+    }
+  ],
+  "doors": []
+}

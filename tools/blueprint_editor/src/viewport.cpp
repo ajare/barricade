@@ -1,0 +1,779 @@
+// Issue #69: the viewport panel — ImDrawList rendering of the compiled
+// environment plus all authoring interaction (vertex dragging, vertex
+// insert/remove, ghost-door preview, door placement, pan/zoom/fit).
+//
+// Thin-shell rule (proposal §8): everything with teeth lives in
+// editor_lib; this file maps screen ↔ world, draws, and forwards intent.
+
+#include "barricade_editor/app.hpp"
+
+#include "barricade/core/geometry.hpp"
+#include "barricade_editor/editor_geometry.hpp"
+
+#include "imgui.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace barricade {
+namespace editor {
+
+namespace {
+
+// Interaction tuning (screen pixels).
+constexpr float kVertexSnapPx = 9.0f;  ///< Grab radius for a vertex dot.
+constexpr float kEdgeSnapPx = 12.0f;   ///< Reach for edge clicks / ghost door.
+constexpr float kDragThresholdPx = 4.0f; ///< Right-press → pan cutoff.
+constexpr float kZoomMin = 2.0f;
+constexpr float kZoomMax = 2000.0f;
+
+// Colours.
+constexpr ImU32 kGridColor = IM_COL32(46, 50, 60, 255);
+constexpr ImU32 kGridMajorColor = IM_COL32(62, 68, 82, 255);
+constexpr ImU32 kWallColor = IM_COL32(216, 226, 240, 255);
+constexpr ImU32 kStaleWallColor =
+    IM_COL32(235, 80, 70, 255); ///< Runtime walls when stale.
+constexpr ImU32 kRoomFill = IM_COL32(64, 110, 160, 40);
+constexpr ImU32 kRoomOutline = IM_COL32(110, 156, 210, 220);
+constexpr ImU32 kRoomOutlineSelected = IM_COL32(160, 200, 255, 255);
+constexpr ImU32 kRoomOutlineInvalid = IM_COL32(235, 80, 70, 255);
+constexpr ImU32 kVertexColor = IM_COL32(180, 200, 230, 255);
+constexpr ImU32 kVertexColorSelected = IM_COL32(255, 255, 255, 255);
+constexpr ImU32 kGhostColor = IM_COL32(120, 230, 140, 160);
+/// Authored (buffer) door in the Definition view. Buffer doors carry no
+/// runtime status, so they use the closed-door amber rather than a status
+/// colour; the Runtime view colours doors by live status.
+constexpr ImU32 kDoorColor = IM_COL32(240, 176, 60, 255);
+constexpr ImU32 kTextColor = IM_COL32(170, 178, 190, 255);
+
+/// \brief Door marker colour by runtime status (proposal §5).
+ImU32 doorStatusColor(DoorStatus status) {
+  switch (status) {
+  case DoorStatus::kClosed:
+    return IM_COL32(240, 176, 60, 255); // Amber.
+  case DoorStatus::kOpen:
+    return IM_COL32(110, 220, 120, 255); // Green.
+  default:
+    return IM_COL32(140, 140, 150, 255); // Locked / broken / destroyed: grey.
+  }
+}
+
+/// \brief Grid line spacing: the smallest candidate step that is at least
+/// 28 screen pixels apart, so the grid never turns into moiré.
+float gridStep(float zoom) {
+  static constexpr float kSteps[] = {0.1f,  0.25f, 0.5f,  1.0f,
+                                     2.5f,  5.0f,  10.0f, 25.0f,
+                                     50.0f, 100.0f, 250.0f, 500.0f};
+  for (const float step : kSteps) {
+    if (step * zoom >= 28.0f) {
+      return step;
+    }
+  }
+  return kSteps[sizeof(kSteps) / sizeof(kSteps[0]) - 1];
+}
+
+/// \brief Index of the wall whose segment is nearest \c p, within
+/// \c maxDist (world units); -1 when no wall is close enough. Walls are
+/// thin segments, so this is the Runtime-view analogue of an edge grab:
+/// the caller converts a screen-pixel reach with \c / cam.zoom, exactly
+/// like the edge/ghost-door snapping.
+int wallAt(const std::vector<WallRuntime> &walls, const Vec2 &p,
+           float maxDist) {
+  int best = -1;
+  float bestDist = maxDist;
+  for (std::size_t i = 0; i < walls.size(); ++i) {
+    const float d =
+        projectPointOntoSegment(p, walls[i].start, walls[i].end).distance;
+    if (d < bestDist) {
+      bestDist = d;
+      best = static_cast<int>(i);
+    }
+  }
+  return best;
+}
+
+/// \brief Ear-clip triangulation of a simple-polygon ring, for the faint
+/// interior fill. Display-only geometry: the ring is already validated
+/// (invalid rings are drawn as red outlines, never filled).
+///
+/// \return triangle index triples into \c ring, or an empty vector when
+///   the ring cannot be triangulated (defensive; a validated ring always
+///   can be).
+std::vector<std::size_t> triangulateRing(const std::vector<Vec2> &ring) {
+  std::vector<std::size_t> out;
+  const std::size_t n = ring.size();
+  if (n < 3) {
+    return out;
+  }
+
+  // Work on a mutable index list, oriented CCW (ear tests assume it).
+  std::vector<std::size_t> idx(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    idx[i] = i;
+  }
+  if (signedArea(ring) < 0.0f) {
+    std::reverse(idx.begin(), idx.end());
+  }
+
+  const auto crossAt = [&](std::size_t a, std::size_t b,
+                           std::size_t c) {
+    return cross(ring[b] - ring[a], ring[c] - ring[a]);
+  };
+  const auto pointInTri = [&](std::size_t p, std::size_t a, std::size_t b,
+                              std::size_t c) {
+    const float d1 = crossAt(a, b, p);
+    const float d2 = crossAt(b, c, p);
+    const float d3 = crossAt(c, a, p);
+    return (d1 >= 0.0f && d2 >= 0.0f && d3 >= 0.0f) ||
+           (d1 <= 0.0f && d2 <= 0.0f && d3 <= 0.0f);
+  };
+
+  // Guard against pathological inputs: at most n ears can be clipped.
+  std::size_t guard = n * n + 16;
+  while (idx.size() > 3 && guard-- > 0) {
+    bool clipped = false;
+    for (std::size_t i = 0; i < idx.size(); ++i) {
+      const std::size_t prev = idx[(i + idx.size() - 1) % idx.size()];
+      const std::size_t curr = idx[i];
+      const std::size_t next = idx[(i + 1) % idx.size()];
+      if (crossAt(prev, curr, next) <= 0.0f) {
+        continue; // Reflex (or degenerate) corner: not an ear.
+      }
+      bool containsVertex = false;
+      for (const std::size_t other : idx) {
+        if (other == prev || other == curr || other == next) {
+          continue;
+        }
+        if (pointInTri(other, prev, curr, next)) {
+          containsVertex = true;
+          break;
+        }
+      }
+      if (containsVertex) {
+        continue;
+      }
+      out.push_back(prev);
+      out.push_back(curr);
+      out.push_back(next);
+      idx.erase(idx.begin() + static_cast<std::ptrdiff_t>(i));
+      clipped = true;
+      break;
+    }
+    if (!clipped) {
+      break; // Defensive: cannot happen for a simple polygon.
+    }
+  }
+  if (idx.size() == 3) {
+    out.push_back(idx[0]);
+    out.push_back(idx[1]);
+    out.push_back(idx[2]);
+  }
+  return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Camera fitting (also used by the toolbar / F key).
+// ---------------------------------------------------------------------------
+
+void fitCameraToBuffer(AppState &state) {
+  const float panelW = state.viewportSize.x > 0.0f ? state.viewportSize.x : 800.0f;
+  const float panelH = state.viewportSize.y > 0.0f ? state.viewportSize.y : 600.0f;
+
+  if (state.buffer.roomCount() == 0) {
+    state.camera.center = Vec2(0.0f, 0.0f);
+    state.camera.zoom = 40.0f;
+    return;
+  }
+
+  // Bounds over every vertex; rooms with an empty ring (possible after a
+  // hand-edited file load) contribute nothing.
+  bool found = false;
+  float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+  for (const RoomEntry &room : state.buffer.rooms()) {
+    for (const Vec2 &v : room.vertices) {
+      if (!found) {
+        minX = maxX = v.x;
+        minY = maxY = v.y;
+        found = true;
+      }
+      minX = std::min(minX, v.x);
+      maxX = std::max(maxX, v.x);
+      minY = std::min(minY, v.y);
+      maxY = std::max(maxY, v.y);
+    }
+  }
+  if (!found) {
+    state.camera.center = Vec2(0.0f, 0.0f);
+    state.camera.zoom = 40.0f;
+    return;
+  }
+
+  const float worldW = std::max(maxX - minX, 1.0f);
+  const float worldH = std::max(maxY - minY, 1.0f);
+  const float margin = 60.0f; // Screen pixels kept around the content.
+  state.camera.zoom = std::clamp(
+      std::min((panelW - 2.0f * margin) / worldW, (panelH - 2.0f * margin) / worldH),
+      kZoomMin, kZoomMax);
+  state.camera.center = Vec2((minX + maxX) * 0.5f, (minY + maxY) * 0.5f);
+}
+
+// ---------------------------------------------------------------------------
+// The viewport panel body (called inside the dockable "Viewport" window).
+// ---------------------------------------------------------------------------
+
+void renderViewportPanel(AppState &state) {
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const ImVec2 origin = ImGui::GetCursorScreenPos();
+  ImVec2 size = ImGui::GetContentRegionAvail();
+  if (size.x <= 0.0f || size.y <= 0.0f) {
+    return; // Panel collapsed; nothing to do.
+  }
+  ImGui::InvisibleButton("##viewport_canvas", size);
+  state.viewportSize = size;
+
+  const bool hovered = ImGui::IsItemHovered();
+  const ImVec2 mouse = ImGui::GetMousePos();
+  ViewportCamera &cam = state.camera;
+  ViewportInteraction &in = state.interaction;
+
+  // World ↔ screen (screen y grows down; world y grows north/up).
+  const auto worldToScreen = [&](const Vec2 &w) {
+    return ImVec2(origin.x + (w.x - cam.center.x) * cam.zoom + size.x * 0.5f,
+                  origin.y - (w.y - cam.center.y) * cam.zoom + size.y * 0.5f);
+  };
+  const auto screenToWorld = [&](const ImVec2 &p) {
+    return Vec2((p.x - origin.x - size.x * 0.5f) / cam.zoom + cam.center.x,
+                -(p.y - origin.y - size.y * 0.5f) / cam.zoom + cam.center.y);
+  };
+
+  const Vec2 mouseWorld = screenToWorld(mouse);
+  if (hovered) {
+    state.lastMouseWorld = mouseWorld;
+    state.hasMouseWorld = true;
+  }
+
+  // Which representation is on screen. The two views have distinct click
+  // semantics: Definition authoring (doors, rooms, vertices) vs Runtime
+  // inspection (selecting compiled walls). Computed once so input and draw
+  // agree.
+  const bool runtimeView =
+      state.viewMode == AppState::ViewMode::kRuntime;
+
+  // --- Vertex lookup (screen-space radius) ---------------------------------
+  auto vertexAt = [&](const ImVec2 &p, int &roomOut, int &vertOut) {
+    bool found = false;
+    float best = kVertexSnapPx;
+    for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+      const std::vector<Vec2> &ring = state.buffer.rooms()[r].vertices;
+      for (std::size_t v = 0; v < ring.size(); ++v) {
+        const ImVec2 s = worldToScreen(ring[v]);
+        const float d =
+            std::hypot(s.x - p.x, s.y - p.y);
+        if (d < best) {
+          best = d;
+          roomOut = static_cast<int>(r);
+          vertOut = static_cast<int>(v);
+          found = true;
+        }
+      }
+    }
+    return found;
+  };
+
+  // --- Input ----------------------------------------------------------------
+  // Presses and new gestures start only while the cursor is over the
+  // canvas, but release handling and drag continuation run even when the
+  // cursor left the panel mid-gesture: imgui reports the release
+  // regardless of where the cursor is, and stranding a mode would leave a
+  // vertex following the mouse with no button held — silent geometry
+  // mutation the user believes is over.
+  const bool leftHeld = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+  const bool rightHeld = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+
+  if (hovered) {
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+      in.pressX = mouse.x;
+      in.pressY = mouse.y;
+      in.moved = false;
+      int room = -1;
+      int vert = -1;
+      if (vertexAt(mouse, room, vert)) {
+        in.mode = ViewportInteraction::kDragVertex;
+        in.dragRoom = room;
+        in.dragVertex = vert;
+        state.selectedRoom = room;
+        state.selectedDoor = -1;
+        state.selectedWall = -1;
+      } else {
+        in.mode = ViewportInteraction::kNone;
+      }
+    }
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+      // A right press never steals the press anchor or the mode from an
+      // in-flight left drag: the two gestures stay independent.
+      if (in.mode != ViewportInteraction::kDragVertex) {
+        in.pressX = mouse.x;
+        in.pressY = mouse.y;
+        in.moved = false;
+        in.mode = ViewportInteraction::kRightPending;
+      }
+    }
+  }
+
+  // Right-drag panning continues even outside the panel (the cursor may
+  // cross another dock while panning); the drag threshold is measured
+  // from the press anchor taken over the canvas.
+  if (rightHeld &&
+      (in.mode == ViewportInteraction::kRightPending ||
+       in.mode == ViewportInteraction::kPan)) {
+    if (!in.moved &&
+        std::hypot(mouse.x - in.pressX, mouse.y - in.pressY) >
+            kDragThresholdPx) {
+      in.moved = true;
+      in.mode = ViewportInteraction::kPan;
+    }
+    if (in.mode == ViewportInteraction::kPan) {
+      const float dx = mouse.x - in.lastX;
+      const float dy = mouse.y - in.lastY;
+      cam.center.x -= dx / cam.zoom;
+      cam.center.y += dy / cam.zoom;
+    }
+  }
+
+  // Left release: ends the gesture wherever it happened. The click action
+  // (door placement / room selection) only fires for releases over the
+  // canvas.
+  if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+    const bool wasDrag = in.mode == ViewportInteraction::kDragVertex;
+    const bool stayed =
+        !in.moved &&
+        std::hypot(mouse.x - in.pressX, mouse.y - in.pressY) <=
+            kDragThresholdPx;
+    in.mode = ViewportInteraction::kNone;
+    in.dragRoom = -1;
+    in.dragVertex = -1;
+    if (!wasDrag && stayed && hovered) {
+      if (runtimeView) {
+        // Runtime view: a left click inspects the compiled geometry — it
+        // selects the nearest wall (the runtime analogue of picking a
+        // room). Door placement and room picking are authoring actions and
+        // stay in the Definition view, so the two views never fight over
+        // the same click.
+        const int wall = state.compiled
+                             ? wallAt(state.env.walls(), mouseWorld,
+                                      kEdgeSnapPx / cam.zoom)
+                             : -1;
+        state.selectedWall = wall;
+        if (wall >= 0) {
+          state.selectedRoom = -1;
+          state.selectedDoor = -1;
+          state.statusMessage = "wall " + std::to_string(wall) + " selected";
+        } else {
+          state.statusMessage =
+              state.compiled
+                  ? "no wall near the cursor"
+                  : "not compiled — Apply & compile to inspect walls";
+        }
+      } else {
+        // Definition view: place a door on a shared edge, or select a room.
+        const std::vector<SharedEdgeHit> hits =
+            findSharedEdgesNear(state.buffer, mouseWorld,
+                                kEdgeSnapPx / cam.zoom);
+        if (!hits.empty()) {
+          const SharedEdgeHit &hit = hits.front();
+          const BufferResult added = state.buffer.addDoor(
+              hit.roomIndex, hit.edgeIndex, hit.t, 1.0f);
+          state.statusMessage = added.ok
+                                    ? "door placed (room " +
+                                          std::to_string(hit.roomIndex) +
+                                          ", edge " +
+                                          std::to_string(hit.edgeIndex) +
+                                          ", t=" + std::to_string(hit.t) + ")"
+                                    : std::string("door rejected: ") +
+                                          added.message;
+          if (added.ok) {
+            state.selectedDoor =
+                static_cast<int>(state.buffer.doorCount()) - 1;
+            state.selectedWall = -1;
+            state.bufferDirty = true;
+            state.fileDirty = true;
+          }
+        } else {
+          // Select the topmost room containing the click.
+          int picked = -1;
+          for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+            if (pointInPolygon(mouseWorld,
+                               state.buffer.rooms()[r].vertices)) {
+              picked = static_cast<int>(r);
+            }
+          }
+          state.selectedRoom = picked;
+          if (picked >= 0) {
+            state.selectedDoor = -1;
+            state.selectedWall = -1;
+          }
+        }
+      }
+    }
+  }
+
+  // Right release: right-click surgery only over the canvas. Never
+  // cancels a left-button gesture — kDragVertex belongs to the left
+  // button.
+  if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+    if (in.mode == ViewportInteraction::kRightPending && hovered) {
+      // Right click (no drag): vertex surgery.
+      int room = -1;
+      int vert = -1;
+      if (vertexAt(mouse, room, vert)) {
+        const BufferResult removed =
+            state.buffer.removeVertex(static_cast<std::size_t>(room),
+                                      static_cast<std::size_t>(vert));
+        state.statusMessage = removed.ok
+                                  ? "vertex removed"
+                                  : std::string("vertex removal: ") +
+                                        removed.message;
+        if (removed.ok) {
+          state.bufferDirty = true;
+          state.fileDirty = true;
+        }
+      } else {
+        // Nearest edge of any room: insert a vertex at the click point.
+        float best = kEdgeSnapPx / cam.zoom;
+        int bestRoom = -1;
+        int bestEdge = -1;
+        for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+          const std::vector<Vec2> &ring =
+              state.buffer.rooms()[r].vertices;
+          for (std::size_t e = 0; e < ring.size(); ++e) {
+            const SegmentProjection projection = projectPointOntoSegment(
+                mouseWorld, ring[e], ring[(e + 1) % ring.size()]);
+            if (projection.distance < best) {
+              best = projection.distance;
+              bestRoom = static_cast<int>(r);
+              bestEdge = static_cast<int>(e);
+            }
+          }
+        }
+        if (bestRoom >= 0) {
+          const BufferResult inserted = state.buffer.insertVertex(
+              static_cast<std::size_t>(bestRoom),
+              static_cast<std::size_t>(bestEdge), mouseWorld);
+          state.statusMessage = inserted.ok
+                                    ? "vertex inserted"
+                                    : std::string("vertex insert: ") +
+                                          inserted.message;
+          if (inserted.ok) {
+            state.bufferDirty = true;
+            state.fileDirty = true;
+          }
+        } else {
+          state.statusMessage = "no room edge near the cursor";
+        }
+      }
+    }
+    if (in.mode == ViewportInteraction::kRightPending ||
+        in.mode == ViewportInteraction::kPan) {
+      in.mode = ViewportInteraction::kNone;
+    }
+  }
+
+  // Stranded-gesture recovery: the release event can be lost entirely
+  // (focus change mid-drag). If the left button is no longer held but the
+  // mode still claims a drag, drop it.
+  if (in.mode == ViewportInteraction::kDragVertex && !leftHeld) {
+    in.mode = ViewportInteraction::kNone;
+    in.dragRoom = -1;
+    in.dragVertex = -1;
+  }
+
+  // Vertex drag: only while the left button is actually held and the
+  // cursor is over the canvas (leaving the panel mid-drag pauses the
+  // vertex instead of extrapolating it off-canvas). A click that lands on
+  // a vertex without dragging it must not move — or dirty — the geometry:
+  // the vertex only starts following the cursor once the mouse has moved
+  // past the drag threshold from the press anchor, so a plain click (which
+  // selects the room on press) never marks the definitions stale.
+  if (in.mode == ViewportInteraction::kDragVertex && leftHeld && hovered) {
+    if (!in.moved &&
+        std::hypot(mouse.x - in.pressX, mouse.y - in.pressY) >
+            kDragThresholdPx) {
+      in.moved = true;
+    }
+    if (!state.buffer.hasRoom(static_cast<std::size_t>(in.dragRoom))) {
+      in.mode = ViewportInteraction::kNone; // Room vanished mid-drag.
+    } else if (in.moved) {
+      std::vector<Vec2> ring =
+          state.buffer.rooms()[in.dragRoom].vertices;
+      if (in.dragVertex >= 0 &&
+          static_cast<std::size_t>(in.dragVertex) < ring.size()) {
+        Vec2 target = mouseWorld;
+        if (state.snapToGrid) {
+          // Snap to the visible grid: its lines sit at integer multiples of
+          // the current spacing, so round each axis to the nearest multiple.
+          const float step = gridStep(cam.zoom);
+          target.x = std::round(mouseWorld.x / step) * step;
+          target.y = std::round(mouseWorld.y / step) * step;
+        }
+        ring[static_cast<std::size_t>(in.dragVertex)] = target;
+        // Live validation: an invalid shape is kept and flagged, never
+        // hidden (proposal §4.2).
+        state.buffer.setRoomVertices(
+            static_cast<std::size_t>(in.dragRoom), std::move(ring));
+        const RoomEntry &entry =
+            state.buffer.rooms()[in.dragRoom];
+        state.statusMessage = entry.valid
+                                  ? "vertex moved"
+                                  : "invalid ring: " + entry.error;
+        state.bufferDirty = true;
+        state.fileDirty = true;
+      }
+    }
+  }
+
+  if (hovered) {
+    // Wheel zoom around the cursor.
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (wheel != 0.0f) {
+      const Vec2 before = screenToWorld(mouse);
+      cam.zoom = std::clamp(
+          cam.zoom * (wheel > 0.0f ? 1.12f : 1.0f / 1.12f), kZoomMin,
+          kZoomMax);
+      const Vec2 after = screenToWorld(mouse);
+      cam.center.x += before.x - after.x;
+      cam.center.y += before.y - after.y;
+    }
+
+    // F fits everything — unless a text field has focus (typing "f" in
+    // the room-name field must not jump the camera).
+    if (ImGui::IsKeyPressed(ImGuiKey_F) &&
+        !ImGui::GetIO().WantTextInput) {
+      fitCameraToBuffer(state);
+    }
+  }
+
+  // Track the previous mouse position for pan deltas.
+  in.lastX = mouse.x;
+  in.lastY = mouse.y;
+
+  // --- Draw ------------------------------------------------------------------
+  if (state.showGrid) {
+    // Visible world rectangle (for grid bounds).
+    const Vec2 worldMin = screenToWorld(ImVec2(origin.x, origin.y + size.y));
+    const Vec2 worldMax = screenToWorld(ImVec2(origin.x + size.x, origin.y));
+
+    // Grid.
+    const float step = gridStep(cam.zoom);
+    const float startX = std::floor(worldMin.x / step) * step;
+    const float startY = std::floor(worldMin.y / step) * step;
+    for (float x = startX; x <= worldMax.x; x += step) {
+      const ImVec2 a = worldToScreen(Vec2(x, worldMin.y));
+      const ImVec2 b = worldToScreen(Vec2(x, worldMax.y));
+      const bool major =
+          std::fabs(std::fmod(x, step * 5.0f)) < step * 0.01f ||
+          std::fabs(std::fmod(x, step * 5.0f) - step * 5.0f) < step * 0.01f;
+      dl->AddLine(a, b, major ? kGridMajorColor : kGridColor, 1.0f);
+    }
+    for (float y = startY; y <= worldMax.y; y += step) {
+      const ImVec2 a = worldToScreen(Vec2(worldMin.x, y));
+      const ImVec2 b = worldToScreen(Vec2(worldMax.x, y));
+      const bool major =
+          std::fabs(std::fmod(y, step * 5.0f)) < step * 0.01f ||
+          std::fabs(std::fmod(y, step * 5.0f) - step * 5.0f) < step * 0.01f;
+      dl->AddLine(a, b, major ? kGridMajorColor : kGridColor, 1.0f);
+    }
+  }
+
+  // The viewport renders one of two views (View > Runtime view):
+  //   Definition — the edit buffer (authored rooms), or
+  //   Runtime    — the compiled environment (walls + doors).
+  // In the Runtime view the walls are drawn red when the definitions have
+  // changed since the last compile, i.e. what is shown is stale.
+  // (`runtimeView` itself is computed near the top of this function.)
+
+  if (runtimeView) {
+    if (state.compiled) {
+      const std::vector<WallRuntime> &walls = state.env.walls();
+      const ImU32 wallColor =
+          state.bufferDirty ? kStaleWallColor : kWallColor;
+
+      // Compiled walls (the compile output — the visual-validation payload),
+      // each with endpoint markers at its runtime corners. The selected wall
+      // (Runtime-view click) is skipped here and drawn last, thicker, so it
+      // reads as highlighted even where walls cross.
+      for (std::size_t i = 0; i < walls.size(); ++i) {
+        if (static_cast<int>(i) == state.selectedWall) {
+          continue;
+        }
+        const WallRuntime &wall = walls[i];
+        dl->AddLine(worldToScreen(wall.start), worldToScreen(wall.end),
+                    wallColor, 2.5f);
+        dl->AddCircleFilled(worldToScreen(wall.start), 3.5f, wallColor);
+        dl->AddCircleFilled(worldToScreen(wall.end), 3.5f, wallColor);
+      }
+      if (state.selectedWall >= 0 &&
+          static_cast<std::size_t>(state.selectedWall) < walls.size()) {
+        const WallRuntime &wall =
+            walls[static_cast<std::size_t>(state.selectedWall)];
+        dl->AddLine(worldToScreen(wall.start), worldToScreen(wall.end),
+                    kRoomOutlineSelected, 4.0f);
+        dl->AddCircleFilled(worldToScreen(wall.start), 4.5f,
+                            kRoomOutlineSelected);
+        dl->AddCircleFilled(worldToScreen(wall.end), 4.5f,
+                            kRoomOutlineSelected);
+      }
+
+      // Compiled door markers, coloured by live status.
+      for (const DoorRuntime &door : state.env.doorsRuntime()) {
+        if (door.wallIndex >= walls.size()) {
+          continue; // Defensive; compile keeps indices in range.
+        }
+        const WallRuntime &wall = walls[door.wallIndex];
+        const Vec2 point = wall.start + (wall.end - wall.start) * door.wallT;
+        const Vec2 dirRaw = wall.end - wall.start;
+        const float dirLen = length(dirRaw);
+        const Vec2 dir =
+            dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
+        const Vec2 half = dir * (door.width * 0.5f);
+        const ImU32 color = doorStatusColor(door.status);
+        dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
+                    color, 5.0f);
+        dl->AddCircleFilled(worldToScreen(point), 3.5f, color);
+      }
+    }
+  } else {
+    // Definition view: room interiors + outlines + vertex dots (the buffer).
+    for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+      const RoomEntry &room = state.buffer.rooms()[r];
+      const std::vector<Vec2> &ring = room.vertices;
+      if (ring.empty()) {
+        continue;
+      }
+      const bool selected = static_cast<int>(r) == state.selectedRoom;
+
+      // Faint interior fill (validated rings only; ear-clipped).
+      if (room.valid) {
+        const std::vector<std::size_t> tris = triangulateRing(ring);
+        for (std::size_t t = 0; t + 2 < tris.size(); t += 3) {
+          ImVec2 pts[3] = {worldToScreen(ring[tris[t]]),
+                           worldToScreen(ring[tris[t + 1]]),
+                           worldToScreen(ring[tris[t + 2]])};
+          dl->AddConvexPolyFilled(pts, 3, kRoomFill);
+        }
+      }
+
+      // Outline: red when the ring is invalid, brighter when selected.
+      std::vector<ImVec2> screenRing;
+      screenRing.reserve(ring.size() + 1);
+      for (const Vec2 &v : ring) {
+        screenRing.push_back(worldToScreen(v));
+      }
+      screenRing.push_back(screenRing.front()); // Close the loop visually.
+      dl->AddPolyline(screenRing.data(),
+                      static_cast<int>(screenRing.size()),
+                      room.valid ? (selected ? kRoomOutlineSelected
+                                             : kRoomOutline)
+                                 : kRoomOutlineInvalid,
+                      ImDrawFlags_Closed, selected ? 2.5f : 1.5f);
+
+      // Vertex dots.
+      for (const Vec2 &v : ring) {
+        dl->AddCircleFilled(worldToScreen(v), selected ? 5.0f : 4.0f,
+                            selected ? kVertexColorSelected : kVertexColor);
+      }
+
+      // Invalid-ring label.
+      if (!room.valid) {
+        dl->AddText(ImVec2(screenRing.front().x + 8.0f,
+                           screenRing.front().y - 16.0f),
+                    kRoomOutlineInvalid, "invalid");
+      }
+    }
+
+    // Authored doors (the buffer): a bar across the shared edge at each
+    // door's position, sized to its width. Buffer doors carry no runtime
+    // status, so they use the authored colour; the Runtime view colours
+    // doors by live status. Geometry mirrors the runtime door markers so
+    // the two views read consistently.
+    for (std::size_t d = 0; d < state.buffer.doorCount(); ++d) {
+      const DoorEntry &door = state.buffer.doors()[d];
+      if (!state.buffer.hasRoom(door.roomIndex)) {
+        continue; // Defensive: door outliving its room.
+      }
+      const RoomEntry &room = state.buffer.rooms()[door.roomIndex];
+      const std::size_t n = room.vertices.size();
+      if (n == 0 || door.edgeIndex >= n) {
+        continue; // Defensive: edge index out of range.
+      }
+      const Vec2 a = room.vertices[door.edgeIndex];
+      const Vec2 b = room.vertices[(door.edgeIndex + 1) % n];
+      const Vec2 point = a + (b - a) * door.t;
+      const Vec2 dirRaw = b - a;
+      const float dirLen = length(dirRaw);
+      const Vec2 dir =
+          dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
+      const Vec2 half = dir * (door.width * 0.5f);
+      dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
+                  kDoorColor, 5.0f);
+      dl->AddCircleFilled(worldToScreen(point), 3.5f, kDoorColor);
+    }
+  }
+
+  // Ghost door: preview at the hovered shared edge (the authority for
+  // placement remains Blueprint::addDoor / EditBuffer::addDoor). This is a
+  // door-placement affordance, so it only shows in the Definition view —
+  // the Runtime view selects walls instead and never places doors.
+  const bool idle =
+      hovered && in.mode == ViewportInteraction::kNone;
+  if (idle && !runtimeView) {
+    int ignoredRoom = -1;
+    int ignoredVert = -1;
+    if (!vertexAt(mouse, ignoredRoom, ignoredVert)) {
+      const std::vector<SharedEdgeHit> hits =
+          findSharedEdgesNear(state.buffer, mouseWorld,
+                              kEdgeSnapPx / cam.zoom);
+      if (!hits.empty()) {
+        const SharedEdgeHit &hit = hits.front();
+        // Only preview where a click would actually succeed: the same
+        // validation addDoor applies (fits entirely within the wall, no
+        // overlap with another door on this wall). Otherwise the ghost would
+        // promise a placement the buffer rejects.
+        const BufferResult check = state.buffer.checkDoorPlacement(
+            hit.roomIndex, hit.edgeIndex, hit.t, 1.0f);
+        if (check.ok) {
+          const RoomEntry &room = state.buffer.rooms()[hit.roomIndex];
+          const std::size_t n = room.vertices.size();
+          const Vec2 a = room.vertices[hit.edgeIndex];
+          const Vec2 b = room.vertices[(hit.edgeIndex + 1) % n];
+          const Vec2 point = a + (b - a) * hit.t;
+          const Vec2 dirRaw = b - a;
+          const float dirLen = length(dirRaw);
+          const Vec2 dir =
+              dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
+          const Vec2 half = dir * 0.5f; // Default width 1.0 preview.
+          dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
+                      kGhostColor, 5.0f);
+          dl->AddCircleFilled(worldToScreen(point), 3.5f, kGhostColor);
+        }
+      }
+    }
+  }
+
+  // Cursor readout, bottom-right of the panel.
+  if (state.hasMouseWorld && hovered) {
+    char readout[64];
+    std::snprintf(readout, sizeof(readout), "x=%.2f  y=%.2f",
+                  state.lastMouseWorld.x, state.lastMouseWorld.y);
+    const ImVec2 textSize = ImGui::CalcTextSize(readout);
+    dl->AddText(ImVec2(origin.x + size.x - textSize.x - 10.0f,
+                       origin.y + size.y - textSize.y - 8.0f),
+                kTextColor, readout);
+  }
+}
+
+} // namespace editor
+} // namespace barricade

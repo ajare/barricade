@@ -1,0 +1,3 @@
+nlohmann/json v3.11.3
+source: https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
+vendored: json.hpp single header, unmodified (MIT)

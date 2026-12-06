@@ -1,0 +1,798 @@
+// Issue #69: the editor app shell — imgui docking panels, toolbar,
+// blueprint tree, inspector, status bar, and the document operations
+// (New / Load / Save / Apply & compile). Thin shell: all logic lives in
+// editor_lib (proposal §4.1, §8).
+
+#define GLFW_INCLUDE_NONE // No system GL headers: imgui's own loader is used.
+#include "barricade_editor/app.hpp"
+
+#include "barricade_editor/editor_file.hpp"
+#include "barricade_editor/editor_geometry.hpp"
+
+#include "imgui.h"
+#include "imgui_internal.h" // DockBuilder* live here on the docking branch.
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
+// imgui's embedded GL loader: gives the shell glClear/glClearColor without
+// linking (or header-colliding with) any system GL loader. The backend
+// initialises it in ImGui_ImplOpenGL3_Init.
+#include "imgui_impl_opengl3_loader.h"
+
+#include <GLFW/glfw3.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace barricade {
+namespace editor {
+
+namespace {
+
+// Panel names: must match the DockBuilder layout strings below.
+constexpr const char *kWindowBlueprint = "Blueprint";
+constexpr const char *kWindowViewport = "Viewport";
+constexpr const char *kWindowInspector = "Inspector";
+constexpr const char *kWindowStatus = "Status";
+
+/// \brief \c ImGui::InputText bound to a resizable \c std::string.
+///
+/// \c InputText writes into a fixed char buffer, so the string is mirrored
+/// through a local buffer and copied back on edit — passing
+/// \c string.data()/\c size()+1 directly would hand imgui a one-byte
+/// buffer for an empty string and overflow on the first keystroke. The
+/// buffer is sized from the current value: a fixed buffer would silently
+/// truncate long values and drop the tail on the first edit.
+bool inputTextString(const char *label, std::string &value,
+                     float width = -1.0f) {
+  std::vector<char> buf(value.size() + 1);
+  std::memcpy(buf.data(), value.data(), value.size() + 1);
+  if (width >= 0.0f) {
+    ImGui::SetNextItemWidth(width);
+  }
+  const bool changed = ImGui::InputText(label, buf.data(), buf.size());
+  if (changed) {
+    value.assign(buf.data());
+  }
+  return changed;
+}
+
+/// \brief Join load errors into one status-bar message.
+std::string joinErrors(const std::vector<std::string> &errors) {
+  std::string out;
+  for (std::size_t i = 0; i < errors.size(); ++i) {
+    if (i > 0) {
+      out += "; ";
+    }
+    out += errors[i];
+  }
+  return out;
+}
+
+/// \brief The compile message shown after Apply & compile (proposal §5:
+/// the status bar says recompiling resets door statuses).
+std::string compileSummary(const RebuildReport &report,
+                           const Environment &env) {
+  char buf[160];
+  std::snprintf(buf, sizeof(buf),
+                "compiled: %zu wall(s), %zu door(s); recompile resets door "
+                "statuses",
+                env.walls().size(), env.doorsRuntime().size());
+  std::string out = buf;
+  if (!report.clean()) {
+    out += " — skipped: " + report.messages.front();
+    if (report.messages.size() > 1) {
+      out += " (+" + std::to_string(report.messages.size() - 1) + " more)";
+    }
+  }
+  return out;
+}
+
+/// \brief Apply & compile: rebuild the blueprint from the buffer and
+/// compile the environment (proposal §4.2). The one place the buffer
+/// becomes simulation state.
+void applyAndCompile(AppState &state) {
+  // Wall indices are not stable across compiles (walls are re-derived from
+  // the buffer), so the Runtime-view wall selection only survives when the
+  // wall it pointed at is geometrically unchanged — a no-op recompile keeps
+  // it, an edit that moves walls drops it rather than silently pointing at
+  // a different wall.
+  const std::vector<WallRuntime> prevWalls = state.env.walls();
+  const int prevWall = state.selectedWall;
+
+  state.report = rebuildBlueprint(state.buffer);
+  state.env.compile(state.report.blueprint);
+  state.compiled = true;
+  state.bufferDirty = false;
+
+  const std::vector<WallRuntime> &walls = state.env.walls();
+  const bool wallUnchanged =
+      prevWall >= 0 &&
+      static_cast<std::size_t>(prevWall) < walls.size() &&
+      static_cast<std::size_t>(prevWall) < prevWalls.size() &&
+      walls[static_cast<std::size_t>(prevWall)].start ==
+          prevWalls[static_cast<std::size_t>(prevWall)].start &&
+      walls[static_cast<std::size_t>(prevWall)].end ==
+          prevWalls[static_cast<std::size_t>(prevWall)].end;
+  state.selectedWall = wallUnchanged ? prevWall : -1;
+
+  state.statusMessage = compileSummary(state.report, state.env);
+
+  // The rebuild's runtime-index prediction assumes compile emits exactly
+  // one runtime door per accepted definition, in order. That invariant is
+  // core-side and currently asserted-unreachable there; verify it here so
+  // a future core change surfaces as a status message instead of silently
+  // mis-mapped inspector controls.
+  const std::size_t acceptedDoors =
+      state.buffer.doorCount() - state.report.skippedDoors;
+  if (state.env.doorsRuntime().size() != acceptedDoors) {
+    state.statusMessage +=
+        " — WARNING: compiled door count does not match accepted doors";
+  }
+}
+
+/// \brief Load a file into the buffer (replacing the session).
+void loadFile(AppState &state, const std::string &path) {
+  EditBuffer fresh;
+  const FileLoadResult result = loadBlueprintFile(path, fresh);
+  if (!result.ok) {
+    state.statusMessage = "load failed: " + joinErrors(result.errors);
+    return;
+  }
+  state.buffer = std::move(fresh);
+  state.compiled = false;
+  state.bufferDirty = state.buffer.roomCount() > 0;
+  state.fileDirty = false;
+  state.selectedRoom = -1;
+  state.selectedDoor = -1;
+  state.selectedWall = -1;
+  state.pathInput = path;
+  state.statusMessage = "loaded " + path + " (" +
+                        std::to_string(state.buffer.roomCount()) + " room(s), " +
+                        std::to_string(state.buffer.doorCount()) +
+                        " door(s)) — Apply & compile to see it";
+  // Fit once the viewport panel reports its real size: a startup load
+  // runs before the first frame, when the size is still a placeholder.
+  state.cameraFitPending = true;
+}
+
+/// \brief Save the buffer to a file.
+void saveFile(AppState &state, const std::string &path) {
+  std::string message;
+  if (!saveBlueprintFile(path, state.buffer, message)) {
+    state.statusMessage = "save failed: " + message;
+    return;
+  }
+  state.fileDirty = false;
+  state.pathInput = path;
+  state.statusMessage = "saved " + path;
+}
+
+// ---------------------------------------------------------------------------
+// Panels
+// ---------------------------------------------------------------------------
+
+/// \brief The main menu bar: File (document operations) and View (toggles).
+///
+/// File mirrors the toolbar's New / Load / Save buttons — it only raises the
+/// same one-shot flags; the confirm popup and the load/save modals own the
+/// actual work. View carries the grid toggle.
+void drawMenuBar(AppState &state) {
+  if (!ImGui::BeginMainMenuBar()) {
+    return;
+  }
+  if (ImGui::BeginMenu("File")) {
+    if (ImGui::MenuItem("New")) {
+      state.confirmAction = AppState::ConfirmAction::kNew;
+      state.openConfirmRequest = true;
+    }
+    if (ImGui::MenuItem("Open")) {
+      state.modalPath = state.pathInput;
+      state.openLoadModal = true;
+    }
+    if (ImGui::MenuItem("Save")) {
+      state.modalPath = state.pathInput;
+      state.openSaveModal = true;
+    }
+    ImGui::EndMenu();
+  }
+  if (ImGui::BeginMenu("View")) {
+    ImGui::MenuItem("Grid", nullptr, &state.showGrid);
+    ImGui::MenuItem("Snap to grid", nullptr, &state.snapToGrid);
+    const bool isRuntime = state.viewMode == AppState::ViewMode::kRuntime;
+    if (ImGui::MenuItem("Runtime view", nullptr, isRuntime)) {
+      state.viewMode = isRuntime ? AppState::ViewMode::kDefinition
+                                 : AppState::ViewMode::kRuntime;
+    }
+    ImGui::EndMenu();
+  }
+  ImGui::EndMainMenuBar();
+}
+
+void drawToolbar(AppState &state) {
+  if (ImGui::Button("Add room")) {
+    // New 5×5 square centred in view (proposal §5). camera.center is the
+    // world point at the panel centre, so the room is always fully on
+    // screen — anchoring to the last cursor position instead could drop it
+    // half off the canvas edge (the button lives in the Blueprint panel,
+    // so the cursor is never over the viewport when it is clicked).
+    const Vec2 centre = state.camera.center;
+    const std::vector<Vec2> square = {
+        {centre.x - 2.5f, centre.y - 2.5f},
+        {centre.x + 2.5f, centre.y - 2.5f},
+        {centre.x + 2.5f, centre.y + 2.5f},
+        {centre.x - 2.5f, centre.y + 2.5f}};
+    const std::size_t index =
+        state.buffer.addRoom("room-" + std::to_string(state.buffer.roomCount()),
+                             square);
+    state.selectedRoom = static_cast<int>(index);
+    state.selectedDoor = -1;
+    state.selectedWall = -1;
+    state.bufferDirty = true;
+    state.fileDirty = true;
+    state.statusMessage = "room added (5×5, centred in view)";
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Apply & compile")) {
+    applyAndCompile(state);
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Fit")) {
+    fitCameraToBuffer(state);
+  }
+}
+
+void drawBlueprintTree(AppState &state) {
+  ImGui::Spacing();
+  if (ImGui::TreeNodeEx("Rooms", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+      const RoomEntry &room = state.buffer.rooms()[r];
+      char label[128];
+      std::snprintf(label, sizeof(label), "%s (%zu verts)%s",
+                    room.name.empty() ? "<unnamed>" : room.name.c_str(),
+                    room.vertices.size(), room.valid ? "" : "  [INVALID]");
+      const bool selected = static_cast<int>(r) == state.selectedRoom;
+      if (ImGui::Selectable(label, selected)) {
+        state.selectedRoom = static_cast<int>(r);
+        state.selectedDoor = -1;
+        state.selectedWall = -1;
+      }
+      if (!room.valid) {
+        // Keep the row readable even without hovering: tint via text.
+        ImGui::SameLine();
+      }
+      if (ImGui::BeginPopupContextItem()) {
+        bool removed = false;
+        if (ImGui::MenuItem("Remove room")) {
+          state.buffer.removeRoom(r);
+          state.selectedRoom = -1;
+          state.selectedDoor = -1;
+          state.bufferDirty = true;
+          state.fileDirty = true;
+          state.statusMessage = "room removed (doors with it went too)";
+          removed = true;
+        }
+        ImGui::EndPopup();
+        if (removed) {
+          break; // Indices shifted under the loop; stop iterating.
+        }
+      }
+    }
+    if (state.buffer.roomCount() == 0) {
+      ImGui::TextDisabled("(no rooms — Add room, or Load a file)");
+    }
+    ImGui::TreePop();
+  }
+
+  if (ImGui::TreeNodeEx("Doors", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (std::size_t d = 0; d < state.buffer.doorCount(); ++d) {
+      const DoorEntry &door = state.buffer.doors()[d];
+      char label[160];
+      std::snprintf(label, sizeof(label), "room %zu · edge %zu · t=%.2f · w=%.2f",
+                    door.roomIndex, door.edgeIndex,
+                    static_cast<double>(door.t),
+                    static_cast<double>(door.width));
+      const bool selected = static_cast<int>(d) == state.selectedDoor;
+      if (ImGui::Selectable(label, selected)) {
+        state.selectedDoor = static_cast<int>(d);
+        state.selectedRoom = -1;
+        state.selectedWall = -1;
+      }
+      if (ImGui::BeginPopupContextItem()) {
+        bool removed = false;
+        if (ImGui::MenuItem("Remove door")) {
+          state.buffer.removeDoor(d);
+          state.selectedDoor = -1;
+          state.bufferDirty = true;
+          state.fileDirty = true;
+          state.statusMessage = "door removed";
+          removed = true;
+        }
+        ImGui::EndPopup();
+        if (removed) {
+          break; // Indices shifted under the loop; stop iterating.
+        }
+      }
+    }
+    if (state.buffer.doorCount() == 0) {
+      ImGui::TextDisabled("(no doors — click a shared edge in the viewport)");
+    }
+    ImGui::TreePop();
+  }
+}
+
+void drawInspector(AppState &state) {
+  const bool hasRoom = state.selectedRoom >= 0 &&
+                       state.buffer.hasRoom(static_cast<std::size_t>(
+                           state.selectedRoom));
+  const bool hasDoor = state.selectedDoor >= 0 &&
+                       state.buffer.hasDoor(static_cast<std::size_t>(
+                           state.selectedDoor));
+  const bool hasWall =
+      state.compiled && state.selectedWall >= 0 &&
+      static_cast<std::size_t>(state.selectedWall) < state.env.walls().size();
+
+  if (!hasRoom && !hasDoor && !hasWall) {
+    ImGui::TextDisabled("Select a room, door, or wall.");
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "Left-drag vertices to move them; right-click an edge to insert a "
+        "vertex; right-click a vertex to remove it; click a shared edge to "
+        "place a door. Wheel zooms, right-drag pans, F fits.");
+    ImGui::Spacing();
+    ImGui::TextWrapped("In the Runtime view, click a wall to inspect it.");
+    return;
+  }
+
+  if (hasRoom) {
+    const std::size_t r = static_cast<std::size_t>(state.selectedRoom);
+    const RoomEntry &room = state.buffer.rooms()[r];
+
+    char header[64];
+    std::snprintf(header, sizeof(header), "Room %zu", r);
+    if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+      // Sized from the value: a fixed buffer would truncate long names
+      // and drop the tail on the first keystroke.
+      std::vector<char> nameBuf(room.name.size() + 1);
+      std::memcpy(nameBuf.data(), room.name.data(), room.name.size() + 1);
+      ImGui::SetNextItemWidth(-1);
+      if (ImGui::InputText("Name##room", nameBuf.data(), nameBuf.size())) {
+        state.buffer.renameRoom(r, nameBuf.data());
+      }
+
+      ImGui::Text("Vertices: %zu", room.vertices.size());
+      if (room.valid) {
+        ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "Ring: valid");
+      } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "Ring: INVALID");
+        ImGui::TextWrapped("%s", room.error.c_str());
+      }
+
+      for (std::size_t v = 0; v < room.vertices.size(); ++v) {
+        char row[64];
+        std::snprintf(row, sizeof(row), "v%zu: (%.2f, %.2f)", v,
+                      static_cast<double>(room.vertices[v].x),
+                      static_cast<double>(room.vertices[v].y));
+        ImGui::TextDisabled("%s", row);
+      }
+
+      if (ImGui::Button("Remove room")) {
+        state.buffer.removeRoom(r);
+        state.selectedRoom = -1;
+        state.selectedDoor = -1;
+        state.bufferDirty = true;
+        state.fileDirty = true;
+        state.statusMessage = "room removed";
+      }
+      ImGui::TreePop();
+    }
+  }
+
+  if (hasDoor) {
+    const std::size_t d = static_cast<std::size_t>(state.selectedDoor);
+    const DoorEntry &door = state.buffer.doors()[d];
+
+    char header[64];
+    std::snprintf(header, sizeof(header), "Door %zu", d);
+    if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::Text("Room index: %zu  ·  edge: %zu", door.roomIndex,
+                  door.edgeIndex);
+      ImGui::TextDisabled("t and edge are the door's identity; "
+                          "only width is editable.");
+      ImGui::Text("t = %.4f", static_cast<double>(door.t));
+
+      ImGui::SetNextItemWidth(-1);
+      float width = door.width;
+      if (ImGui::DragFloat("Width##door", &width, 0.05f, 0.0f, 0.0f, "%.2f")) {
+        state.buffer.setDoorWidth(d, width);
+        state.bufferDirty = true;
+        state.fileDirty = true;
+      }
+
+      // Live status toggle on the compiled environment (proposal §5).
+      // The report maps buffer doors to runtime doors as of the last
+      // compile; any mutation since — especially door or room removals,
+      // which shift indices — makes that mapping stale, so the toggle
+      // only runs against a clean compile.
+      const bool mappingFresh = state.compiled && !state.bufferDirty;
+      const std::size_t runtimeIndex =
+          mappingFresh && d < state.report.doorRuntimeIndices.size()
+              ? state.report.doorRuntimeIndices[d]
+              : kNoRuntimeIndex;
+      if (runtimeIndex != kNoRuntimeIndex &&
+          runtimeIndex < state.env.doorsRuntime().size()) {
+        const DoorRuntime &runtime = state.env.doorsRuntime()[runtimeIndex];
+        const char *statusName = "unknown";
+        switch (runtime.status) {
+        case DoorStatus::kOpen: statusName = "open"; break;
+        case DoorStatus::kClosed: statusName = "closed"; break;
+        case DoorStatus::kLocked: statusName = "locked"; break;
+        case DoorStatus::kBroken: statusName = "broken"; break;
+        case DoorStatus::kDestroyed: statusName = "destroyed"; break;
+        }
+        ImGui::Text("Compiled status: %s", statusName);
+        if (ImGui::Button("Open")) {
+          const Status s =
+              state.env.openDoor(runtime.room, runtime.edgeIndex, runtime.t);
+          state.statusMessage = ok(s) ? "door opened"
+                                      : "open failed (door unknown?)";
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close")) {
+          const Status s =
+              state.env.closeDoor(runtime.room, runtime.edgeIndex, runtime.t);
+          state.statusMessage = ok(s) ? "door closed"
+                                      : "close failed (door unknown?)";
+        }
+        ImGui::TextDisabled("(recompiling resets every status to closed)");
+      } else if (state.compiled && state.bufferDirty) {
+        ImGui::TextDisabled(
+            "Stale — Apply & compile to refresh door status.");
+      } else {
+        ImGui::TextDisabled("Not compiled — Apply & compile to toggle status.");
+      }
+
+      if (ImGui::Button("Remove door")) {
+        state.buffer.removeDoor(d);
+        state.selectedDoor = -1;
+        state.bufferDirty = true;
+        state.fileDirty = true;
+        state.statusMessage = "door removed";
+      }
+      ImGui::TreePop();
+    }
+  }
+
+  if (hasWall) {
+    const std::size_t w = static_cast<std::size_t>(state.selectedWall);
+    const WallRuntime &wall = state.env.walls()[w];
+
+    char header[64];
+    std::snprintf(header, sizeof(header), "Wall %zu", w);
+    if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::TextDisabled("Runtime geometry — compiled from the rooms, "
+                          "read-only.");
+      char row[96];
+      std::snprintf(row, sizeof(row), "Start: (%.2f, %.2f)",
+                    static_cast<double>(wall.start.x),
+                    static_cast<double>(wall.start.y));
+      ImGui::TextDisabled("%s", row);
+      std::snprintf(row, sizeof(row), "End:   (%.2f, %.2f)",
+                    static_cast<double>(wall.end.x),
+                    static_cast<double>(wall.end.y));
+      ImGui::TextDisabled("%s", row);
+      ImGui::Text("Length: %.2f m",
+                  static_cast<double>(length(wall.end - wall.start)));
+
+      // Doors sitting on this wall. Runtime doors reference their wall by
+      // index, so this is a direct scan; each line shows its live status.
+      const std::vector<DoorRuntime> &doors = state.env.doorsRuntime();
+      int onWall = 0;
+      for (const DoorRuntime &d : doors) {
+        if (d.wallIndex == w) {
+          ++onWall;
+        }
+      }
+      ImGui::Text("Doors on this wall: %d", onWall);
+      for (std::size_t d = 0; d < doors.size(); ++d) {
+        if (doors[d].wallIndex != w) {
+          continue;
+        }
+        const char *statusName = "unknown";
+        switch (doors[d].status) {
+        case DoorStatus::kOpen: statusName = "open"; break;
+        case DoorStatus::kClosed: statusName = "closed"; break;
+        case DoorStatus::kLocked: statusName = "locked"; break;
+        case DoorStatus::kBroken: statusName = "broken"; break;
+        case DoorStatus::kDestroyed: statusName = "destroyed"; break;
+        }
+        std::snprintf(row, sizeof(row), "door %zu · w=%.2f · %s", d,
+                      static_cast<double>(doors[d].width), statusName);
+        ImGui::TextDisabled("%s", row);
+      }
+      ImGui::TreePop();
+    }
+  }
+}
+
+void drawStatusBar(AppState &state) {
+  std::size_t validRooms = 0;
+  for (const RoomEntry &room : state.buffer.rooms()) {
+    validRooms += room.valid ? 1 : 0;
+  }
+  std::string text = std::to_string(validRooms) + "/" +
+                     std::to_string(state.buffer.roomCount()) + " room(s)";
+  if (state.compiled) {
+    text += "  ·  " + std::to_string(state.env.walls().size()) + " wall(s)";
+    text += "  ·  " + std::to_string(state.env.doorsRuntime().size()) +
+            " door(s) compiled";
+  } else {
+    text += "  ·  " + std::to_string(state.buffer.doorCount()) + " door(s)";
+  }
+  if (state.bufferDirty) {
+    text += "  ·  UNSAVED COMPILE (buffer newer than last compile)";
+  }
+  if (state.fileDirty) {
+    text += "  ·  unsaved file";
+  }
+  ImGui::Text("%s", text.c_str());
+  if (!state.statusMessage.empty()) {
+    ImGui::SameLine();
+    ImGui::TextColored(ImVec4(0.75f, 0.8f, 0.9f, 1.0f), "|  %s",
+                       state.statusMessage.c_str());
+  }
+}
+
+void drawModals(AppState &state) {
+  // Load modal.
+  if (state.openLoadModal) {
+    ImGui::OpenPopup("Load blueprint");
+    state.openLoadModal = false;
+  }
+  if (ImGui::BeginPopupModal("Load blueprint", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    inputTextString("Path##load", state.modalPath, 360.0f);
+    if (ImGui::Button("Load", ImVec2(120, 0))) {
+      const std::string path = state.modalPath;
+      ImGui::CloseCurrentPopup();
+      if (state.fileDirty) {
+        // Loading over unsaved work is destructive: confirm first.
+        state.pendingLoadPath = path;
+        state.confirmAction = AppState::ConfirmAction::kLoad;
+        state.openConfirmRequest = true;
+      } else {
+        loadFile(state, path);
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Save modal.
+  if (state.openSaveModal) {
+    ImGui::OpenPopup("Save blueprint");
+    state.openSaveModal = false;
+  }
+  if (ImGui::BeginPopupModal("Save blueprint", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    inputTextString("Path##save", state.modalPath, 360.0f);
+    if (ImGui::Button("Save", ImVec2(120, 0))) {
+      saveFile(state, state.modalPath);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Confirm modal: destructive New, or Load over unsaved work. Opened
+  // one-shot via openConfirmRequest so the popup is never asked to open
+  // from inside another popup's frame.
+  if (state.openConfirmRequest) {
+    ImGui::OpenPopup("Confirm");
+    state.openConfirmRequest = false;
+  }
+  if (ImGui::BeginPopupModal("Confirm", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (state.confirmAction == AppState::ConfirmAction::kLoad) {
+      ImGui::Text("Discard unsaved changes and load \"%s\"?",
+                  state.pendingLoadPath.c_str());
+      if (ImGui::Button("Discard & load", ImVec2(140, 0))) {
+        const std::string path = state.pendingLoadPath;
+        state.confirmAction = AppState::ConfirmAction::kNone;
+        ImGui::CloseCurrentPopup();
+        loadFile(state, path);
+      }
+    } else {
+      ImGui::Text("Discard unsaved changes and start a new session?");
+      if (ImGui::Button("Discard & new", ImVec2(140, 0))) {
+        state.buffer.clear();
+        state.compiled = false;
+        state.bufferDirty = false;
+        state.fileDirty = false;
+        state.selectedRoom = -1;
+        state.selectedDoor = -1;
+        state.selectedWall = -1;
+        state.confirmAction = AppState::ConfirmAction::kNone;
+        state.statusMessage = "new session";
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+      state.confirmAction = AppState::ConfirmAction::kNone;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+int runApp(const std::string &loadPath) {
+  // --- GLFW -----------------------------------------------------------------
+  if (!glfwInit()) {
+    std::fprintf(stderr, "blueprint_editor: glfwInit failed\n");
+    return 1;
+  }
+  // Compatibility 2.1: the widest desktop GL context imgui's OpenGL3
+  // backend accepts; the backend's own shader is #version 130.
+  glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
+  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+  GLFWwindow *window =
+      glfwCreateWindow(1280, 800, "Blueprint editor — barricade", nullptr,
+                       nullptr);
+  if (!window) {
+    std::fprintf(stderr,
+                 "blueprint_editor: window creation failed (no display / "
+                 "no GL?)\n");
+    glfwTerminate();
+    return 1;
+  }
+  // GLFW 3.3+ made this void; there is no failure to report here.
+  glfwMakeContextCurrent(window);
+  glfwSwapInterval(1);
+
+  // --- imgui ------------------------------------------------------------------
+  IMGUI_CHECKVERSION();
+  ImGui::CreateContext();
+  ImGuiIO &io = ImGui::GetIO();
+  (void)io;
+  io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+  io.IniFilename = nullptr; // No stray imgui.ini in the working directory.
+  ImGui::StyleColorsDark();
+
+  ImGui_ImplGlfw_InitForOpenGL(window, true);
+  ImGui_ImplOpenGL3_Init("#version 130");
+
+  AppState state;
+  if (!loadPath.empty()) {
+    loadFile(state, loadPath);
+  } else {
+    state.statusMessage =
+        "empty session — Add room, or Load a blueprint file";
+  }
+
+  bool layoutDone = false;
+  while (!glfwWindowShouldClose(window)) {
+    glfwPollEvents();
+
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    // Main menu bar (File / View). Raised before the dockspace host so the
+    // host's WorkPos/WorkSize account for its height.
+    drawMenuBar(state);
+
+    // Full-viewport dockspace host.
+    {
+      const ImGuiViewport *viewport = ImGui::GetMainViewport();
+      ImGui::SetNextWindowPos(viewport->WorkPos);
+      ImGui::SetNextWindowSize(viewport->WorkSize);
+      ImGui::SetNextWindowViewport(viewport->ID);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+      ImGui::Begin("DockSpaceHost", nullptr,
+                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                       ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                       ImGuiWindowFlags_NoDocking |
+                       ImGuiWindowFlags_NoBringToFrontOnFocus |
+                       ImGuiWindowFlags_NoNavFocus);
+      ImGui::PopStyleVar(3);
+
+      // One-time dock layout: Blueprint left, Viewport centre, Inspector
+      // right, Status bottom (proposal §5). Must run inside a window (the
+      // dockspace host) and before the dockspace node itself is submitted;
+      // the layout is never reapplied, so the user can rearrange freely.
+      if (!layoutDone) {
+        layoutDone = true;
+        const ImGuiID dockspaceId = ImGui::GetID("MainDockSpace");
+        const ImGuiID rootId =
+            ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodeSize(rootId, viewport->WorkSize);
+        ImGuiID leftId = 0;
+        ImGuiID rightId = 0;
+        ImGui::DockBuilderSplitNode(rootId, ImGuiDir_Left, 0.22f, &leftId,
+                                    &rightId);
+        ImGuiID bottomId = 0;
+        ImGuiID centreId = 0;
+        ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.08f, &bottomId,
+                                    &centreId);
+        ImGuiID inspectorId = 0;
+        ImGui::DockBuilderSplitNode(centreId, ImGuiDir_Right, 0.26f,
+                                    &inspectorId, &centreId);
+        ImGui::DockBuilderDockWindow(kWindowBlueprint, leftId);
+        ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
+        ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
+        ImGui::DockBuilderDockWindow(kWindowViewport, centreId);
+        ImGui::DockBuilderFinish(rootId);
+      }
+
+      ImGui::DockSpace(ImGui::GetID("MainDockSpace"), ImVec2(0.0f, 0.0f),
+                       ImGuiDockNodeFlags_None);
+      ImGui::End();
+    }
+
+    // Blueprint panel: toolbar + tree.
+    ImGui::Begin(kWindowBlueprint);
+    drawToolbar(state);
+    ImGui::Separator();
+    drawBlueprintTree(state);
+    ImGui::End();
+
+    // Viewport panel.
+    ImGui::Begin(kWindowViewport);
+    renderViewportPanel(state);
+    ImGui::End();
+
+    // A load that happened before the first frame fitted against a
+    // placeholder panel size; refit now that the viewport reports its
+    // real size.
+    if (state.cameraFitPending && state.viewportSize.x > 0.0f) {
+      fitCameraToBuffer(state);
+      state.cameraFitPending = false;
+    }
+
+    // Inspector panel.
+    ImGui::Begin(kWindowInspector);
+    drawInspector(state);
+    ImGui::End();
+
+    // Status bar.
+    ImGui::Begin(kWindowStatus, nullptr,
+                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    drawStatusBar(state);
+    ImGui::End();
+
+    drawModals(state);
+
+    // --- Render ----------------------------------------------------------------
+    ImGui::Render();
+    glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    glfwSwapBuffers(window);
+  }
+
+  ImGui_ImplOpenGL3_Shutdown();
+  ImGui_ImplGlfw_Shutdown();
+  ImGui::DestroyContext();
+  glfwDestroyWindow(window);
+  glfwTerminate();
+  return 0;
+}
+
+} // namespace editor
+} // namespace barricade

@@ -1,7 +1,8 @@
 # Proposal — Blueprint Editor (imgui docking)
 
 **Type:** Tooling · **Ticket:** [#69 — Blueprint editor](https://github.com/ajare/barricade/issues/69) (M1 — Core simulation)
-**Status:** Proposed — open questions Q1–Q4 resolved with the recommended
+**Status:** Implemented (issue #69) — see `docs/systems/blueprint-editor.md`
+for what shipped. Open questions Q1–Q4 resolved with the recommended
 defaults (GLFW+OpenGL3, vendored nlohmann/json, `BARRICADE_BUILD_TOOLS`
 default OFF, tracked as issue #69 in milestone M1). Q5 (undo timing)
 remains open; the recommendation is *immediately after v1*.

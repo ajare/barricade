@@ -1,0 +1,328 @@
+# Blueprint editor
+
+Issue #69 (M1 — tooling) ships a small desktop editor for authoring and
+inspecting **Blueprints** — room and door definitions — and for visually
+validating what `Environment::compile()` produces. The viewport has two
+views: a **Definition** view for authoring (rooms, doors, vertices) and a
+**Runtime** view for inspecting the compiled geometry (walls, door
+statuses). The design rationale lives in `docs/proposals/blueprint-editor.md`;
+this doc describes what was built, how to build and run it, and the
+invariants it preserves.
+
+The editor is a pure *consumer* of the public core API: `barricade_core`
+was not modified for it, and nothing in the simulation depends on it.
+
+## Build gating
+
+The editor is behind `BARRICADE_BUILD_TOOLS`, **default OFF**:
+
+```sh
+cmake -B build-tools -DBARRICADE_BUILD_TOOLS=ON -S .
+cmake --build build-tools -j
+```
+
+With the option off, the configure step references no glfw/imgui targets at
+all, `tests/` gains no extra sources, and CI is unaffected — verified by a
+fresh default build producing the identical test suite minus the
+`[editor]` cases.
+
+### Dependencies
+
+| Dependency | How | Notes |
+| --- | --- | --- |
+| dear imgui | Vendored, `docking` branch | Docking is a *branch*, not a master-branch flag. Pinned commit + `VERSION` + `MANIFEST.sha256` in `third_party/imgui/` (16 files, `imconfig.h` included). Verify with `sha256sum -c MANIFEST.sha256` from `third_party/`. |
+| nlohmann/json | Vendored, single header | v3.11.3 at `third_party/nlohmann/json.hpp` + `VERSION`. Exposed to consumers as the `nlohmann_json` interface target (include root `third_party/`). |
+| GLFW | System dep, **not** vendored | Tooling-only. See below for Wayland-only boxes. |
+
+GLFW on a Wayland-only box: distro packages may be absent or X11-focused.
+Building from source, Wayland-only, works and is the configuration this
+repo was developed against:
+
+```sh
+git clone --branch 3.4 --depth 1 https://github.com/glfw/glfw.git
+cmake -S glfw -B build-glfw \
+  -DGLFW_BUILD_X11=OFF -DGLFW_BUILD_WAYLAND=ON \
+  -DCMAKE_INSTALL_PREFIX=$HOME/.local
+cmake --build build-glfw -j && cmake --install build-glfw
+# then configure the editor with:
+cmake -B build-tools -DBARRICADE_BUILD_TOOLS=ON \
+  -DCMAKE_PREFIX_PATH=$HOME/.local -S .
+```
+
+Two build hardening details worth knowing:
+
+- **X11 probe.** imgui's GLFW backend has an X11 code path referencing
+  `glfwGetX11*` symbols that only exist in X11-enabled GLFW builds.
+  `tools/blueprint_editor/CMakeLists.txt` probes for those symbols with
+  `check_cxx_source_compiles` and defines the backend's own supported
+  `IMGUI_IMPL_GLFW_DISABLE_X11` macro when they are missing — no vendored
+  source modification, and the failure mode is cosmetic (floating-window
+  polish), never a broken build.
+- **No system GL headers.** The imgui target defines `GLFW_INCLUDE_NONE`
+  for its own translation units: the GLFW backend would otherwise drag in
+  `/usr/include/GL/gl.h`, and the OpenGL3 backend uses its own embedded
+  dlopen loader (`imgui_impl_opengl3_loader.h`). The tools build needs no
+  GL development headers and links no GL library.
+
+## Architecture
+
+```
+tools/blueprint_editor/
+  include/barricade_editor/
+    editor_buffer.hpp     EditBuffer — the edit side's source of truth
+    editor_geometry.hpp   shared-edge / projection helpers
+    editor_file.hpp       v1 JSON load/save
+    rebuild.hpp           EditBuffer → Blueprint (+ report)
+    app.hpp               AppState + runApp (GUI shell)
+  src/
+    editor_buffer.cpp  editor_geometry.cpp  editor_file.cpp  rebuild.cpp
+    app.cpp  viewport.cpp  main.cpp         (imgui/GLFW shell + CLI)
+```
+
+The split that matters: **`editor_lib`** (buffer, geometry, file, rebuild)
+contains no imgui or GL includes and is what the test suite links against;
+the **shell** (`app.cpp`, `viewport.cpp`, `main.cpp`) is the untested
+imgui layer. Tests therefore exercise every rule that matters without a
+display.
+
+### The edit buffer and the rebuild rule
+
+`EditBuffer` holds rooms and doors as plain entries addressed by **buffer
+index** (never `RoomId` — ids are re-issued per blueprint). Two rules keep
+the editor honest:
+
+1. **Invalid shapes are kept and flagged, never dropped.** A vertex drag
+   that produces a self-intersecting ring stays in the buffer with an
+   error message; the viewport draws it red and the status bar explains.
+   Hiding the user's in-progress work would be worse than showing the
+   problem.
+2. **Live validation mirrors the core, then adds editor-only rules.**
+   Every door mutation runs `Blueprint::addDoor`'s checks — room and edge
+   ranges, `t`/`width` sanity, near-duplicate `t` — plus three placement
+   rules the compiler does not enforce (below), one of which is a
+   *stricter* notion of "shared": the compiler accepts a door anywhere on
+   an edge that overlaps a neighbour's edge somewhere, while the buffer
+   requires the door's exact span to sit fully inside the shared stretch.
+   That makes the buffer deliberately *stricter* than the rebuild
+   authority, so the acceptance invariant is one-directional: a door the
+   buffer accepts is always one the rebuild would accept
+   (`buffer.ok ⇒ core.ok`), but the buffer may reject a door the core
+   would accept. A door whose only shared counterpart room is *invalid*
+   does not count as shared (the rebuilt blueprint contains only validated
+   rooms).
+
+**Apply & compile** rebuilds a fresh `Blueprint` from the buffer (rooms in
+buffer order → ids 1..n ascending; doors in buffer order), skipping
+invalid rooms and any door referencing them, then calls
+`Environment::compile()`. The report carries the buffer→runtime door index
+mapping the Inspector uses for Open/Close; because that mapping is only
+valid for a clean compile, the Inspector disables the toggle while the
+buffer is newer than the last compile ("UNSAVED COMPILE" in the status
+bar).
+
+### Door placement rules
+
+On top of the core's checks, `EditBuffer::addDoor` enforces three
+editor-only rules. None exists in `Blueprint::addDoor` — which checks
+sharing only at *edge* level, while the buffer's span rule is strictly
+stronger — and together they are what makes the buffer stricter than the
+compiler:
+
+- **Fit.** A door must lie entirely within its edge. `t` is the door's
+  *centre* and the door spans `width` metres, so a door whose centre sits
+  within `width/2` of either edge end overhangs and is rejected. The check
+  uses a `kGeometryEpsilon` slack so a door that exactly fills the wall is
+  not rejected on float noise.
+- **Overlap.** A door must not overlap another door on the same wall. A
+  shared wall can be referenced from *either* room's ring, so overlap is
+  tested by **edge collinearity** — not by `(roomIndex, edgeIndex)`
+  equality — and then as a 1-D interval overlap in metres along the shared
+  line. This catches the same physical wall reached through two different
+  rooms; an index-equality test would miss it.
+- **Shared span.** The door's exact span — `[t·L − width/2, t·L + width/2]`
+  metres along an edge of length `L` — must lie entirely inside the stretch
+  where another room's ring also has a wall (`isDoorSpanShared`). Edge-level
+  overlap is not enough: with a 10 m edge shared over `[3, 7]` by the
+  neighbour, a door centred at 1.5 m is rejected because only one room has
+  a wall there, while one centred at 3.5 m (span `[3, 4]`, flush with the
+  shared end) is accepted.
+
+All three live in `editor_lib` (`EditBuffer::checkDoorPlacement`, which
+`addDoor` calls and the ghost-door preview reuses), so they are unit
+tested and the preview never shows a placement a click would reject.
+
+## Views
+
+The viewport renders one of two views, toggled from **View → Runtime
+view** (the Definition view is the default). The split keeps authoring
+actions and inspection actions from fighting over the same click.
+
+### Definition view
+
+The buffer, as authored:
+
+- **Rooms** — a faint interior fill (validated rings only, ear-clipped),
+  an outline (red when the ring is invalid, brighter when selected),
+  vertex dots, and an "invalid" label on broken rings.
+- **Doors** — an amber bar across the shared edge at each door's position,
+  sized to its width. Buffer doors carry no runtime status, so they use
+  the authored colour.
+- **Ghost-door preview** — a translucent bar at the nearest shared edge
+  while hovering, drawn *only where a click would actually succeed*: it
+  reuses `checkDoorPlacement`, so it never previews a rejected fit,
+  overlap, or unshared span.
+
+Left-click here places doors and selects rooms; right-click inserts and
+removes vertices.
+
+### Runtime view
+
+The compiled geometry — the visual-validation payload:
+
+- **Walls** — each `WallRuntime` as a line with endpoint markers at its
+  runtime corners. Walls render **red when the buffer is newer than the
+  last compile** (`bufferDirty` — the stale state) and white otherwise, so
+  a stale runtime is obvious at a glance.
+- **Doors** — markers coloured by live `DoorStatus`, sized to width.
+- **Selected wall** — drawn last and thicker, so it reads as highlighted
+  even where walls cross.
+
+Left-click selects the nearest wall (the runtime analogue of picking a
+room); door placement and room picking do not happen here, and the
+Inspector shows the selected wall's endpoints, length, and the doors
+sitting on it. Walls have no id domain — they are identified by position
+in the compile output's ordered wall list — so the selection is dropped on
+recompile unless the wall at that index kept identical endpoints.
+
+## Usage
+
+```
+blueprint_editor                     # empty session
+blueprint_editor --load FILE.json    # open a file
+blueprint_editor --check FILE.json   # headless validation, exit 0/1
+```
+
+`--check` never touches the windowing stack — safe on headless CI and
+under sanitizers. `--check` and `--load` are mutually exclusive; a missing
+filename is an error, not a silent fallthrough.
+
+### Panels
+
+One window, four dockable panels (drag/float freely; the layout is applied
+once and never reapplied): **Blueprint** (toolbar + room/door tree),
+**Viewport** (DrawList rendering), **Inspector** (selection + errors),
+**Status** (counts, dirty flags, last message).
+
+### Menu bar
+
+**File** — New, Open, Save (the same confirm-when-unsaved guards as the
+toolbar). **View** — three checkable items: **Grid** (draw the grid),
+**Snap to grid** (round dragged vertices to the nearest grid line), and
+**Runtime view** (switch between the two viewport views).
+
+The grid spacing adapts to zoom: it is the smallest step from
+`{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, …}` whose on-screen size is at least
+28 px, so the grid never turns into moiré, with a heavier major line every
+fifth step. At the default zoom that is a 1 m grid. Snapping rounds each
+axis independently to the nearest multiple of the current step.
+
+### Viewport controls
+
+| Input | Action |
+| --- | --- |
+| Left-drag a vertex dot | move it (ring re-validated live; snaps to grid when enabled) |
+| Left-click a shared edge *(Definition)* | place a door — only where its exact span fits entirely within the wall, lies fully inside the stretch shared with another room, and overlaps no existing door (ghost preview while hovering; default width 1.0) |
+| Left-click a room *(Definition)* | select it |
+| Left-click near a wall *(Runtime)* | select the wall |
+| Right-click an edge | insert a vertex at the click point (doors on that edge rescale to preserve world position) |
+| Right-click a vertex | remove it (doors on the two adjacent edges go with it; refused below 3 vertices) |
+| Right-drag | pan |
+| Wheel | zoom around the cursor |
+| `F` | fit everything (suppressed while a text field has focus) |
+
+Gestures are button-independent: a right-click during a vertex drag does
+not cancel it, and a release that happens outside the Viewport panel ends
+the gesture without firing click actions — a stranded drag mode would
+otherwise leave a vertex following the mouse with no button held.
+
+### Toolbar
+
+**Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
+**New** · path field · **Load** / **Save** (with a confirm when replacing
+unsaved work).
+
+The Inspector shows the current selection: per-room vertex count and name;
+per-door edge/`t`/width plus Open/Close on the compiled environment
+(recompiling resets every status to closed — the SIM-009 rule — and a stale
+buffer adds a "Stale — Apply & compile" hint); and, for a wall selected in
+the Runtime view, its read-only endpoints, length, and the doors sitting on
+it.
+
+## File format (`barricade.blueprint` v1)
+
+```json
+{
+  "format": "barricade.blueprint",
+  "version": 1,
+  "rooms": [
+    { "name": "room-a", "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]] }
+  ],
+  "doors": [
+    { "room": 0, "edge": 1, "t": 0.5, "width": 1.0 }
+  ]
+}
+```
+
+Rules enforced by the loader (`editor_file.cpp`):
+
+- `doors[].room` is a **0-based index into `rooms`** (authoring order),
+  never a `RoomId`.
+- Load is **all-or-nothing**: every rule violation in the file is
+  collected (rooms and doors are checked across the whole document, not
+  first-error-wins) and the load fails as one unit. When a door's room
+  entry itself failed, that door's edge range-check is skipped — there is
+  nothing sane to range-check against.
+- Header: `format` must be exactly `barricade.blueprint`; `version` must
+  be the integer `1` (read as `long long`, so values that wrap around to
+  1 in 32 bits are rejected, not accepted).
+- Vertices must be finite numbers; `t ∈ [0, 1]`; `width` positive and
+  finite. Unknown fields are ignored (forward-compat: additive fields only
+  within v1).
+- Rings shorter than 3 vertices **load** but are flagged invalid by the
+  buffer — a hand-edited file can describe a broken room, and the editor
+  shows it rather than refusing to open.
+- Doors are loaded verbatim (no shared-edge re-validation at load time):
+  semantic validity is the rebuild's job, and a file may legitimately
+  contain a door the rebuild will skip with a message.
+
+Round-trip is lossless: save(load(x)) is byte-identical for any well-formed
+x, including odd vertex counts and raw doors the rebuild would skip. Save
+writes `dump(2)` plus a trailing newline; floats go out as doubles.
+
+## Testing
+
+- `tests/test_editor.cpp` (tag `[editor]`) — rebuild id issuance and skip
+  behaviour, door runtime-index mapping, the one-directional buffer↔core
+  acceptance invariant, the door **fit**, **overlap**, and **shared-span**
+  placement rules (including cross-room-reference overlap and rejection of
+  doors outside the shared stretch), file round-trip, per-rule
+  invalid-file rejection, and geometry helpers (shared-edge detection,
+  projection, vertex insert/remove door re-keying). Links `editor_lib`
+  only — no imgui, no GL.
+- `tests/test_editor_fixtures.cpp` (tag `[editor]`) — each fixture in
+  `tests/fixtures/blueprints/` loaded, rebuilt, compiled, and asserted
+  against the invariants that matter: wall counts after merging, T-junction
+  cuts, door resolution onto the shared wall. A directory-coverage guard
+  fails if a fixture is added without a test.
+- `check_fixtures` CMake target — runs `blueprint_editor --check` over
+  every `tests/fixtures/blueprints/*.json`; any non-zero exit fails the
+  build. This is the CI regression net for the tool itself.
+
+## Known v1 limits
+
+Per the proposal's non-goals: no undo/redo, no connectivity editing or
+display, no door/room deletion semantics beyond the buffer-side rebuild
+rule, no simulation playback, no multi-viewport, no importers beyond the
+editor's own JSON. The imgui shell itself (input handling, docking
+behaviour) is deliberately untested — the logic under it is where the
+invariants live.
