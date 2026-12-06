@@ -46,29 +46,13 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/time.hpp"
 
+#include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/random_service.hpp"
 
 #include <cstdint>
 
 namespace barricade {
-
-/// \brief Ownership boundary for environment data (rooms, doors,
-/// connectivity).
-///
-/// Deliberately empty in SIM-003: its purpose is to pin the ownership
-/// decision — environment data has exactly one owner, and it lives here.
-/// SIM-008 (room definitions) and SIM-009 (doors and environment-side
-/// object data) add members to this class; they never introduce a second
-/// environment owner.
-///
-/// Per the SIM-002 scope rule, rooms and doors are explicit data
-/// structures, not entities: they never touch \c EntityRegistry or entt.
-/// World-object *entity instances* (characters, threats, objects that are
-/// entities) remain registry-backed — \c Environment holds no parallel
-/// object store.
-class Environment {
-};
 
 /// \brief Root container for authoritative simulation state.
 ///
@@ -103,7 +87,8 @@ public:
 
   /// \brief The world's environment data (rooms, doors, connectivity).
   ///
-  /// Currently an empty ownership boundary; SIM-008/SIM-009 extend it.
+  /// SIM-008 filled the ownership boundary with the room store; SIM-009
+  /// will add doors. See environment.hpp.
   Environment &environment() noexcept;
   const Environment &environment() const noexcept;
 

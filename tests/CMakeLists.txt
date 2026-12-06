@@ -23,6 +23,7 @@ add_executable(barricade_tests
   test_event_bus.cpp
   test_random.cpp
   test_harness.cpp
+  test_room_definitions.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE
