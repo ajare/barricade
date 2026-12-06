@@ -4,6 +4,12 @@ SIM-008 (M1 — Core simulation) fills the `Environment` ownership boundary
 with the room store: immutable room definitions, issued room identities, and
 structural connectivity between rooms.
 
+SIM-009 splits that store in two: the authored room definitions live in a
+`Blueprint` (the edit form), while the `Environment` keeps connectivity and
+the compiled runtime forms (walls, room runtimes). See
+[blueprint-compilation.md](blueprint-compilation.md) for the split and
+[doors.md](doors.md) for the door layer built on top.
+
 ## The idea
 
 A **room** is a contiguous interior space enclosed by a closed,
@@ -25,6 +31,9 @@ The only way to obtain a `RoomDefinition` is
 `std::nullopt` unless the ring is a valid **simple polygon**:
 
 - at least 3 vertices;
+- every vertex coordinate finite (no NaN/inf — SIM-009 hardening:
+  non-finite coordinates make every tolerance comparison downstream
+  silently unreliable);
 - no two cospatial vertices (within the 1e-6 geometric tolerance) — this
   also rejects the classic authoring bug of repeating the first vertex at
   the end;
@@ -49,9 +58,9 @@ Consequences of the invariant:
 
 A `RoomDefinition` carries **no id** — it is a pure value, buildable and
 validatable without a world (tests construct room data standalone). Identity
-is issued at registration: `Environment::addRoom` hands out `RoomId`s from
-its own ascending counter, starting at 1. Rooms are not entities, so the
-`EntityRegistry` cannot mint these ids — the Environment's counter is the
+is issued at registration: `Blueprint::addRoom` hands out `RoomId`s from its
+own ascending counter, starting at 1. Rooms are not entities, so the
+`EntityRegistry` cannot mint these ids — the blueprint's counter is the
 single issuer, and the invalid sentinel is never allocated.
 
 ## Connectivity
@@ -59,12 +68,19 @@ single issuer, and the invalid sentinel is never allocated.
 Connectivity lives in the **Environment**, not in rooms: rooms never hold
 exit lists. `connectRooms(a, b)` records one structural edge, mirrored in
 both adjacency lists; `exits(id)` returns a room's edges sorted ascending by
-id. This single source of truth is what makes SIM-009's rule — *room
-connections and door state cannot disagree silently* — achievable: a door
-will **gate an edge in this store**, never duplicate it.
+id. Since SIM-009 both endpoints must exist in the most recently compiled
+blueprint (the environment only knows compiled rooms). This single source of
+truth is what makes SIM-009's rule — *room connections and door state cannot
+disagree silently* — achievable: a door **gates traversal on top of an edge
+in this store**, never duplicates it (see [doors.md](doors.md)).
 
-`exits()` is structural in SIM-008 (does an edge exist); SIM-009 adds
-passability-aware queries on top without redefining it.
+`exits()` is structural (does an edge exist); passability-aware queries live
+on the door side (`Environment::isPassable`) without redefining it.
+
+`compile` also **prunes connectivity to the compiled rooms**: re-compiling
+the same blueprint keeps every edge (the normal grow-only flow), but
+compiling a blueprint that dropped a connected room removes that edge, so
+`exits_` never references a room the environment does not know.
 
 Disconnected regions need no special modelling: a room with no edges is
 simply in another component.
@@ -93,17 +109,19 @@ testability beat cleverness.
 - **No navigation logic**: the Environment stores edges and answers
   existence/order questions; SIM-011 builds algorithms on top.
 - **No runtime room mutation** in M1: doors (SIM-009) carry the mutable
-  connectivity state; rooms themselves have nothing mutable yet.
+  state; rooms themselves have nothing mutable yet.
 - **No events** for room operations: nothing consumes them yet.
-- **Layering**: geometry is `core` (depends on nothing); rooms and
-  environment are `world` (depend on core). No new dependencies.
+- **Layering**: geometry is `core` (depends on nothing); rooms, blueprint
+  and environment are `world` (depend on core). No new dependencies.
 
 ## References
 
 - Ticket: [#8 — SIM-008](https://github.com/ajare/barricade/issues/8)
 - Proposal: `docs/proposals/sim-008-room-definitions.md`
 - Tests: `tests/test_room_definitions.cpp` (tag `[room]`)
-- Related: [world-state.md](world-state.md) (SIM-003 ownership),
+- Related: [blueprint-compilation.md](blueprint-compilation.md) (the
+  SIM-009 edit/runtime split), [doors.md](doors.md) (SIM-009),
+  [world-state.md](world-state.md) (SIM-003 ownership),
   [entity-system.md](entity-system.md) (SIM-002 scope rule),
   [core-types.md](../types/core-types.md) (SIM-001 ids, `Vec2`),
   `CONTEXT.md` (Room/Wall glossary)

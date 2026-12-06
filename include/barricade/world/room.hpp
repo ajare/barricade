@@ -1,7 +1,8 @@
 #pragma once
 
 /// \file
-/// \brief RoomDefinition: the immutable description of a room (SIM-008).
+/// \brief Room types: RoomDefinition (edit form, SIM-008) and RoomRuntime
+/// (runtime form, SIM-009).
 ///
 /// A room is a contiguous interior space enclosed by a closed,
 /// non-self-intersecting boundary — an ordered ring of \c Vec2 vertices,
@@ -19,13 +20,15 @@
 ///
 /// \par Identity
 /// A definition carries **no id**. Identity (\c RoomId) is issued by
-/// \c Environment at registration time: the definition is a pure value that
+/// \c Blueprint at registration time (SIM-009 moved the room store and id
+/// issuance out of \c Environment): the definition is a pure value that
 /// can be built and validated in isolation (tests construct room data
 /// without a world), and connectivity references ids that only exist after
 /// registration.
 
 #include "barricade/core/vec2.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -86,6 +89,26 @@ private:
   std::string name_;
   std::vector<Vec2> vertices_;
   RoomProperties properties_;
+};
+
+/// \brief Runtime form of a room: its boundary as wall references (SIM-009).
+///
+/// Built by \c Environment::compile from the corresponding \c
+/// RoomDefinition. Where the definition stores the authored vertex ring,
+/// the runtime form stores the **atomic walls** that ring was cut into —
+/// references (indices) into \c Environment's ordered wall list, in ring
+/// order. Edges that run through other rooms' vertices appear as several
+/// consecutive walls; a boundary shared with another room references the
+/// same walls as that room.
+///
+/// The runtime form carries no room id: it is held by the \c Environment
+/// keyed by \c RoomId, and references walls by index. See
+/// docs/systems/blueprint-compilation.md for the edit/runtime split.
+struct RoomRuntime {
+  /// \brief Wall indices in ring order: one entry per atomic wall the room's
+  /// boundary is cut into. Edges of the ring appear as consecutive entries,
+  /// in the order the ring visits them (the closing edge last).
+  std::vector<std::size_t> wallIndices;
 };
 
 } // namespace barricade

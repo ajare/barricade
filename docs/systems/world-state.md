@@ -20,7 +20,8 @@ One owner per state category, each held **by value** inside the world:
 |---|---|
 | Entity identity (characters, threats, world objects) | `EntityRegistry` (SIM-002) |
 | Entity component state (position, health, …) | entt storages on registry entities, via the `enttRegistry()` seam |
-| Environment (rooms, doors, connectivity) | `Environment` |
+| Authored environment (room and door definitions, room ids) | `Blueprint` (SIM-009) |
+| Environment runtime (walls, room/door runtime forms, connectivity) | `Environment`, compiled from the `Blueprint` |
 | Typed events (the queue and the subscription table) | `EventBus` (SIM-005) |
 | Random streams (the master seed and every stream's generator state) | `RandomService` (SIM-006) |
 | Simulation time | the world's own `SimTimePoint` |
@@ -30,11 +31,12 @@ Two consequences of the SIM-002 scope rule shape this table:
 - **World objects are entities**, so they need no separate store — their
   identity and state live in the registry and its components like any other
   entity's.
-- **Rooms and doors are not entities.** They belong to `Environment`, an
-  explicit data structure that is deliberately empty in SIM-003. Its only
-  job right now is to pin the ownership decision: SIM-008 (room definitions)
-  and SIM-009 (doors) will add members *here*, never invent a second
-  environment owner.
+- **Rooms and doors are not entities.** They belong to the environment
+  owner, an explicit data structure that is deliberately empty in SIM-003.
+  Its only job right now is to pin the ownership decision: SIM-008 (room
+  definitions) and SIM-009 (doors + the Blueprint/Environment split, see
+  [blueprint-compilation.md](blueprint-compilation.md)) added members
+  *here*, never inventing a second environment owner.
 
 ## Access contract
 

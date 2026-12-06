@@ -201,6 +201,10 @@ inline bool pointInPolygon(const Vec2 &p,
 /// degenerate walls. Checked here (mirroring the SIM-008 validation rules):
 ///
 /// - at least 3 vertices;
+/// - every vertex coordinate finite (no NaN/inf) — SIM-009 hardening:
+///   non-finite coordinates make every tolerance comparison downstream
+///   (approxEqual, lineSide, pointOnSegment) silently unreliable, so such
+///   rings are rejected at the gate;
 /// - no two cospatial vertices (any pair, within \c approxEqual tolerance) —
 ///   this also rejects a ring that repeats its first vertex at the end;
 /// - no three consecutive vertices collinear, **including the wraparound
@@ -218,6 +222,16 @@ inline bool isSimplePolygon(const std::vector<Vec2> &ring) noexcept {
   const std::size_t n = ring.size();
   if (n < 3) {
     return false;
+  }
+
+  // Rule R0 (SIM-009 hardening): finite vertices only. Every later rule
+  // and every consumer relies on float comparisons that NaN silently
+  // defeats (NaN fails all of <, >, == except !=), so a ring with a
+  // non-finite coordinate is rejected before it can poison anything.
+  for (const Vec2 &v : ring) {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y)) {
+      return false;
+    }
   }
 
   // Rule R2: no cospatial vertices (checked before R3 so lineSide never

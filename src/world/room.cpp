@@ -1,5 +1,5 @@
 // SIM-008: RoomDefinition implementation. See room.hpp for the
-// validate-once invariant and the identity split (Environment issues ids).
+// validate-once invariant and the identity split (Blueprint issues ids).
 
 #include "barricade/world/room.hpp"
 

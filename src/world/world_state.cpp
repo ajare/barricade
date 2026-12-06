@@ -21,6 +21,10 @@ const EntityRegistry &WorldState::entities() const noexcept {
   return entities_;
 }
 
+Blueprint &WorldState::blueprint() noexcept { return blueprint_; }
+
+const Blueprint &WorldState::blueprint() const noexcept { return blueprint_; }
+
 Environment &WorldState::environment() noexcept { return environment_; }
 
 const Environment &WorldState::environment() const noexcept {

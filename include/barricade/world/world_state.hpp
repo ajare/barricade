@@ -16,8 +16,12 @@
 ///   \c EntityRegistry (SIM-002);
 /// - entity component state -> entt storages on registry entities, reached
 ///   through the \c EntityRegistry::enttRegistry() seam;
-/// - environment (rooms, doors, connectivity) -> \c Environment (explicit
-///   data structures, never entities — the SIM-002 scope rule);
+/// - authored environment (room and door definitions, room id issuance) ->
+///   \c Blueprint (SIM-009; explicit data structures, never entities — the
+///   SIM-002 scope rule);
+/// - environment runtime (walls, room and door runtime forms, connectivity)
+///   -> \c Environment, rebuilt from the blueprint by \c
+///   Environment::compile();
 /// - typed events (the queue and the subscription table) -> \c EventBus
 ///   (SIM-005);
 /// - random streams (the master seed and every stream's generator state)
@@ -46,6 +50,7 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/time.hpp"
 
+#include "barricade/world/blueprint.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/random_service.hpp"
@@ -85,10 +90,18 @@ public:
   EntityRegistry &entities() noexcept;
   const EntityRegistry &entities() const noexcept;
 
-  /// \brief The world's environment data (rooms, doors, connectivity).
+  /// \brief The world's authored environment (the blueprint).
   ///
-  /// SIM-008 filled the ownership boundary with the room store; SIM-009
-  /// will add doors. See environment.hpp.
+  /// Rooms and doors are authored here (edit forms), then built into the
+  /// environment's runtime forms by \c Environment::compile(blueprint).
+  /// See blueprint.hpp and docs/systems/blueprint-compilation.md.
+  Blueprint &blueprint() noexcept;
+  const Blueprint &blueprint() const noexcept;
+
+  /// \brief The world's environment runtime (walls, room/door runtime
+  /// forms, connectivity).
+  ///
+  /// Filled by compiling the world's blueprint; see environment.hpp.
   Environment &environment() noexcept;
   const Environment &environment() const noexcept;
 
@@ -151,7 +164,8 @@ private:
   };
 
   EntityRegistry entities_;
-  Environment environment_;
+  Blueprint blueprint_;   ///< Authored room/door definitions (SIM-009).
+  Environment environment_; ///< Runtime environment; compiled from blueprint_.
   EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
   RandomService random_; ///< Master seed + random streams (SIM-006).
   LifecycleBridge bridge_; ///< Registered on entities_ in the constructor.

@@ -9,11 +9,25 @@ in a built environment under deterministic, inspectable simulation rules.
 
 **Room**:
 A contiguous interior space enclosed by a closed, non-self-intersecting
-boundary: an ordered ring of vertices, concave permitted, where the wall
-segment from the last vertex back to the first is implicit.
+boundary: an ordered ring of vertices, concave permitted, where the ring
+closes implicitly from the last vertex back to the first.
 _Avoid_: area, zone, space, level
 
 **Wall**:
-One straight segment of a room's boundary between consecutive vertices,
-including the implicit closing segment from the last vertex to the first.
+An atomic straight segment of the built boundary, running between two
+adjacent vertex positions on a common line. Owned by the Environment and
+referenced by rooms; rooms that share a boundary reference the same walls.
 _Avoid_: edge, side
+
+**Door**:
+An opening through a wall that connects two rooms and carries a state
+governing whether the connection may be traversed. A door exists only
+where two rooms share a wall. Owned by the Environment.
+_Avoid_: gate, portal, hatch
+
+**Blueprint**:
+The authored specification of the built environment: its rooms and doors
+as designed. Each room and door is fixed once added; the Environment is
+compiled from the Blueprint, and the compiled result is the only mutable
+layer.
+_Avoid_: plan, layout, map
