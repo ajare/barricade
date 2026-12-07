@@ -86,11 +86,17 @@ struct AppState {
   int selectedWall = -1;
 
   // --- UI state -------------------------------------------------------------
-  std::string pathInput;      ///< Shared load/save path field.
-  std::string statusMessage;  ///< Last validation / operation message.
-  bool openLoadModal = false;
-  bool openSaveModal = false;
-  std::string modalPath; ///< Path field inside the load/save modals.
+  /// Path of the file currently loaded or saved. The native file dialogs
+  /// default to its folder (and file name for Save).
+  std::string pathInput;
+  std::string statusMessage; ///< Last validation / operation message.
+
+  /// One-shot request for a native file dialog (File > Open / Save). The
+  /// menu raises the flag; the main loop runs the dialog outside the imgui
+  /// frame, because the platform dialog blocks in its own modal loop and
+  /// would strand the imgui window stack mid-frame.
+  enum class FileDialog { kNone, kOpen, kSave };
+  FileDialog pendingFileDialog = FileDialog::kNone;
 
   /// Destructive-action confirmation (New; or Load over unsaved work).
   enum class ConfirmAction { kNone, kNew, kLoad };

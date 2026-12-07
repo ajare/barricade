@@ -1,7 +1,8 @@
 // Issue #69: the editor app shell — imgui docking panels, toolbar,
 // blueprint tree, inspector, status bar, and the document operations
 // (New / Load / Save / Apply & compile). Thin shell: all logic lives in
-// editor_lib (proposal §4.1, §8).
+// editor_lib (proposal §4.1, §8). File > Open / Save use native file
+// dialogs (NFDe, vendored in third_party/nfd).
 
 #define GLFW_INCLUDE_NONE // No system GL headers: imgui's own loader is used.
 #include "barricade_editor/app.hpp"
@@ -20,6 +21,27 @@
 
 #include <GLFW/glfw3.h>
 
+// Native file dialogs (NFDe). The GLFW glue header turns our window into
+// a native handle for dialog parenting; each native platform is gated on
+// a configure-time check of the linked GLFW (a source-built GLFW may
+// lack, e.g., the X11 symbols), and an absent platform degrades to an
+// unparented dialog rather than a build failure. The GLFW_EXPOSE_NATIVE_*
+// macros must be defined before nfd_glfw3.h pulls in glfw3native.h.
+#if defined(BARRICADE_GlfwExportsX11)
+#define GLFW_EXPOSE_NATIVE_X11
+#endif
+#if defined(BARRICADE_GlfwExportsWayland)
+#define GLFW_EXPOSE_NATIVE_WAYLAND
+#endif
+#include "nfd_glfw3.h"
+#include "nfd.hpp"
+
+// glfw3native.h (pulled in by nfd_glfw3.h) drags in the X11 headers,
+// which leak X11/X.h's `#define Status int` into the global namespace —
+// it would silently turn every `Status` below into `int`. imgui.h does
+// the same undef internally; ours must come after these includes.
+#undef Status
+
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -35,28 +57,6 @@ constexpr const char *kWindowBlueprint = "Blueprint";
 constexpr const char *kWindowViewport = "Viewport";
 constexpr const char *kWindowInspector = "Inspector";
 constexpr const char *kWindowStatus = "Status";
-
-/// \brief \c ImGui::InputText bound to a resizable \c std::string.
-///
-/// \c InputText writes into a fixed char buffer, so the string is mirrored
-/// through a local buffer and copied back on edit — passing
-/// \c string.data()/\c size()+1 directly would hand imgui a one-byte
-/// buffer for an empty string and overflow on the first keystroke. The
-/// buffer is sized from the current value: a fixed buffer would silently
-/// truncate long values and drop the tail on the first edit.
-bool inputTextString(const char *label, std::string &value,
-                     float width = -1.0f) {
-  std::vector<char> buf(value.size() + 1);
-  std::memcpy(buf.data(), value.data(), value.size() + 1);
-  if (width >= 0.0f) {
-    ImGui::SetNextItemWidth(width);
-  }
-  const bool changed = ImGui::InputText(label, buf.data(), buf.size());
-  if (changed) {
-    value.assign(buf.data());
-  }
-  return changed;
-}
 
 /// \brief Join load errors into one status-bar message.
 std::string joinErrors(const std::vector<std::string> &errors) {
@@ -170,14 +170,115 @@ void saveFile(AppState &state, const std::string &path) {
 }
 
 // ---------------------------------------------------------------------------
+// Native file dialogs (NFDe)
+// ---------------------------------------------------------------------------
+
+/// \brief The folder part of \c path ("" when it has none).
+std::string directoryOf(const std::string &path) {
+  const std::size_t slash = path.find_last_of("/\\");
+  return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+/// \brief The file-name part of \c path.
+std::string baseNameOf(const std::string &path) {
+  const std::size_t slash = path.find_last_of("/\\");
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+/// \brief Parent-window handle for the native dialogs: the GLFW window's
+/// native handle, or an unset handle when the linked GLFW exposes no
+/// native platform (the dialog then opens unparented).
+nfdwindowhandle_t dialogParent(GLFWwindow *window) {
+  nfdwindowhandle_t handle{};
+  if (!NFD_GetNativeWindowFromGLFWWindow(window, &handle)) {
+    handle = nfdwindowhandle_t{};
+  }
+  return handle;
+}
+
+/// \brief Run the file dialog requested by File > Open / File > Save.
+///
+/// Called from the main loop *outside* the imgui frame: the platform
+/// dialog blocks in its own modal loop, which would strand the imgui
+/// window stack mid-frame. Cancelling is silent; a programmatic error
+/// goes to the status bar.
+void runPendingFileDialog(AppState &state, GLFWwindow *window) {
+  const AppState::FileDialog action = state.pendingFileDialog;
+  state.pendingFileDialog = AppState::FileDialog::kNone;
+  if (action == AppState::FileDialog::kNone) {
+    return;
+  }
+
+  // Wayland window parenting needs the process's wl_display registered
+  // with NFD; a no-op unless NFD was built with Wayland support.
+  NFD_SetDisplayPropertiesFromGLFW();
+  const nfdwindowhandle_t parent = dialogParent(window);
+
+  // Blueprint files carry the .blueprint.json extension; the filter
+  // narrows the dialog to *.blueprint.json (nfd specs are bare,
+  // comma-separated extensions — each backend prefixes "*."; the GTK
+  // backend always adds an "All files" escape hatch regardless).
+  const nfdfilteritem_t blueprintFilter[] = {
+      {"Blueprint files", "blueprint.json"}};
+
+  if (action == AppState::FileDialog::kOpen) {
+    const std::string defaultPath = directoryOf(state.pathInput);
+    nfdnchar_t *raw = nullptr;
+    const nfdresult_t result = NFD::OpenDialog(
+        raw, blueprintFilter, 1,
+        defaultPath.empty() ? nullptr : defaultPath.c_str(), parent,
+        "Open blueprint");
+    if (result != NFD_OKAY) {
+      if (result == NFD_ERROR) {
+        const char *error = NFD::GetError();
+        state.statusMessage =
+            std::string("open dialog failed: ") + (error ? error : "unknown");
+      }
+      return;
+    }
+    const NFD::UniquePathN path(raw);
+    const std::string chosen = path.get();
+    if (state.fileDirty) {
+      // Loading over unsaved work is destructive: confirm first (the
+      // confirm modal runs in the imgui frame below).
+      state.pendingLoadPath = chosen;
+      state.confirmAction = AppState::ConfirmAction::kLoad;
+      state.openConfirmRequest = true;
+    } else {
+      loadFile(state, chosen);
+    }
+    return;
+  }
+
+  const std::string defaultPath = directoryOf(state.pathInput);
+  const std::string defaultName = baseNameOf(state.pathInput);
+  nfdnchar_t *raw = nullptr;
+  const nfdresult_t result = NFD::SaveDialog(
+      raw, blueprintFilter, 1,
+      defaultPath.empty() ? nullptr : defaultPath.c_str(),
+      defaultName.empty() ? nullptr : defaultName.c_str(), parent,
+      "Save blueprint");
+  if (result != NFD_OKAY) {
+    if (result == NFD_ERROR) {
+      const char *error = NFD::GetError();
+      state.statusMessage =
+          std::string("save dialog failed: ") + (error ? error : "unknown");
+    }
+    return;
+  }
+  const NFD::UniquePathN path(raw);
+  saveFile(state, path.get());
+}
+
+// ---------------------------------------------------------------------------
 // Panels
 // ---------------------------------------------------------------------------
 
 /// \brief The main menu bar: File (document operations) and View (toggles).
 ///
-/// File mirrors the toolbar's New / Load / Save buttons — it only raises the
-/// same one-shot flags; the confirm popup and the load/save modals own the
-/// actual work. View carries the grid toggle.
+/// File > Open / Save raise the one-shot native-dialog flag handled by
+/// runPendingFileDialog outside the imgui frame; File > New raises the
+/// confirm popup. View carries the grid toggles.
 void drawMenuBar(AppState &state) {
   if (!ImGui::BeginMainMenuBar()) {
     return;
@@ -188,12 +289,10 @@ void drawMenuBar(AppState &state) {
       state.openConfirmRequest = true;
     }
     if (ImGui::MenuItem("Open")) {
-      state.modalPath = state.pathInput;
-      state.openLoadModal = true;
+      state.pendingFileDialog = AppState::FileDialog::kOpen;
     }
     if (ImGui::MenuItem("Save")) {
-      state.modalPath = state.pathInput;
-      state.openSaveModal = true;
+      state.pendingFileDialog = AppState::FileDialog::kSave;
     }
     ImGui::EndMenu();
   }
@@ -545,55 +644,10 @@ void drawStatusBar(AppState &state) {
 }
 
 void drawModals(AppState &state) {
-  // Load modal.
-  if (state.openLoadModal) {
-    ImGui::OpenPopup("Load blueprint");
-    state.openLoadModal = false;
-  }
-  if (ImGui::BeginPopupModal("Load blueprint", nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize)) {
-    inputTextString("Path##load", state.modalPath, 360.0f);
-    if (ImGui::Button("Load", ImVec2(120, 0))) {
-      const std::string path = state.modalPath;
-      ImGui::CloseCurrentPopup();
-      if (state.fileDirty) {
-        // Loading over unsaved work is destructive: confirm first.
-        state.pendingLoadPath = path;
-        state.confirmAction = AppState::ConfirmAction::kLoad;
-        state.openConfirmRequest = true;
-      } else {
-        loadFile(state, path);
-      }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::EndPopup();
-  }
-
-  // Save modal.
-  if (state.openSaveModal) {
-    ImGui::OpenPopup("Save blueprint");
-    state.openSaveModal = false;
-  }
-  if (ImGui::BeginPopupModal("Save blueprint", nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize)) {
-    inputTextString("Path##save", state.modalPath, 360.0f);
-    if (ImGui::Button("Save", ImVec2(120, 0))) {
-      saveFile(state, state.modalPath);
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::EndPopup();
-  }
-
   // Confirm modal: destructive New, or Load over unsaved work. Opened
   // one-shot via openConfirmRequest so the popup is never asked to open
-  // from inside another popup's frame.
+  // from inside another popup's frame. (Load/Save no longer have imgui
+  // path modals — those are native dialogs, run outside the frame.)
   if (state.openConfirmRequest) {
     ImGui::OpenPopup("Confirm");
     state.openConfirmRequest = false;
@@ -645,6 +699,17 @@ int runApp(const std::string &loadPath) {
     std::fprintf(stderr, "blueprint_editor: glfwInit failed\n");
     return 1;
   }
+
+  // --- NFDe (native file dialogs) ---------------------------------------------
+  // A failed init is not fatal: the editor still runs, File > Open / Save
+  // just report the dialog error in the status bar.
+  if (NFD::Init() != NFD_OKAY) {
+    const char *error = NFD::GetError();
+    std::fprintf(stderr,
+                 "blueprint_editor: NFD_Init failed (%s) — file dialogs "
+                 "will not work\n",
+                 error ? error : "unknown");
+  }
   // Compatibility 2.1: the widest desktop GL context imgui's OpenGL3
   // backend accepts; the backend's own shader is #version 130.
   glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
@@ -686,6 +751,10 @@ int runApp(const std::string &loadPath) {
   bool layoutDone = false;
   while (!glfwWindowShouldClose(window)) {
     glfwPollEvents();
+
+    // Native file dialogs (File > Open / Save) run here, outside the imgui
+    // frame: they block in the platform's own modal loop.
+    runPendingFileDialog(state, window);
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
@@ -789,6 +858,9 @@ int runApp(const std::string &loadPath) {
   ImGui_ImplOpenGL3_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImGui::DestroyContext();
+  // NFD before glfwTerminate: on Wayland NFD may still reference the
+  // wl_display GLFW owns.
+  NFD::Quit();
   glfwDestroyWindow(window);
   glfwTerminate();
   return 0;

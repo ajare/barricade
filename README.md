@@ -29,12 +29,29 @@ cmake -S . -B build-tools -DBARRICADE_BUILD_TOOLS=ON
 cmake --build build-tools -j
 ```
 
+or the equivalent convenience script (extra arguments are forwarded to
+cmake, e.g. `-DCMAKE_PREFIX_PATH=$HOME/.local`; the build directory can
+be overridden with `BUILD_DIR=...`):
+
+```sh
+./build_editor.sh
+```
+
 The binary lands at `build-tools/tools/blueprint_editor/blueprint_editor`.
 
-### GLFW dependency
+### GLFW and NFD dependencies
 
-imgui and nlohmann/json are vendored under `third_party/` (nothing is
-fetched at build time), but GLFW is a system dependency:
+imgui, nlohmann/json and nativefiledialog-extended (the native
+open/save dialogs behind File > Open / Save) are vendored under
+`third_party/` (nothing is fetched at build time), but GLFW and the
+dialog backends' platform libraries are system dependencies. On Linux,
+the editor picks NFD's backend at configure time: the GTK backend if
+`gtk+-3.0` dev headers (`libgtk-3-dev`) are present, otherwise the
+xdg-desktop-portal backend (`libdbus-1-dev`; force it with
+`-DNFD_PORTAL=ON`), failing with install hints if neither is found.
+`libwayland-dev` is needed for Wayland window parenting either way.
+
+GLFW itself:
 
 - If your distribution ships a usable GLFW (`libglfw3-dev`), the commands
   above are all you need.

@@ -1,0 +1,13 @@
+nativefiledialog-extended v1.4.1
+commit: 65b2f070a0fcfee0d453a64e770a217ab0b6ff4f
+source: https://github.com/btzy/nativefiledialog-extended
+  (a mirror of mlabbe/nativefiledialog-extended, used because the
+  upstream repository was not fetchable at vendoring time; Zlib)
+vendored: src/ + CMakeLists.txt + LICENSE, unmodified, plus the single
+  wayland-protocols xml consumed by src/CMakeLists.txt (upstream keeps
+  wayland-protocols as a submodule at commit
+  88223018d1b578d0d8869866da66d9608e05f928; only
+  unstable/xdg-foreign/xdg-foreign-unstable-v1.xml is vendored).
+note: consumed via add_subdirectory from tools/blueprint_editor with
+  tests and install targets off; the platform backend selection
+  (GTK3 / xdg-desktop-portal on Linux, Win32, Cocoa) is nfd's own.

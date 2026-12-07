@@ -70,9 +70,23 @@ target_compile_definitions(imgui PRIVATE GLFW_INCLUDE_NONE)
 # IMGUI_IMPL_GLFW_DISABLE_X11 macro (no source modification) when the
 # linked GLFW lacks them — e.g. a Wayland-only source build. The failure
 # mode is safe: floating-window polish under X11, never a broken build.
+#
+# The Wayland check feeds nfd's GLFW glue header the same way (dialog
+# window parenting under Wayland); an absent platform degrades to an
+# unparented dialog, never a broken build.
 include(CheckCXXSourceCompiles)
 set(_saved_required_libs "${CMAKE_REQUIRED_LIBRARIES}")
-set(CMAKE_REQUIRED_LIBRARIES glfw3::glfw)
+# try_compile cannot forward ALIAS targets, and the namespaced glfw3::glfw
+# above may be an alias to the plain `glfw` target (Debian's config exports
+# only the plain one). Run the checks against whichever target is real.
+set(_glfw_check_target glfw3::glfw)
+if(TARGET glfw3::glfw)
+  get_target_property(_glfw_aliased_target glfw3::glfw ALIASED_TARGET)
+  if(_glfw_aliased_target)
+    set(_glfw_check_target "${_glfw_aliased_target}")
+  endif()
+endif()
+set(CMAKE_REQUIRED_LIBRARIES "${_glfw_check_target}")
 check_cxx_source_compiles("
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -80,10 +94,80 @@ check_cxx_source_compiles("
 #include <GLFW/glfw3native.h>
 int main() { return glfwGetX11Display() == nullptr; }
 " BARRICADE_GlfwExportsX11)
+check_cxx_source_compiles("
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_WAYLAND
+#include <GLFW/glfw3native.h>
+int main() { return glfwGetWaylandWindow(nullptr) == nullptr; }
+" BARRICADE_GlfwExportsWayland)
 set(CMAKE_REQUIRED_LIBRARIES "${_saved_required_libs}")
 if(NOT BARRICADE_GlfwExportsX11)
   target_compile_definitions(imgui PRIVATE IMGUI_IMPL_GLFW_DISABLE_X11)
 endif()
+
+# ---------------------------------------------------------------------------
+# Vendored nativefiledialog-extended (NFDe): the native open/save dialogs
+# behind File > Open / File > Save. See third_party/nfd/VERSION +
+# MANIFEST.sha256. nfd's own CMake selects the platform backend (Win32 on
+# Windows, Cocoa on macOS); its tests and install targets are kept off.
+#
+# Linux backend selection: nfd needs gtk+-3.0 for its GTK backend or
+# dbus-1 for the xdg-desktop-portal backend. This repo was developed
+# against Wayland-only boxes, which may have neither GTK dev headers nor
+# a preference for one backend — so probe both and pick whichever exists
+# (GTK preferred; the portal backend is the Wayland-native fallback). An
+# explicit -DNFD_PORTAL=ON/OFF always wins over the probe.
+# ---------------------------------------------------------------------------
+if(UNIX AND NOT APPLE AND NOT WIN32)
+  find_package(PkgConfig QUIET)
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(_barricade_nfd_gtk QUIET gtk+-3.0)
+    pkg_check_modules(_barricade_nfd_dbus QUIET dbus-1)
+    # Which backend to use:
+    # - the recorded NFD_PORTAL (an explicit -D, or an earlier probe) when
+    #   its backend is actually available;
+    # - otherwise whichever backend is available (GTK preferred), so a
+    #   stale cache entry or a missing dev package can't wedge the build —
+    #   nfd's own option() caches an OFF default before its GTK check, so
+    #   a failed configure leaves exactly that trap behind;
+    # - otherwise fail with install hints.
+    if((DEFINED NFD_PORTAL AND NFD_PORTAL AND _barricade_nfd_dbus_FOUND) OR
+       (DEFINED NFD_PORTAL AND NOT NFD_PORTAL AND _barricade_nfd_gtk_FOUND))
+      # Recorded choice is satisfiable; leave it alone.
+    elseif(_barricade_nfd_gtk_FOUND)
+      message(STATUS "nfd backend: GTK (gtk+-3.0)")
+      set(NFD_PORTAL OFF CACHE BOOL
+          "nfd Linux backend: ON = xdg-desktop-portal, OFF = GTK" FORCE)
+    elseif(_barricade_nfd_dbus_FOUND)
+      message(STATUS
+        "gtk+-3.0 not available — building nfd with the xdg-desktop-portal "
+        "backend (dbus-1)")
+      set(NFD_PORTAL ON CACHE BOOL
+          "nfd Linux backend: ON = xdg-desktop-portal, OFF = GTK" FORCE)
+    else()
+      message(FATAL_ERROR
+        "nfd needs a file-dialog backend on Linux, and neither gtk+-3.0 "
+        "nor dbus-1 was found. Install one of:\n"
+        "  - gtk+-3.0 dev headers (libgtk-3-dev on Debian/Ubuntu) for the "
+        "GTK backend, or\n"
+        "  - dbus-1 dev headers (libdbus-1-dev) for the xdg-desktop-portal "
+        "backend.\n"
+        "wayland-client + wayland-scanner (libwayland-dev) are also "
+        "required for Wayland window parenting either way.")
+    endif()
+  endif()
+endif()
+# Cache entries, not normal variables: nfd declares
+# cmake_minimum_required(3.10), which unsets CMP0077 in its scope — and
+# under an unset CMP0077, option() warns whenever a normal variable of
+# the same name is in scope. Pre-seeded cache entries keep nfd's option()
+# calls quiet (and authoritative).
+set(NFD_BUILD_TESTS OFF CACHE BOOL "Build tests for nfd" FORCE)
+set(NFD_INSTALL OFF CACHE BOOL "Generate install target for nfd" FORCE)
+add_subdirectory(
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/nfd
+  ${CMAKE_CURRENT_BINARY_DIR}/nfd)
 
 # ---------------------------------------------------------------------------
 # editor_lib: the testable core of the tool.
@@ -112,7 +196,17 @@ target_link_libraries(blueprint_editor PRIVATE
   editor_lib
   imgui
   glfw3::glfw
+  nfd::nfd
 )
+# Tell app.cpp which native platforms the linked GLFW exposes, so the
+# nfd GLFW glue header only references symbols that exist (see the
+# configure-time checks above).
+foreach(_glfw_platform X11 Wayland)
+  if(BARRICADE_GlfwExports${_glfw_platform})
+    target_compile_definitions(blueprint_editor PRIVATE
+      BARRICADE_GlfwExports${_glfw_platform})
+  endif()
+endforeach()
 
 # The GLFW shared library usually lives outside the default loader path
 # (e.g. a source-built prefix under ~/.local); bake its directory into the

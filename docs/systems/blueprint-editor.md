@@ -32,7 +32,19 @@ fresh default build producing the identical test suite minus the
 | --- | --- | --- |
 | dear imgui | Vendored, `docking` branch | Docking is a *branch*, not a master-branch flag. Pinned commit + `VERSION` + `MANIFEST.sha256` in `third_party/imgui/` (16 files, `imconfig.h` included). Verify with `sha256sum -c MANIFEST.sha256` from `third_party/`. |
 | nlohmann/json | Vendored, single header | v3.11.3 at `third_party/nlohmann/json.hpp` + `VERSION`. Exposed to consumers as the `nlohmann_json` interface target (include root `third_party/`). |
+| nativefiledialog-extended | Vendored | v1.4.1 at `third_party/nfd/` + `VERSION` + `MANIFEST.sha256`. Native open/save dialogs behind File > Open / Save; consumed via `add_subdirectory` with nfd's own tests and install targets off. |
 | GLFW | System dep, **not** vendored | Tooling-only. See below for Wayland-only boxes. |
+
+NFD's platform backends need system packages: on Linux, `gtk+-3.0`
+(`libgtk-3-dev`) for the GTK backend or `dbus-1` (`libdbus-1-dev`) for
+the xdg-desktop-portal backend, plus `wayland-client` and
+`wayland-scanner` (`libwayland-dev`) for Wayland window parenting. The
+tools build probes for the two backends at configure time and picks
+whichever exists (GTK preferred — this repo's Wayland-only development
+boxes often lack GTK dev headers, so the portal backend is the expected
+fallback there); `-DNFD_PORTAL=ON/OFF` forces a choice, and finding
+neither fails configuration with install hints. Windows and macOS get
+their native dialogs from nfd's Win32/Cocoa backends with no extra setup.
 
 GLFW on a Wayland-only box: distro packages may be absent or X11-focused.
 Building from source, Wayland-only, works and is the configuration this
@@ -57,7 +69,17 @@ Two build hardening details worth knowing:
   `check_cxx_source_compiles` and defines the backend's own supported
   `IMGUI_IMPL_GLFW_DISABLE_X11` macro when they are missing — no vendored
   source modification, and the failure mode is cosmetic (floating-window
-  polish), never a broken build.
+  polish), never a broken build. The same probe results feed nfd's GLFW
+  glue header (a Wayland probe was added alongside), so dialog window
+  parenting is enabled per platform the linked GLFW actually exposes;
+  an absent platform degrades to an unparented dialog. The probes link
+  whichever GLFW target is real — the namespaced `glfw3::glfw` may be an
+  alias, and `try_compile` cannot forward aliases.
+- **X11 `Status` macro.** `glfw3native.h` drags in the X11 headers, and
+  `X11/X.h` leaks `#define Status int` into the global namespace — which
+  would silently turn every `barricade::Status` into an `int`. `app.cpp`
+  `#undef`s `Status` after the nfd includes (imgui.h does the same
+  internally, but only for includes that precede it).
 - **No system GL headers.** The imgui target defines `GLFW_INCLUDE_NONE`
   for its own translation units: the GLFW backend would otherwise drag in
   `/usr/include/GL/gl.h`, and the OpenGL3 backend uses its own embedded
@@ -215,10 +237,15 @@ once and never reapplied): **Blueprint** (toolbar + room/door tree),
 
 ### Menu bar
 
-**File** — New, Open, Save (the same confirm-when-unsaved guards as the
-toolbar). **View** — three checkable items: **Grid** (draw the grid),
-**Snap to grid** (round dragged vertices to the nearest grid line), and
-**Runtime view** (switch between the two viewport views).
+**File** — **New** (confirm popup when there is unsaved work), **Open**
+and **Save**, which present the platform's native file dialog (NFD)
+filtered to `*.blueprint.json`. The dialog defaults to the current file's folder
+(and file name for Save); opening over unsaved work keeps the
+confirm-when-unsaved guard. The dialog runs outside the imgui frame —
+it blocks in the platform's own modal loop. **View** — three checkable
+items: **Grid** (draw the grid), **Snap to grid** (round dragged
+vertices to the nearest grid line), and **Runtime view** (switch between
+the two viewport views).
 
 The grid spacing adapts to zoom: it is the smallest step from
 `{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, …}` whose on-screen size is at least
@@ -247,9 +274,8 @@ otherwise leave a vertex following the mouse with no button held.
 
 ### Toolbar
 
-**Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
-**New** · path field · **Load** / **Save** (with a confirm when replacing
-unsaved work).
+**Add room** (5×5 square centred in view) · **Apply & compile** · **Fit**.
+(New / Open / Save live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
 per-door edge/`t`/width plus Open/Close on the compiled environment
@@ -259,6 +285,12 @@ the Runtime view, its read-only endpoints, length, and the doors sitting on
 it.
 
 ## File format (`barricade.blueprint` v1)
+
+By convention, blueprint files carry the `.blueprint.json` extension —
+the editor's native file dialogs filter on it. The loader itself is
+extension-agnostic (it validates the `format` field), so a file keeps
+loading under any name; the dialogs' "All files" entry still reaches
+other names.
 
 ```json
 {
