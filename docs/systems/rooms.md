@@ -1,14 +1,14 @@
 # Rooms and environment
 
 SIM-008 (M1 — Core simulation) fills the `Environment` ownership boundary
-with the room store: immutable room definitions, issued room identities, and
-structural connectivity between rooms.
+with the room store: immutable room definitions and issued room identities.
 
 SIM-009 splits that store in two: the authored room definitions live in a
-`Blueprint` (the edit form), while the `Environment` keeps connectivity and
-the compiled runtime forms (walls, room runtimes). See
-[blueprint-compilation.md](blueprint-compilation.md) for the split and
-[doors.md](doors.md) for the door layer built on top.
+`Blueprint` (the edit form), while the `Environment` keeps the compiled
+runtime forms (walls, room runtimes). See
+[blueprint-compilation.md](blueprint-compilation.md) for the split,
+[doors.md](doors.md) for the door layer built on top, and
+[navigation.md](navigation.md) for the routing graph (SIM-011).
 
 ## The idea
 
@@ -65,34 +65,23 @@ single issuer, and the invalid sentinel is never allocated.
 
 ## Connectivity
 
-Connectivity lives in the **Environment**, not in rooms: rooms never hold
-exit lists. `connectRooms(a, b)` records one structural edge, mirrored in
-both adjacency lists; `exits(id)` returns a room's edges sorted ascending by
-id. Since SIM-009 both endpoints must exist in the most recently compiled
-blueprint (the environment only knows compiled rooms). This single source of
-truth is what makes SIM-009's rule — *room connections and door state cannot
-disagree silently* — achievable: a door **gates traversal on top of an edge
-in this store**, never duplicates it (see [doors.md](doors.md)).
+Rooms are connected **through doors**: there is no separate connectivity
+store. SIM-011 removed SIM-008's explicit `connectRooms` / `exits` /
+`isConnected` store; doors are now the single source of connectivity, and
+the navigation graph is the single query surface for routing (see
+[navigation.md](navigation.md)). This is what makes SIM-009's rule — *room
+connections and door state cannot disagree silently* — trivially true: there
+is no second store.
 
-`exits()` is structural (does an edge exist); passability-aware queries live
-on the door side (`Environment::isPassable`) without redefining it.
-
-`compile` also **prunes connectivity to the compiled rooms**: re-compiling
-the same blueprint keeps every edge (the normal grow-only flow), but
-compiling a blueprint that dropped a connected room removes that edge, so
-`exits_` never references a room the environment does not know.
-
-Disconnected regions need no special modelling: a room with no edges is
-simply in another component.
+Disconnected regions need no special modelling: a room with no doors is
+simply isolated.
 
 ## Determinism
 
-All backing stores are ordered (`std::map` keyed by `RoomId`, adjacency
-vectors kept sorted). Ids issue ascending, exits iterate ascending, and
-`rooms()` iterates all rooms in id order — identical operation sequences
-produce identical ids, exits and query results in every environment, and
-connection *order* never changes the result. No hash order, no pointer
-values.
+All backing stores are ordered (`std::map` keyed by `RoomId`). Ids issue
+ascending, and `rooms()` iterates all rooms in id order — identical operation
+sequences produce identical ids and query results in every environment. No
+hash order, no pointer values.
 
 ## Geometry helpers
 
@@ -106,8 +95,9 @@ testability beat cleverness.
 
 ## Boundaries
 
-- **No navigation logic**: the Environment stores edges and answers
-  existence/order questions; SIM-011 builds algorithms on top.
+- **No navigation logic here**: rooms hold no connectivity and answer no
+  routing questions; the navigation graph (SIM-011) does, built from doors
+  (see [navigation.md](navigation.md)).
 - **No runtime room mutation** in M1: doors (SIM-009) carry the mutable
   state; rooms themselves have nothing mutable yet.
 - **No events** for room operations: nothing consumes them yet.
@@ -121,6 +111,7 @@ testability beat cleverness.
 - Tests: `tests/test_room_definitions.cpp` (tag `[room]`)
 - Related: [blueprint-compilation.md](blueprint-compilation.md) (the
   SIM-009 edit/runtime split), [doors.md](doors.md) (SIM-009),
+  [navigation.md](navigation.md) (SIM-011 routing),
   [world-state.md](world-state.md) (SIM-003 ownership),
   [entity-system.md](entity-system.md) (SIM-002 scope rule),
   [core-types.md](../types/core-types.md) (SIM-001 ids, `Vec2`),

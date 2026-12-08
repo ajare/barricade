@@ -3,7 +3,7 @@
 SIM-009 (M1 — Core simulation) splits the environment into two owners:
 the **Blueprint** holds the authored, edit-form data (room and door
 definitions), and the **Environment** holds the runtime forms derived from
-it (walls, room runtimes, door runtimes, connectivity). This doc explains
+it (walls, room runtimes, door runtimes, the navigation graph). This doc explains
 the split, the shapes on each side, and what `compile()` does.
 
 ## The idea: edit forms vs runtime forms
@@ -68,11 +68,11 @@ what keeps them addressable across recompiles.
 - `roomsRuntime()` — each compiled room's boundary as wall indices, in
   ring order;
 - `doorsRuntime()` — the compiled doors in blueprint definition order;
-- connectivity (`connectRooms` / `isConnected` / `exits`) — explicit
-  structural edges, unchanged from SIM-008 except that endpoints are now
-  validated against the most recently compiled blueprint. Connectivity is
-  **not derived** from geometry and survives recompiles; doors gate
-  traversal on top of it, never duplicate it (see [doors.md](doors.md)).
+- the navigation graph — a weighted, undirected graph of rooms and doors,
+  **rebuilt on every compile** in the same locals-build-then-commit pass.
+  Doors are the single source of connectivity: SIM-011 removed the former
+  `connectRooms` / `exits` store and its pruning pass (see
+  [navigation.md](navigation.md)).
 
 Rooms and doors are **not entities** here either — the environment holds
 no parallel object store.
@@ -105,7 +105,7 @@ The pipeline, in order:
    orientation (east, or north when vertical), sorted by endpoint
    coordinates, and near-identical segments within the tolerance collapse
    into a single wall. Two rooms sharing a boundary reference the *same*
-   wall — connectivity and door state cannot silently diverge from it.
+   wall — door state cannot silently diverge from the room structure.
 4. **Build room runtimes.** Each room's ring becomes its wall indices, in
    ring order; an edge cut into several walls appears as consecutive
    entries.
@@ -114,10 +114,13 @@ The pipeline, in order:
    space, so no geometric round-trip error is introduced; the runtime door
    records the wall index, the position along that wall, and a fresh
    `DoorStatus::kClosed`.
-6. **Commit.** Everything is built in locals and move-assigned at the end
+6. **Build the navigation graph.** One edge per door (both directions),
+   derived from the freshly compiled room and door runtimes; the graph is
+   assembled in locals alongside the other runtime state (see
+   [navigation.md](navigation.md)).
+7. **Commit.** Everything is built in locals and move-assigned at the end
    (moves are no-throw), so an exception mid-compile — an allocation
    failure, say — leaves the previous runtime state fully intact.
-   Connectivity is then pruned to the compiled rooms (see rooms.md).
 
 Two consequences worth stating plainly:
 
@@ -132,8 +135,9 @@ Two consequences worth stating plainly:
 
 - **Validate-once**: a definition that exists is valid; compile treats
   them as invariants and contains no re-validation.
-- **Strong guarantee** on `compile` (build-then-move) and on
-  `connectRooms` (two-insert rollback via the no-throw `removeExit`).
+- **Strong guarantee** on `compile` (build-then-move); path queries
+  (`findPath`) fail safe on invalid input (the only throw is `std::bad_alloc`
+  on allocation failure).
 - **Fail-safe queries**: unknown door coordinates are impassable; unknown
   ids return empty spans or `nullptr`/`nullopt`.
 - **Determinism**: identical blueprints compile identically, including
@@ -143,9 +147,9 @@ Two consequences worth stating plainly:
 ## Boundaries
 
 - **No door events, no locks/keys, no physical traversal** in SIM-009:
-  status mutation and passability queries only. Later M1 tickets consume
-  `isPassable` (SIM-011 navigation) and may add event/notification
-  plumbing.
+  status mutation and passability queries only. SIM-011 consumes doors for
+  navigation *planning* (weighted routes, see [navigation.md](navigation.md));
+  physical traversal/movement remains SIM-012.
 - **No incremental compile**: a full rebuild per compile is deliberate at
   authored scale (rooms have tens of vertices); optimisation belongs to a
   profiling ticket, not to correctness.
@@ -160,5 +164,6 @@ Two consequences worth stating plainly:
   `tests/test_room_definitions.cpp` (tag `[room]`)
 - Related: [doors.md](doors.md) (SIM-009 door layer),
   [rooms.md](rooms.md) (SIM-008 room store),
+  [navigation.md](navigation.md) (SIM-011 routing graph),
   [world-state.md](world-state.md) (SIM-003 ownership),
   `CONTEXT.md` (Room/Wall/Door/Blueprint glossary)

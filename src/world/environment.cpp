@@ -1,7 +1,8 @@
-// SIM-008/SIM-009: Environment implementation — structural connectivity
-// (SIM-008) and the compile pipeline that builds the runtime forms
-// (SIM-009). See environment.hpp for the ownership model, the edit/runtime
-// split and the guarantees.
+// SIM-008/SIM-009/SIM-011: Environment implementation — the compile pipeline
+// that builds the runtime forms (SIM-008/009), the door operations (SIM-009)
+// and the navigation graph rebuild (SIM-011). SIM-011 removed SIM-008's
+// explicit connectivity store. See environment.hpp for the ownership model
+// and the guarantees.
 
 #include "barricade/world/environment.hpp"
 
@@ -282,110 +283,39 @@ void Environment::compile(const Blueprint &blueprint) {
   }
 
   // -----------------------------------------------------------------------
-  // 6. Commit. All heavy work happened in locals; the move-assignments
+  // 6. Navigation graph (SIM-011): rebuilt from the fresh rooms and doors.
+  //    Built here, in locals, so the commit below stays no-throw and the
+  //    strong guarantee covers the graph too. Structure changes only at
+  //    compile; door open/close never touches the graph (weights resolve
+  //    live at query time).
+  // -----------------------------------------------------------------------
+  NavigationGraph navigation = NavigationGraph::build(roomsRuntime, doors);
+
+  // -----------------------------------------------------------------------
+  // 7. Commit. All heavy work happened in locals; the move-assignments
   //    below are no-throw, so an exception anywhere above leaves the
   //    previous runtime state fully intact (strong guarantee).
   // -----------------------------------------------------------------------
   walls_ = std::move(walls);
   roomsRuntime_ = std::move(roomsRuntime);
   doorsRuntime_ = std::move(doors);
-
-  // Prune connectivity to the compiled rooms: exits_ must never reference a
-  // room the environment does not know. Compiling the same blueprint (the
-  // normal grow-only flow) keeps every edge; compiling a blueprint that
-  // dropped a connected room removes that edge. No-throw: erase/remove_if
-  // do not allocate.
-  for (auto row = exits_.begin(); row != exits_.end();) {
-    if (roomsRuntime_.find(row->first) == roomsRuntime_.end()) {
-      row = exits_.erase(row);
-      continue;
-    }
-    std::vector<RoomId> &list = row->second;
-    list.erase(std::remove_if(list.begin(), list.end(),
-                              [&](RoomId id) {
-                                return roomsRuntime_.find(id) ==
-                                       roomsRuntime_.end();
-                              }),
-               list.end());
-    if (list.empty()) {
-      row = exits_.erase(row);
-    } else {
-      ++row;
-    }
-  }
+  navigation_ = std::move(navigation);
 }
 
 // ---------------------------------------------------------------------------
-// Structural connectivity (SIM-008)
+// Navigation (SIM-011)
 // ---------------------------------------------------------------------------
 
-Status Environment::connectRooms(RoomId a, RoomId b) {
-  if (!hasCompiledRoom(a) || !hasCompiledRoom(b)) {
-    // The environment only knows rooms from the most recent compile.
-    return Status::kFailure;
-  }
-  if (a == b) {
-    // A room is not connected to itself; the navigation graph (SIM-011)
-    // never needs a self-loop.
-    return Status::kFailure;
-  }
-  if (isConnected(a, b)) {
-    // Explicit rejection rather than silent idempotence: callers cannot
-    // assume connectRooms is a no-op when already connected.
-    return Status::kFailure;
-  }
-  // Record the edge in both adjacency lists with a strong guarantee. The two
-  // inserts are not jointly no-throw (each may allocate), so if the second one
-  // throws we undo the first: otherwise the graph would carry a one-sided edge
-  // that isConnected(a, b) sees but isConnected(b, a) does not, breaking the
-  // symmetry invariant this class documents.
-  addExitSorted(a, b);
-  try {
-    addExitSorted(b, a);
-  } catch (...) {
-    removeExit(a, b);
-    throw;
-  }
-  return Status::kOk;
+PathResult Environment::findPath(RoomId from, RoomId to,
+                                 std::vector<RoomId> &outPath) const {
+  // The graph is the single query surface: Dijkstra over live-weighted
+  // edges, validated against the compiled room set. Invalid input is
+  // fail-safe; the only throw is std::bad_alloc on allocation failure.
+  return navigation_.shortestPath(*this, from, to, outPath);
 }
 
-bool Environment::isConnected(RoomId a, RoomId b) const noexcept {
-  const auto row = exits_.find(a);
-  if (row == exits_.end() || a == b) {
-    return false;
-  }
-  return std::binary_search(row->second.begin(), row->second.end(), b);
-}
-
-std::span<const RoomId> Environment::exits(RoomId id) const noexcept {
-  const auto row = exits_.find(id);
-  if (row == exits_.end()) {
-    return {};
-  }
-  return {row->second.data(), row->second.size()};
-}
-
-void Environment::addExitSorted(RoomId owner, RoomId exitId) {
-  // operator[] creates the row on first use: adjacency entries are no
-  // longer pre-created at addRoom time (the room store moved to Blueprint).
-  std::vector<RoomId> &row = exits_[owner];
-  row.insert(std::lower_bound(row.begin(), row.end(), exitId), exitId);
-}
-
-void Environment::removeExit(RoomId owner, RoomId exitId) {
-  const auto row = exits_.find(owner);
-  if (row == exits_.end()) {
-    return;
-  }
-  std::vector<RoomId> &list = row->second;
-  const auto it = std::lower_bound(list.begin(), list.end(), exitId);
-  if (it != list.end() && *it == exitId) {
-    list.erase(it);
-  }
-}
-
-bool Environment::hasCompiledRoom(RoomId id) const noexcept {
-  return roomsRuntime_.find(id) != roomsRuntime_.end();
+const NavigationGraph &Environment::navigation() const noexcept {
+  return navigation_;
 }
 
 // ---------------------------------------------------------------------------

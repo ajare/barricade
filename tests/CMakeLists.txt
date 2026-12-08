@@ -25,6 +25,7 @@ add_executable(barricade_tests
   test_harness.cpp
   test_room_definitions.cpp
   test_doors.cpp
+  test_navigation.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE

@@ -2,7 +2,8 @@
 
 /// \file
 /// \brief Environment: owner of the runtime (built) environment data
-/// (SIM-003 ownership boundary; filled by SIM-008, split by SIM-009).
+/// (SIM-003 ownership boundary; filled by SIM-008, split by SIM-009,
+/// navigation added by SIM-011).
 ///
 /// SIM-009 introduced the edit/runtime split: the authored inputs live in a
 /// \c Blueprint (rooms and doors as designed), and the \c Environment owns
@@ -11,20 +12,24 @@
 ///   rings and shared between rooms that share a boundary;
 /// - \c RoomRuntime — each room's boundary as wall references;
 /// - \c DoorRuntime — each door's resolved placement plus its live status;
-/// - structural connectivity (\c connectRooms / \c exits): explicit room-to-
-///   room edges, unchanged from SIM-008. Doors gate traversal on top of
-///   connectivity; they never duplicate it.
+/// - the navigation graph (\c NavigationGraph, SIM-011) — the weighted room
+///   graph built from doors: vertices are rooms, edges are door-derived
+///   links. SIM-011 removed SIM-008's explicit connectivity store
+///   (\c connectRooms / \c exits): doors are the single source of
+///   connectivity, and the graph is its single query surface.
 ///
 /// \par Compilation
 /// \c compile(const Blueprint&) is the single writer of the derived runtime
 /// state: it discards the previous walls / room runtimes / door runtimes and
-/// rebuilds them from scratch, so nothing can go stale when rooms or doors
-/// are added. Compilation is explicit — the caller mutates the blueprint,
-/// then compiles; the environment never observes blueprint mutations. A
-/// compile **resets every door status to \c DoorStatus::kClosed** (runtime
-/// state is derived, not persisted). Connectivity (\c exits_) is not
-/// derived and survives recompiles. See
-/// docs/systems/blueprint-compilation.md for the full pipeline.
+/// navigation graph and rebuilds them from scratch, so nothing can go stale
+/// when rooms or doors are added. Compilation is explicit — the caller
+/// mutates the blueprint, then compiles; the environment never observes
+/// blueprint mutations. A compile **resets every door status to
+/// \c DoorStatus::kClosed** (runtime state is derived, not persisted). The
+/// navigation graph is rebuilt in the same pass — its structure changes only
+/// at compile; door open/close never touches it (edge weights are read live
+/// at query time). See docs/systems/blueprint-compilation.md for the full
+/// pipeline.
 ///
 /// \par What rooms and doors are not
 /// Per the SIM-002 scope rule, rooms and doors are explicit data structures,
@@ -35,40 +40,46 @@
 /// \par Determinism
 /// All backing stores are ordered: the wall list is emitted in a canonical,
 /// deterministic order, room runtimes iterate in \c RoomId order, door
-/// runtimes follow blueprint definition order, and adjacency lists are kept
-/// sorted. Query results never depend on pointer values, hash order, or
-/// operation interleaving beyond the operation sequence itself.
+/// runtimes follow blueprint definition order, and the navigation graph's
+/// vertices and adjacency follow the same orders. Query results never depend
+/// on pointer values, hash order, or operation interleaving beyond the
+/// operation sequence itself.
 ///
 /// \par Exception safety
-/// \c compile builds all runtime state in locals and move-assigns at the
-/// end (moves are no-throw), giving a strong guarantee: an allocation
-/// failure mid-compile leaves the previous runtime state intact. \c
-/// connectRooms keeps SIM-008's strong guarantee: the two adjacency inserts
-/// are rolled back via \c removeExit — which allocates nothing and cannot
-/// throw — if the second throws, so no one-sided edge is ever left behind.
+/// \c compile builds all runtime state — including the navigation graph —
+/// in locals and move-assigns at the end (moves are no-throw), giving a
+/// strong guarantee: an allocation failure mid-compile leaves the previous
+/// runtime state intact.
 ///
 /// \par Scope of SIM-009
 /// Door status mutation (open/close) and passability queries only: no door
 /// removal, no door events, no locks/keys, no physical traversal (later M1
 /// tickets consume \c isPassable).
+///
+/// \par Scope of SIM-011
+/// Navigation graph ownership and querying: the graph is rebuilt by
+/// \c compile and queried through \c findPath; edge weights come from the
+/// \c edgeWeight seam (navigation.hpp). SIM-008's explicit connectivity
+/// (\c connectRooms / \c exits) was removed in the same change: doors are
+/// the single source of connectivity. See docs/systems/navigation.md.
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/status.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/door.hpp"
+#include "barricade/world/navigation.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/wall.hpp"
 
 #include <cstddef>
 #include <map>
 #include <optional>
-#include <span>
 #include <vector>
 
 namespace barricade {
 
 /// \brief Owner of runtime environment data: walls, room runtimes, doors,
-/// connectivity.
+/// navigation.
 class Environment {
 public:
   /// \brief Construct an empty environment: no walls, no doors, no
@@ -77,16 +88,14 @@ public:
 
   /// \brief Rebuild all runtime state from a blueprint.
   ///
-  /// Discards the previous \c walls(), \c roomsRuntime() and
-  /// \c doorsRuntime() and rebuilds them from the blueprint's definitions:
-  /// room edges are merged into collinear runs and cut at every vertex
-  /// position lying on them (atomic walls), shared boundaries collapse to
-  /// single walls referenced by both rooms, and every door definition is
-  /// resolved to the wall containing its authored point. Door statuses reset
-  /// to \c DoorStatus::kClosed. Connectivity (\c exits_) is not derived, so
-  /// it survives recompiles — except that edges referencing rooms absent
-  /// from the compiled blueprint are pruned, keeping the invariant that the
-  /// environment never knows an uncompiled room.
+  /// Discards the previous \c walls(), \c roomsRuntime(), \c doorsRuntime()
+  /// and navigation graph and rebuilds them from the blueprint's
+  /// definitions: room edges are merged into collinear runs and cut at every
+  /// vertex position lying on them (atomic walls), shared boundaries collapse
+  /// to single walls referenced by both rooms, every door definition is
+  /// resolved to the wall containing its authored point, and the navigation
+  /// graph is rebuilt from the fresh doors and rooms. Door statuses reset to
+  /// \c DoorStatus::kClosed.
   ///
   /// Strong guarantee: the new state is built entirely in locals and
   /// move-assigned at the end, so an exception (e.g. allocation failure)
@@ -97,35 +106,29 @@ public:
   void compile(const Blueprint &blueprint);
 
   // -------------------------------------------------------------------------
-  // Structural connectivity (SIM-008; validated against the compiled rooms)
+  // Navigation (SIM-011)
   // -------------------------------------------------------------------------
 
-  /// \brief Record that two rooms are connected, in both directions.
+  /// \brief The shortest route between two rooms under the current door
+  /// state.
   ///
-  /// Connectivity is explicit and geometric-independent (SIM-008): rooms do
-  /// not need to share a wall to be connected. Doors (SIM-009) gate
-  /// traversal on top of these edges; they never duplicate them.
-  ///
-  /// Both ids must exist in the **most recently compiled blueprint** (the
-  /// environment only knows compiled rooms); compile a blueprint after
-  /// adding rooms, before connecting them.
-  ///
-  /// \return \c Status::kOk and both adjacency lists updated; \c
-  ///   Status::kFailure with no state change if either id is unknown, the
-  ///   ids are equal (no self-loops), or the rooms are already connected
-  ///   (explicit rejection rather than silent idempotence).
-  Status connectRooms(RoomId a, RoomId b);
+  /// Runs Dijkstra over \c navigation() with live edge weights (the
+  /// \c edgeWeight seam): base \c 1.0 for open/broken/destroyed doors, base
+  /// + 1 for closed doors, infinite for locked doors (never relaxed). On
+  /// \c PathResult::kOk, \c outPath is \c [from, …, to] inclusive; on any
+  /// other result \c outPath is cleared. Unknown room ids (including the
+  /// invalid sentinel) and \c from == \c to yield
+  /// \c PathResult::kInvalidEndpoints. Invalid input is fail-safe and never
+  /// throws; the only throw is \c std::bad_alloc on allocation failure.
+  PathResult findPath(RoomId from, RoomId to,
+                      std::vector<RoomId> &outPath) const;
 
-  /// \brief True iff a structural edge exists between \c a and \c b.
+  /// \brief The compiled navigation graph: vertices are rooms, one edge per
+  /// door.
   ///
-  /// Symmetric by construction. False for unknown ids and for \c a == \c b.
-  bool isConnected(RoomId a, RoomId b) const noexcept;
-
-  /// \brief The sorted list of rooms connected to \c id.
-  ///
-  /// Empty span for unknown ids. Structural only: door state does not
-  /// appear here (check \c isPassable for traversal).
-  std::span<const RoomId> exits(RoomId id) const noexcept;
+  /// Rebuilt by every \c compile; never touched by door open/close (weights
+  /// resolve live through each edge's door reference).
+  const NavigationGraph &navigation() const noexcept;
 
   // -------------------------------------------------------------------------
   // Doors (SIM-009): mutation and passability queries
@@ -156,7 +159,9 @@ public:
   /// Derived directly from the door's live \c DoorStatus via
   /// \c statusAllowsPassage — there is no separate passability flag, so the
   /// answer always reflects the current state. False for unknown doors
-  /// (fail-safe: no door, no passage).
+  /// (fail-safe: no door, no passage). Note this is the *physical*
+  /// passability question (unassisted passage); navigation plans routes a
+  /// character can open its way along — see navigation.hpp's cost policy.
   bool isPassable(RoomId room, std::size_t edgeIndex, float t) const;
 
   /// \brief The door's current status, or \c std::nullopt if no door exists
@@ -181,19 +186,6 @@ public:
   const std::vector<DoorRuntime> &doorsRuntime() const noexcept;
 
 private:
-  /// \brief Insert \c exitId into \c owner's adjacency list, keeping it
-  /// sorted. Creates the list if absent.
-  void addExitSorted(RoomId owner, RoomId exitId);
-
-  /// \brief Erase \c exitId from \c owner's adjacency list; no-op if absent.
-  ///
-  /// Rollback half of \c connectRooms' strong guarantee. Does not allocate
-  /// and cannot throw, so it is safe to call from a catch block.
-  void removeExit(RoomId owner, RoomId exitId);
-
-  /// \brief True iff \c id exists in the most recently compiled blueprint.
-  bool hasCompiledRoom(RoomId id) const noexcept;
-
   /// \brief The runtime door at the authoring coordinates, or \c nullptr.
   ///
   /// Matches (room, edgeIndex, t) within \c kGeometryEpsilon.
@@ -213,10 +205,8 @@ private:
   /// Compiled doors, in blueprint definition order.
   std::vector<DoorRuntime> doorsRuntime_;
 
-  /// Structural adjacency: room id -> sorted list of connected room ids.
-  /// Survives recompiles (connectivity is explicit, not derived); looked up
-  /// defensively, so rooms without an entry are simply unconnected.
-  std::map<RoomId, std::vector<RoomId>> exits_;
+  /// Navigation graph: rebuilt by every compile, queried through findPath.
+  NavigationGraph navigation_;
 };
 
 } // namespace barricade

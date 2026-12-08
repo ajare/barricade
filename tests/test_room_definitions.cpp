@@ -1,16 +1,17 @@
 // SIM-008: Room definitions tests (migrated to the Blueprint/Environment
-// split by SIM-009).
+// split by SIM-009; connectivity tests removed by SIM-011).
 //
-// Covers the ticket's acceptance criteria: rooms can be created and
-// connected, disconnected regions are representable, connectivity queries
-// are deterministic, and room data can be constructed in tests (without a
-// world). Also covers the shape-validation rules R1–R5 and the geometry
-// helpers. See docs/proposals/sim-008-room-definitions.md §8.
+// Covers the shape-validation rules R1–R5, the geometry helpers, Blueprint
+// room registration, and the WorldState wiring. Room-to-room connectivity
+// moved with SIM-011: the explicit connectivity store was removed, and
+// routing is tested through the navigation graph in test_navigation.cpp.
+// See docs/proposals/sim-008-room-definitions.md §8 and
+// docs/proposals/sim-011-navigation-graph.md.
 //
 // SIM-009 note: the room store (ids, definitions) lives on Blueprint now;
-// Environment keeps connectivity and the compiled runtime. Rooms must be
-// compiled before they can be connected — addTestRoom below compiles after
-// every registration to model the normal author flow.
+// Environment keeps the compiled runtime. Rooms must be compiled before
+// they exist at runtime — addTestRoom below compiles after every
+// registration to model the normal author flow.
 
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/environment.hpp"
@@ -24,7 +25,6 @@
 #include <cmath>
 #include <limits>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -69,8 +69,8 @@ RoomDefinition makeRoom(const std::vector<Vec2> &vertices,
 
 /// Register a room in a blueprint, compile the environment, and return the
 /// issued id. Compiling after every registration mirrors the author flow
-/// (mutate the blueprint, then compile) and keeps the room connectable:
-/// Environment only knows rooms from the most recent compile.
+/// (mutate the blueprint, then compile): the Environment only knows rooms
+/// from the most recent compile.
 RoomId addTestRoom(Blueprint &bp, Environment &env,
                    const std::vector<Vec2> &vertices,
                    const std::string &name = "room") {
@@ -79,10 +79,6 @@ RoomId addTestRoom(Blueprint &bp, Environment &env,
   REQUIRE(bp.addRoom(def, id) == Status::kOk);
   env.compile(bp);
   return id;
-}
-
-std::vector<RoomId> asVector(std::span<const RoomId> span) {
-  return {span.begin(), span.end()};
 }
 
 } // namespace
@@ -336,112 +332,6 @@ TEST_CASE("Blueprint: room() and hasRoom() fail safely on bad ids",
   REQUIRE(bp.hasRoom(id));
 }
 
-TEST_CASE("Environment: connections are symmetric and queryable", "[room]") {
-  Blueprint bp;
-  Environment env;
-  const RoomId a = addTestRoom(bp, env, square(), "a");
-  const RoomId b = addTestRoom(bp, env, square(), "b");
-  REQUIRE(env.connectRooms(a, b) == Status::kOk);
-
-  REQUIRE(env.isConnected(a, b));
-  REQUIRE(env.isConnected(b, a));
-  REQUIRE(asVector(env.exits(a)) == std::vector<RoomId>{b});
-  REQUIRE(asVector(env.exits(b)) == std::vector<RoomId>{a});
-}
-
-TEST_CASE("Environment: exits are sorted ascending regardless of order",
-          "[room]") {
-  Blueprint bp;
-  Environment env;
-  const RoomId r1 = addTestRoom(bp, env, square(), "r1");
-  const RoomId r2 = addTestRoom(bp, env, square(), "r2");
-  const RoomId r3 = addTestRoom(bp, env, square(), "r3");
-  const RoomId r4 = addTestRoom(bp, env, square(), "r4");
-  // Connect in non-sorted order.
-  REQUIRE(env.connectRooms(r1, r3) == Status::kOk);
-  REQUIRE(env.connectRooms(r1, r4) == Status::kOk);
-  REQUIRE(env.connectRooms(r1, r2) == Status::kOk);
-  REQUIRE(asVector(env.exits(r1)) ==
-          std::vector<RoomId>{r2, r3, r4});
-}
-
-TEST_CASE("Environment: unregistered and unconnected rooms are safe",
-          "[room]") {
-  Blueprint bp;
-  Environment env;
-  const RoomId lonely = addTestRoom(bp, env, square(), "lonely");
-  REQUIRE(asVector(env.exits(lonely)).empty());
-  REQUIRE(asVector(env.exits(RoomId(999))).empty());
-  REQUIRE_FALSE(env.isConnected(lonely, RoomId(999)));
-  REQUIRE_FALSE(env.isConnected(lonely, lonely)); // not connected to itself
-}
-
-TEST_CASE("Environment: invalid connections are rejected", "[room]") {
-  Blueprint bp;
-  Environment env;
-  const RoomId a = addTestRoom(bp, env, square(), "a");
-  const RoomId b = addTestRoom(bp, env, square(), "b");
-
-  // Self-connection.
-  REQUIRE(env.connectRooms(a, a) == Status::kFailure);
-  // Unknown endpoint (never-issued and invalid).
-  REQUIRE(env.connectRooms(a, RoomId(999)) == Status::kFailure);
-  REQUIRE(env.connectRooms(a, invalidId<RoomId>()) == Status::kFailure);
-  REQUIRE(env.connectRooms(RoomId(999), b) == Status::kFailure);
-  // Duplicate connection: explicit rejection, no state change.
-  REQUIRE(env.connectRooms(a, b) == Status::kOk);
-  REQUIRE(env.connectRooms(a, b) == Status::kFailure);
-  REQUIRE(asVector(env.exits(a)) == std::vector<RoomId>{b});
-}
-
-TEST_CASE("Environment: disconnected regions are representable", "[room]") {
-  // Criterion 2: a room with no edges is simply in another component —
-  // no special modelling required.
-  Blueprint bp;
-  Environment env;
-  const RoomId a = addTestRoom(bp, env, square(), "a");
-  const RoomId b = addTestRoom(bp, env, square(), "b");
-  const RoomId isolated = addTestRoom(bp, env, square(), "isolated");
-  REQUIRE(env.connectRooms(a, b) == Status::kOk);
-
-  REQUIRE(env.isConnected(a, b));
-  REQUIRE_FALSE(env.isConnected(b, isolated));
-  REQUIRE(asVector(env.exits(isolated)).empty());
-  REQUIRE(bp.roomCount() == 3u);
-}
-
-TEST_CASE("Environment: identical operations produce identical results",
-          "[room]") {
-  // Criterion 3: determinism — no hash order, no pointer values, and no
-  // dependence on the order connections were made in (exits are sorted).
-  // Compares issued ids AND adjacency contents, and requires every
-  // operation to succeed (a silently-failing implementation would not be
-  // caught by agreement alone).
-  auto build = [](Blueprint &bp, Environment &env, bool reversedConnectOrder) {
-    const RoomId a = addTestRoom(bp, env, square(), "a");
-    const RoomId b = addTestRoom(bp, env, concaveL(), "b");
-    const RoomId c = addTestRoom(bp, env, squareCW(), "c");
-    if (reversedConnectOrder) {
-      REQUIRE(env.connectRooms(c, b) == Status::kOk);
-      REQUIRE(env.connectRooms(a, b) == Status::kOk);
-      REQUIRE(env.connectRooms(a, c) == Status::kOk);
-    } else {
-      REQUIRE(env.connectRooms(a, c) == Status::kOk);
-      REQUIRE(env.connectRooms(a, b) == Status::kOk);
-      REQUIRE(env.connectRooms(c, b) == Status::kOk);
-    }
-    return std::tuple{a, b, c, asVector(env.exits(a)), asVector(env.exits(b)),
-                      asVector(env.exits(c))};
-  };
-
-  Blueprint bp1, bp2, bp3;
-  Environment env1, env2, env3;
-  const auto expected = build(bp1, env1, false);
-  REQUIRE(build(bp2, env2, false) == expected); // same sequence → same everything
-  REQUIRE(build(bp3, env3, true) == expected);  // connection order must not matter
-  REQUIRE(bp1.roomCount() == 3u);
-}
-
 TEST_CASE("Blueprint: rooms() iterates in ascending id order", "[room]") {
   Blueprint bp;
   Environment env;
@@ -479,7 +369,7 @@ TEST_CASE("WorldState: blueprint feeds the environment after the split",
   REQUIRE(world.environment().roomsRuntime().count(id) == 1u);
 }
 // ---------------------------------------------------------------------------
-// SIM-009 hardening: finiteness gate, compile-before-connect, exits pruning
+// SIM-009 hardening: finiteness gate
 // ---------------------------------------------------------------------------
 
 TEST_CASE("RoomDefinition: non-finite vertices are rejected", "[room]") {
@@ -502,50 +392,4 @@ TEST_CASE("RoomDefinition: non-finite vertices are rejected", "[room]") {
   // The control: the plain square still passes.
   REQUIRE(isSimplePolygon(square()));
   REQUIRE(RoomDefinition::tryCreate("ok", square()).has_value());
-}
-
-TEST_CASE("Environment: rooms must be compiled before connecting", "[room]") {
-  // connectRooms validates against the most recent compile, not the
-  // blueprint: a room that exists in the blueprint but was never compiled
-  // is not connectable yet.
-  Blueprint bp;
-  Environment env;
-  const RoomDefinition def = makeRoom(square(), "a");
-  RoomId a;
-  RoomId b;
-  REQUIRE(bp.addRoom(def, a) == Status::kOk);
-  REQUIRE(bp.addRoom(def, b) == Status::kOk);
-
-  REQUIRE_FALSE(env.isConnected(a, b));
-  REQUIRE(env.connectRooms(a, b) == Status::kFailure);
-  REQUIRE(env.exits(a).empty());
-
-  env.compile(bp);
-  REQUIRE(env.connectRooms(a, b) == Status::kOk);
-  REQUIRE(env.isConnected(a, b));
-}
-
-TEST_CASE("Environment: compile prunes connectivity to uncompiled rooms",
-          "[room]") {
-  // exits_ must never reference a room the environment does not know.
-  // Compiling the same blueprint keeps every edge (the normal grow-only
-  // flow); compiling a blueprint that dropped a connected room removes
-  // that edge.
-  Blueprint bp1;
-  Environment env;
-  const RoomId a = addTestRoom(bp1, env, square(), "a");
-  const RoomId b = addTestRoom(bp1, env, square(), "b");
-  addTestRoom(bp1, env, square(), "c");
-  REQUIRE(env.connectRooms(a, b) == Status::kOk);
-
-  // Re-compiling the same blueprint keeps the edge.
-  env.compile(bp1);
-  REQUIRE(env.isConnected(a, b));
-
-  // A blueprint that contains neither room drops the connectivity.
-  Blueprint bp2;
-  env.compile(bp2);
-  REQUIRE_FALSE(env.isConnected(a, b));
-  REQUIRE(env.exits(a).empty());
-  REQUIRE(env.exits(b).empty());
 }

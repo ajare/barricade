@@ -25,6 +25,12 @@ governing whether the connection may be traversed. A door exists only
 where two rooms share a wall. Owned by the Environment.
 _Avoid_: gate, portal, hatch
 
+**Path**:
+An ordered list of rooms, starting and ending at the query endpoints, in
+which each consecutive pair of rooms is joined by a navigation edge (a
+door).
+_Avoid_: route, trajectory
+
 **Blueprint**:
 The authored specification of the built environment: its rooms and doors
 as designed. Each room and door is fixed once added; the Environment is

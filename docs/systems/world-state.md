@@ -21,7 +21,7 @@ One owner per state category, each held **by value** inside the world:
 | Entity identity (characters, threats, world objects) | `EntityRegistry` (SIM-002) |
 | Entity component state (position, health, …) | entt storages on registry entities, via the `enttRegistry()` seam |
 | Authored environment (room and door definitions, room ids) | `Blueprint` (SIM-009) |
-| Environment runtime (walls, room/door runtime forms, connectivity) | `Environment`, compiled from the `Blueprint` |
+| Environment runtime (walls, room/door runtime forms, the navigation graph) | `Environment`, compiled from the `Blueprint` |
 | Typed events (the queue and the subscription table) | `EventBus` (SIM-005) |
 | Random streams (the master seed and every stream's generator state) | `RandomService` (SIM-006) |
 | Simulation time | the world's own `SimTimePoint` |

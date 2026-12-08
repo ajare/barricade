@@ -23,7 +23,7 @@
 /// \c Blueprint at registration time (SIM-009 moved the room store and id
 /// issuance out of \c Environment): the definition is a pure value that
 /// can be built and validated in isolation (tests construct room data
-/// without a world), and connectivity references ids that only exist after
+/// without a world), and references to rooms are ids that only exist after
 /// registration.
 
 #include "barricade/core/vec2.hpp"

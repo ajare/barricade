@@ -24,6 +24,7 @@ add_library(barricade_core STATIC
   src/core/entity_registry.cpp
   src/world/blueprint.cpp
   src/world/environment.cpp
+  src/world/navigation.cpp
   src/world/room.cpp
   src/world/world_state.cpp
   src/world/scheduler.cpp

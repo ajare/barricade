@@ -102,10 +102,11 @@ doors, which is legitimate (two definitions, one wall).
 
 Compiling **resets every door status to `kClosed`**: runtime state is
 derived, not persisted. Authoring happens before play, not during it.
-Structural connectivity (`exits`) is explicit rather than derived and
-survives recompiles — a door gates traversal on top of connectivity, it
-never duplicates it, which is what makes *room connections and door state
-cannot silently diverge* achievable.
+Doors are the **single source of connectivity**: SIM-011 removed the former
+`exits` store and builds the navigation graph from doors (see
+[navigation.md](navigation.md)), which is what makes *room connections and
+door state cannot silently diverge* trivially true — there is only one
+source.
 
 ## Determinism
 
@@ -119,7 +120,11 @@ winding. No hash order, no pointer values.
 - **No door events**: nothing publishes or subscribes door changes yet.
 - **No locks, keys or damage**: the statuses exist; the operations do not.
 - **No physical traversal**: SIM-009 provides `isPassable` as the query
-  surface; movement/navigation consumption is SIM-011's business.
+  surface. SIM-011 consumes doors for navigation *planning* — weighted
+  routes whose cost policy treats a closed door as passable-at-cost
+  (base + 1) and a locked door as impassable (see
+  [navigation.md](navigation.md)); physical traversal/movement remains
+  SIM-012.
 - **No door removal** in M1: the blueprint grows; a removed doorway is
   modelled as `kDestroyed` when the mechanics ticket arrives.
 
@@ -129,7 +134,8 @@ winding. No hash order, no pointer values.
 - Proposal: `docs/proposals/sim-009-world-objects-and-doors.md`
 - Tests: `tests/test_doors.cpp` (tag `[door]`)
 - Related: [blueprint-compilation.md](blueprint-compilation.md) (the
-  edit/runtime split), [rooms.md](rooms.md) (rooms, connectivity),
-  [world-state.md](world-state.md) (SIM-003 ownership),
+  edit/runtime split), [rooms.md](rooms.md) (rooms, environment
+  ownership), [navigation.md](navigation.md) (SIM-011 routing through
+  doors), [world-state.md](world-state.md) (SIM-003 ownership),
   [entity-system.md](entity-system.md) (SIM-002 scope rule),
   `CONTEXT.md` (Door glossary)

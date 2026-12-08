@@ -328,8 +328,6 @@ TEST_CASE("Compile: recompiling resets door status and keeps addressing",
           "[door]") {
   DoorFixture f = makeDoorFixture();
   REQUIRE(f.env.openDoor(f.a, 1, 0.5f) == Status::kOk);
-  REQUIRE(f.env.isConnected(f.a, f.b) == false); // connectivity is separate
-  REQUIRE(f.env.connectRooms(f.a, f.b) == Status::kOk);
 
   // Author another room sharing A's bottom edge, then recompile.
   addRoom(f.bp, roomD(), "d");
@@ -341,9 +339,6 @@ TEST_CASE("Compile: recompiling resets door status and keeps addressing",
   REQUIRE_FALSE(f.env.isPassable(f.a, 1, 0.5f));
   REQUIRE(f.env.openDoor(f.a, 1, 0.5f) == Status::kOk);
   REQUIRE(f.env.isPassable(f.a, 1, 0.5f));
-
-  // Connectivity survived the recompile (it is explicit, not derived).
-  REQUIRE(f.env.isConnected(f.a, f.b));
 
   // The new room merged with A's bottom edge: 7 + 4 - 1 walls.
   REQUIRE(f.env.walls().size() == 10u);

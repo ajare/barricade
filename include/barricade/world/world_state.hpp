@@ -19,7 +19,8 @@
 /// - authored environment (room and door definitions, room id issuance) ->
 ///   \c Blueprint (SIM-009; explicit data structures, never entities — the
 ///   SIM-002 scope rule);
-/// - environment runtime (walls, room and door runtime forms, connectivity)
+/// - environment runtime (walls, room and door runtime forms, the
+///   navigation graph)
 ///   -> \c Environment, rebuilt from the blueprint by \c
 ///   Environment::compile();
 /// - typed events (the queue and the subscription table) -> \c EventBus
@@ -99,7 +100,7 @@ public:
   const Blueprint &blueprint() const noexcept;
 
   /// \brief The world's environment runtime (walls, room/door runtime
-  /// forms, connectivity).
+  /// forms, the navigation graph).
   ///
   /// Filled by compiling the world's blueprint; see environment.hpp.
   Environment &environment() noexcept;
