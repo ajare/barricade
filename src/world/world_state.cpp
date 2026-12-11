@@ -25,6 +25,10 @@ Blueprint &WorldState::blueprint() noexcept { return blueprint_; }
 
 const Blueprint &WorldState::blueprint() const noexcept { return blueprint_; }
 
+AgentCatalog &WorldState::catalog() noexcept { return catalog_; }
+
+const AgentCatalog &WorldState::catalog() const noexcept { return catalog_; }
+
 Environment &WorldState::environment() noexcept { return environment_; }
 
 const Environment &WorldState::environment() const noexcept {

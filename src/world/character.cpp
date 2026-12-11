@@ -1,0 +1,140 @@
+// SIM-010: Character runtime state implementation. See character.hpp for
+// the definition/runtime split, the location model and the controlled
+// operations' contracts.
+
+#include "barricade/world/character.hpp"
+
+#include "barricade/core/entity_registry.hpp"
+#include "barricade/core/geometry.hpp"
+#include "barricade/world/blueprint.hpp"
+#include "barricade/world/room.hpp"
+#include "barricade/world/world_state.hpp"
+
+#include <entt/entity/registry.hpp>
+
+namespace barricade {
+namespace {
+
+/// \brief True iff the position is valid for the room: the room must be
+/// registered and the position strictly inside its ring.
+///
+/// The single validation rule shared by spawnCharacter and setLocation,
+/// so the two operations can never drift apart. Non-finite coordinates
+/// (NaN/inf) fail here: pointInPolygon returns false for every non-finite
+/// position — NaN fails all boundary and crossing comparisons, and the
+/// ray-cast parity of a closed polygon rejects every infinite case
+/// (pinned by tests/test_characters.cpp).
+bool isPlaceableIn(const WorldState &world, RoomId room,
+                   const Vec2 &position) noexcept {
+  const RoomDefinition *definition = world.blueprint().room(room);
+  if (definition == nullptr) {
+    return false;
+  }
+  return pointInPolygon(position, definition->vertices());
+}
+
+} // namespace
+
+Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
+                      RoomId room, const Vec2 &position, CharacterId &out) {
+  // Validate first: nothing is mutated until every check passes, so a
+  // failed spawn mints no entity, fires no event and leaks no slot.
+  if (world.catalog().get<CharacterDefinition>(definition) == nullptr) {
+    return Status::kFailure;
+  }
+  if (!isPlaceableIn(world, room, position)) {
+    return Status::kFailure;
+  }
+
+  // Identity: the registry is the only door for entity creation (SIM-002).
+  const EntityId token = world.entities().create();
+
+  entt::entity entity{};
+  if (!EntityRegistry::tokenToEntt(token, entity)) {
+    // Unreachable for issued tokens (registry invariant, pinned by
+    // tests/test_entity_registry.cpp). If it ever happened, roll the
+    // identity back: the matched EntityCreated/EntityDestroyed pair the
+    // registry fires keeps observers consistent (the validation-failure
+    // promise in the header is about pre-create checks, which never reach
+    // this point).
+    world.entities().destroy(token);
+    return Status::kFailure;
+  }
+
+  // State: components attach through the documented seam, never by
+  // routing identity operations through it.
+  world.entities().enttRegistry().emplace<CharacterState>(
+      entity, CharacterState{definition, AgentState{room, position}});
+
+  // CharacterId <- EntityId: the raw values are identical, but the
+  // conversion must be explicit — only the CharacterId -> EntityId
+  // upcast exists (SIM-001); EntityId -> CharacterId does not compile.
+  out = CharacterId(token.raw());
+  return Status::kOk;
+}
+
+Status setLocation(WorldState &world, CharacterId id, RoomId room,
+                   const Vec2 &position) {
+  // Validate before touching anything: room/position first, then the
+  // entity. All checks are reads.
+  if (!isPlaceableIn(world, room, position)) {
+    return Status::kFailure;
+  }
+  if (!world.entities().valid(id)) {
+    return Status::kFailure;
+  }
+  entt::entity entity{};
+  if (!EntityRegistry::tokenToEntt(id, entity)) {
+    // valid() already implies the token converts; kept for symmetry with
+    // spawnCharacter's fail-safe shape.
+    return Status::kFailure;
+  }
+
+  // The component check also guards against kind confusion: a live token
+  // for a non-character entity (future threats, world objects) carries no
+  // CharacterState and is rejected here.
+  auto &registry = world.entities().enttRegistry();
+  CharacterState *state = registry.try_get<CharacterState>(entity);
+  if (state == nullptr) {
+    return Status::kFailure;
+  }
+
+  // Atomic swap of the two location fields: the invariant
+  // pointInPolygon(position, room.vertices()) was validated above and
+  // holds after the assignment.
+  state->agent.room = room;
+  state->agent.position = position;
+  return Status::kOk;
+}
+
+const CharacterState *findCharacter(const WorldState &world,
+                                    CharacterId id) noexcept {
+  if (!world.entities().valid(id)) {
+    return nullptr;
+  }
+  entt::entity entity{};
+  if (!EntityRegistry::tokenToEntt(id, entity)) {
+    return nullptr;
+  }
+  return world.entities().enttRegistry().try_get<CharacterState>(entity);
+}
+
+const AgentState *findAgent(const WorldState &world, EntityId id) noexcept {
+  if (!world.entities().valid(id)) {
+    return nullptr;
+  }
+  entt::entity entity{};
+  if (!EntityRegistry::tokenToEntt(id, entity)) {
+    return nullptr;
+  }
+  const auto &registry = world.entities().enttRegistry();
+  // Characters compose the shared state inside CharacterState; future
+  // agent kinds that attach a standalone AgentState are found directly.
+  if (const CharacterState *character =
+          registry.try_get<CharacterState>(entity)) {
+    return &character->agent;
+  }
+  return registry.try_get<AgentState>(entity);
+}
+
+} // namespace barricade

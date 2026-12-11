@@ -136,14 +136,25 @@ public:
   /// globals.
   entt::registry &enttRegistry() noexcept;
 
+  /// \brief Read-only controlled seam (SIM-010).
+  ///
+  /// Same guardrails as the mutable accessor; for read-only phases that
+  /// hold \c const WorldState& (SIM-003 access contract). entt's const
+  /// \c try_get is available on this overload.
+  const entt::registry &enttRegistry() const noexcept;
+
+  /// \brief Opaque token -> entt handle (SIM-010: made public so component
+  /// attachments and lookups share one conversion, instead of duplicating
+  /// the range guard).
+  ///
+  /// Returns false for tokens that cannot encode an entt handle (e.g. the
+  /// SIM-001 sentinel or values above the 32-bit range). Pure function;
+  /// tokens issued by \c create() always convert.
+  static bool tokenToEntt(EntityId id, entt::entity &out) noexcept;
+
 private:
   /// entt handle -> opaque uint64 token (low 32 bits carry the handle).
   static EntityId tokenFromEntt(entt::entity entity) noexcept;
-
-  /// Opaque token -> entt handle. Returns false for tokens that cannot
-  /// encode an entt handle (e.g. the SIM-001 sentinel or values above the
-  /// 32-bit range).
-  static bool tokenToEntt(EntityId id, entt::entity &out) noexcept;
 
   void notifyCreated(EntityId id);
   void notifyDestroyed(EntityId id);

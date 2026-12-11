@@ -19,6 +19,9 @@
 /// - authored environment (room and door definitions, room id issuance) ->
 ///   \c Blueprint (SIM-009; explicit data structures, never entities — the
 ///   SIM-002 scope rule);
+/// - authored agent definitions (character definitions, definition id
+///   issuance) -> \c AgentCatalog (SIM-010; same scope rule as the
+///   blueprint — definitions are data, never entities);
 /// - environment runtime (walls, room and door runtime forms, the
 ///   navigation graph)
 ///   -> \c Environment, rebuilt from the blueprint by \c
@@ -52,6 +55,7 @@
 #include "barricade/core/time.hpp"
 
 #include "barricade/world/blueprint.hpp"
+#include "barricade/world/character.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/random_service.hpp"
@@ -98,6 +102,14 @@ public:
   /// See blueprint.hpp and docs/systems/blueprint-compilation.md.
   Blueprint &blueprint() noexcept;
   const Blueprint &blueprint() const noexcept;
+
+  /// \brief The world's authored agent definitions (SIM-010).
+  ///
+  /// Character (and from SIM-039, threat) definitions are authored here as
+  /// immutable values; runtime state references them by \c
+  /// AgentDefinitionId. See character.hpp.
+  AgentCatalog &catalog() noexcept;
+  const AgentCatalog &catalog() const noexcept;
 
   /// \brief The world's environment runtime (walls, room/door runtime
   /// forms, the navigation graph).
@@ -166,6 +178,7 @@ private:
 
   EntityRegistry entities_;
   Blueprint blueprint_;   ///< Authored room/door definitions (SIM-009).
+  AgentCatalog catalog_;  ///< Authored agent definitions (SIM-010).
   Environment environment_; ///< Runtime environment; compiled from blueprint_.
   EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
   RandomService random_; ///< Master seed + random streams (SIM-006).

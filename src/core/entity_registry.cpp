@@ -59,6 +59,10 @@ void EntityRegistry::removeObserver(EntityLifecycleObserver &observer) {
 
 entt::registry &EntityRegistry::enttRegistry() noexcept { return registry_; }
 
+const entt::registry &EntityRegistry::enttRegistry() const noexcept {
+  return registry_;
+}
+
 EntityId EntityRegistry::tokenFromEntt(entt::entity entity) noexcept {
   // entt::entity is an enum class over a 32-bit value in entt v4; the
   // packed handle occupies the low 32 bits of the token.

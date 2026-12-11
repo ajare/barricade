@@ -162,6 +162,11 @@ struct CharacterTag {};
 struct ThreatTag {};
 /// \brief Tag for the RoomId domain (world rooms/areas).
 struct RoomTag {};
+/// \brief Tag for the AgentDefinitionId domain (authored agent definitions:
+/// characters now, threats from SIM-039). Definitions are authored data,
+/// never entities (SIM-002 scope rule), so this domain deliberately has no
+/// upcast trait to EntityTag.
+struct AgentDefinitionTag {};
 /// \brief Tag for the ObjectiveId domain (objectives, M2).
 struct ObjectiveTag {};
 /// \brief Tag for the ActionId domain (actions, M2).
@@ -175,6 +180,8 @@ using CharacterId = Id<CharacterTag>;
 using ThreatId = Id<ThreatTag>;
 /// \brief Identifier for a room.
 using RoomId = Id<RoomTag>;
+/// \brief Identifier for an authored agent definition (SIM-010).
+using AgentDefinitionId = Id<AgentDefinitionTag>;
 /// \brief Identifier for an objective.
 using ObjectiveId = Id<ObjectiveTag>;
 /// \brief Identifier for an action.

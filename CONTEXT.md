@@ -37,3 +37,17 @@ as designed. Each room and door is fixed once added; the Environment is
 compiled from the Blueprint, and the compiled result is the only mutable
 layer.
 _Avoid_: plan, layout, map
+
+### Characters
+
+**Agent**:
+An entity that acts in the built environment: a character or a threat.
+Agents share location state — the room they occupy and their position
+within it — and differ through their definitions.
+_Avoid_: actor, unit, NPC
+
+**Character**:
+An agent aligned with the player's side. Its runtime state references an
+immutable character definition rather than copying definition data; the
+definition describes the character's type and is authored once.
+_Avoid_: person, survivor, unit

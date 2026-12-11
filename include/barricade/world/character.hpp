@@ -1,0 +1,265 @@
+#pragma once
+
+/// \file
+/// \brief Character runtime state and definitions (SIM-010).
+///
+/// \par What this is
+/// The initial runtime representation of characters: the shared \c
+/// AgentState (location), the character-specific \c CharacterState
+/// (composition over the shared state plus an immutable definition
+/// reference), the authored \c CharacterDefinition and its store
+/// \c AgentCatalog, and the controlled operations that spawn characters,
+/// move them and query their location.
+///
+/// \par The definition / runtime split
+/// \c CharacterDefinition is immutable authored data and lives only in the
+/// \c AgentCatalog; runtime state stores an \c AgentDefinitionId **by
+/// value** — never definition data, never a pointer into the catalog. Two
+/// characters spawned from the same definition share one catalog entry;
+/// mutating runtime state can never touch the definition, and there is no
+/// synchronisation obligation between the two — the invariant is
+/// structural. Definitions outlive instances: destroying a character
+/// removes its component, the catalog entry is untouched.
+///
+/// \par Agent-level plumbing, character-level type
+/// The catalog and id domain are agent-level (\c AgentCatalog, \c
+/// AgentDefinitionId) so SIM-039 adds \c ThreatDefinition to the same
+/// store without renaming ids, components or tests ("add threats without
+/// duplicating the agent architecture"). There is deliberately **no
+/// AgentDefinition base type**: the shared layer is the id domain, the
+/// catalog and the \c AgentState component — composition over inheritance,
+/// matching the plan's architectural principles.
+///
+/// \par Identity
+/// Identity is the entity token minted by \c EntityRegistry (SIM-002);
+/// characters are entt entities per the SIM-002 scope rule. Identity is
+/// **not** a component field — storing an \c EntityId inside the state
+/// would create a second source of truth that could drift from the
+/// registry. \c AgentDefinitionId is unrelated to entity identity: it has
+/// no upcast trait to \c EntityId, so the mix-up cannot compile.
+///
+/// \par Location model
+/// \c AgentState::position is a **global world-space** \c Vec2 (SIM-001:
+/// metres, float precision) — the environment is one shared coordinate
+/// plane (adjacent rooms reference the same walls; \c pointInPolygon
+/// tests positions against ring vertices). Room association is the
+/// semantic layer over the same space: navigation and same-room perception
+/// are room-granular (SIM-011/013), exact location is
+/// coordinate-granular. The invariant
+/// \c pointInPolygon(position, room.vertices()) holds at all times: every
+/// write path validates room and position **together**, atomically.
+///
+/// \par Behaviour
+/// State types are inert data. Spawning, location mutation and queries are
+/// free functions taking \c WorldState& (SIM-003 access contract); no
+/// method runs the simulation. Movement progress, goals, knowledge and
+/// perception belong to their own tickets' components (SIM-012/013/014/
+/// 017+), not here.
+
+#include "barricade/core/ids.hpp"
+#include "barricade/core/status.hpp"
+#include "barricade/core/vec2.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <variant>
+
+namespace barricade {
+
+class WorldState; ///< Free functions below take it by reference only.
+
+// ---------------------------------------------------------------------------
+// Definitions (authored, immutable)
+// ---------------------------------------------------------------------------
+
+/// \brief Character properties — deliberately empty placeholder (SIM-010).
+///
+/// Exists so later milestones have a named, typed home for character
+/// content (SIM-030 attributes, SIM-031 personality, SIM-032 physical
+/// condition, …) without changing the definition's shape. No content is
+/// defined here: nothing consumes character properties yet. Precedent:
+/// \c RoomProperties.
+struct CharacterProperties {};
+
+/// \brief Immutable definition of a character type: name, properties.
+///
+/// Value type: copyable, no identity, no behaviour. Unlike \c
+/// RoomDefinition there is no \c tryCreate — a name and an empty struct
+/// cannot be invalid; a validation factory would be ceremony. Revisit when
+/// \c CharacterProperties grows validated content (e.g. SIM-030's 0–100
+/// attribute range).
+///
+/// \c name describes the **type**, not the instance ("Guard"): two spawned
+/// characters share one definition id. It is never used for identity or
+/// lookup; duplicates are allowed (precedent: \c RoomDefinition::name).
+struct CharacterDefinition {
+  std::string name;              ///< Diagnostic label; not an identity.
+  CharacterProperties properties; ///< The (currently empty) properties.
+};
+
+/// \brief Store of authored agent definitions; issues \c AgentDefinitionIds.
+///
+/// The character-side analogue of \c Blueprint for rooms: definitions are
+/// immutable once added (the store only grows this milestone), held in a
+/// \c std::map keyed by issued id (ascending issuance, ordered iteration —
+/// determinism). The catalog is **not** an entt store and never touches
+/// \c EntityRegistry: definitions are authored data, not entities (SIM-002
+/// scope rule).
+///
+/// Storage is a \c std::variant over the concrete definition types, so the
+/// sum stays type-safe: \c get<Def> returns \c nullptr on unknown id **or
+/// type mismatch** rather than misinterpreting fields. SIM-010 ships one
+/// alternative (\c CharacterDefinition); SIM-039 adds \c
+/// ThreatDefinition with a one-line change.
+class AgentCatalog {
+public:
+  /// \brief Construct an empty catalog: no definitions.
+  AgentCatalog() = default;
+
+  /// \brief Append a definition and issue its identity.
+  ///
+  /// The definition is moved into the catalog; the caller keeps no
+  /// reference to it. Issued ids start at 1 and never take the invalid
+  /// sentinel.
+  ///
+  /// \tparam Def a definition type stored in the catalog's variant
+  ///   (currently only \c CharacterDefinition; a type outside the variant
+  ///   does not compile — the type safety is structural).
+  /// \param out receives the issued id on success.
+  /// \return \c Status::kOk and a valid \c out, or \c Status::kFailure with
+  ///   no state change if the id space is exhausted (practically
+  ///   unreachable; keeps the invalid sentinel unallocatable for every
+  ///   input, mirroring \c Blueprint::addRoom's guard).
+  template <typename Def>
+  Status add(Def def, AgentDefinitionId &out) {
+    if (nextDefinitionId_ >= AgentDefinitionId::kInvalidRaw) {
+      return Status::kFailure;
+    }
+    const AgentDefinitionId id(nextDefinitionId_);
+    defs_.emplace(id, Def{std::move(def)});
+    out = id;
+    ++nextDefinitionId_;
+    return Status::kOk;
+  }
+
+  /// \brief The definition for \c id as \c Def, or \c nullptr if the id is
+  /// unknown or does not hold a \c Def.
+  template <typename Def>
+  const Def *get(AgentDefinitionId id) const noexcept {
+    const auto it = defs_.find(id);
+    if (it == defs_.end()) {
+      return nullptr;
+    }
+    return std::get_if<Def>(&it->second);
+  }
+
+  /// \brief True iff \c id resolves to a stored definition of any type.
+  bool has(AgentDefinitionId id) const noexcept {
+    return defs_.find(id) != defs_.end();
+  }
+
+  /// \brief Number of stored definitions.
+  std::size_t definitionCount() const noexcept { return defs_.size(); }
+
+private:
+  /// Definitions keyed by issued id. Ordered map: deterministic iteration
+  /// in id order.
+  std::map<AgentDefinitionId, std::variant<CharacterDefinition>> defs_;
+
+  /// Next id to issue. Starts at 1 (0 is never issued, keeping ids
+  /// unambiguous in diagnostics) and stops short of the invalid sentinel.
+  std::uint64_t nextDefinitionId_ = 1;
+};
+
+// ---------------------------------------------------------------------------
+// Runtime state (entt components)
+// ---------------------------------------------------------------------------
+
+/// \brief Shared runtime state of every agent: characters now, threats from
+/// SIM-039. Attached to registry entities through the \c enttRegistry()
+/// seam (SIM-002); inert data — behaviour lives in systems.
+struct AgentState {
+  RoomId room;    ///< The room the agent currently occupies.
+  Vec2 position;  ///< World-space location inside that room (strict
+                  ///< interior; validated together with \c room by every
+                  ///< write path — they change atomically or not at all).
+};
+
+/// \brief Character-specific runtime state (SIM-010).
+///
+/// Composition, not inheritance: the character-specific part is the
+/// **reference** to the immutable definition; the shared location part is
+/// the composed \c AgentState. In M1 this is the whole extent of character
+/// state — movement progress (SIM-012), goals (SIM-017+) and knowledge
+/// (SIM-014) arrive as their own components. \c definition is immutable
+/// for life: an agent's kind does not change mid-simulation, and no API
+/// exposes it for mutation.
+struct CharacterState {
+  AgentDefinitionId definition; ///< Reference into the \c AgentCatalog.
+  AgentState agent;             ///< Shared location state.
+};
+
+// ---------------------------------------------------------------------------
+// Controlled operations (system-side behaviour; free functions)
+// ---------------------------------------------------------------------------
+
+/// \brief Spawn a character into a room at a position.
+///
+/// Validate-first: the definition must exist in the world's catalog, the
+/// room must be registered in the blueprint, and the position must lie
+/// **strictly inside** the room ring (\c pointInPolygon semantics: on a
+/// wall, on a vertex, outside, or non-finite is rejected). A failed
+/// validation changes nothing — no entity is minted, no \c EntityCreated
+/// event fires, no slot leaks; \c out is untouched. (The only theoretical
+/// post-create failure — a token that cannot convert to an entt handle —
+/// is unreachable given the registry's issuance invariant; were it ever
+/// reached, the rollback fires a matched \c EntityCreated/\c EntityDestroyed
+/// pair so observers stay consistent.)
+///
+/// On success: the entity is created through \c EntityRegistry (identity),
+/// a \c CharacterState component is attached through the \c enttRegistry()
+/// seam (state), and \c out receives the character's id (the token's
+/// upcast to \c CharacterId is explicit — the raw values are identical).
+///
+/// \return \c Status::kOk on success; \c Status::kFailure on any invalid
+///   input, with no state change.
+Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
+                      RoomId room, const Vec2 &position, CharacterId &out);
+
+/// \brief Move a character to a new room/position.
+///
+/// The only mutation path for \c AgentState. Validates exactly as
+/// \c spawnCharacter (definition is irrelevant here); on success \c room
+/// and \c position are replaced **atomically**, preserving the
+/// strict-interior invariant. On failure nothing changes. Fails for
+/// invalid/stale/foreign tokens and for live entities without a \c
+/// CharacterState (a character operation never acts on a non-character
+/// entity).
+///
+/// \return \c Status::kOk on success; \c Status::kFailure otherwise.
+Status setLocation(WorldState &world, CharacterId id, RoomId room,
+                   const Vec2 &position);
+
+/// \brief The character's runtime state, or \c nullptr.
+///
+/// Null for invalid, stale, foreign or garbage tokens (same safety
+/// posture as \c EntityRegistry::valid — never throws, never UB) and for
+/// live entities without a \c CharacterState. After \c destroy the
+/// component is gone and this answers null; no dangling.
+const CharacterState *findCharacter(const WorldState &world,
+                                    CharacterId id) noexcept;
+
+/// \brief The agent's shared location state, or \c nullptr.
+///
+/// Cross-kind read for systems that treat characters and threats alike
+/// (SIM-013 perception): resolves a character's composed \c AgentState
+/// and, for future agent kinds that carry a standalone \c AgentState
+/// component, that component directly. Null under the same fail-safe
+/// semantics as \c findCharacter. A \c CharacterId converts to \c
+/// EntityId implicitly (SIM-001 upcast).
+const AgentState *findAgent(const WorldState &world, EntityId id) noexcept;
+
+} // namespace barricade
