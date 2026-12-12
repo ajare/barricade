@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,7 @@ constexpr const char *kWindowBlueprint = "Blueprint";
 constexpr const char *kWindowViewport = "Viewport";
 constexpr const char *kWindowInspector = "Inspector";
 constexpr const char *kWindowPaths = "Paths";
+constexpr const char *kWindowPerception = "Perception";
 constexpr const char *kWindowStatus = "Status";
 
 /// \brief Join load errors into one status-bar message.
@@ -132,15 +134,22 @@ void applyAndCompile(AppState &state) {
   // wall it pointed at is geometrically unchanged — a no-op recompile keeps
   // it, an edit that moves walls drops it rather than silently pointing at
   // a different wall.
-  const std::vector<WallRuntime> prevWalls = state.env.walls();
+  // Read the previous walls before the session rebuilds the world: apply
+  // destroys the old world (and every entity in it), so the comparison
+  // source has to be captured first.
+  std::vector<WallRuntime> prevWalls;
+  if (auto *prev = state.session.world()) {
+    prevWalls = prev->environment().walls();
+  }
   const int prevWall = state.selectedWall;
 
-  state.report = rebuildBlueprint(state.buffer);
-  state.env.compile(state.report.blueprint);
+  // The session rebuilds a fresh world from the buffer: rebuild → replay the
+  // blueprint → compile → re-apply the transient agent placements.
+  state.session.apply(state.buffer);
   state.compiled = true;
   state.bufferDirty = false;
 
-  const std::vector<WallRuntime> &walls = state.env.walls();
+  const std::vector<WallRuntime> &walls = state.env().walls();
   const bool wallUnchanged =
       prevWall >= 0 &&
       static_cast<std::size_t>(prevWall) < walls.size() &&
@@ -160,7 +169,7 @@ void applyAndCompile(AppState &state) {
   state.hasPathResult = false;
   state.pathResult = EditorPathResult();
 
-  state.statusMessage = compileSummary(state.report, state.env);
+  state.statusMessage = compileSummary(state.report(), state.env());
 
   // The rebuild's runtime-index prediction assumes compile emits exactly
   // one runtime door per accepted definition, in order. That invariant is
@@ -168,8 +177,8 @@ void applyAndCompile(AppState &state) {
   // a future core change surfaces as a status message instead of silently
   // mis-mapped inspector controls.
   const std::size_t acceptedDoors =
-      state.buffer.doorCount() - state.report.skippedDoors;
-  if (state.env.doorsRuntime().size() != acceptedDoors) {
+      state.buffer.doorCount() - state.report().skippedDoors;
+  if (state.env().doorsRuntime().size() != acceptedDoors) {
     state.statusMessage +=
         " — WARNING: compiled door count does not match accepted doors";
   }
@@ -190,6 +199,9 @@ void loadFile(AppState &state, const std::string &path) {
   state.selectedRoom = -1;
   state.selectedDoor = -1;
   state.selectedWall = -1;
+  state.selectedAgent = -1;
+  state.placeAgentMode = false;
+  state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
   state.pathInput = path;
   state.statusMessage = "loaded " + path + " (" +
@@ -435,6 +447,40 @@ void drawToolbar(AppState &state) {
   if (ImGui::Button("Fit")) {
     fitCameraToBuffer(state);
   }
+
+  // --- Observation-view controls -------------------------------------------
+  // Placing agents and stepping perception both operate against the compiled
+  // world, so both *actions* are gated on a clean compile (the buffer must not
+  // be ahead of the world): placing into — or perceiving against — a stale
+  // world would show something that does not match the buffer being edited.
+  // The Place-agent *toggle* stays clickable regardless, so the mode can always
+  // be turned off even while the buffer is dirty; the viewport owns the click
+  // and explains (and refuses) when it cannot act. Stepping stays disabled
+  // until a clean compile, but not on having agents, so the last step's log can
+  // be cleared without recompiling.
+  const bool canPlace = state.compiled && !state.bufferDirty;
+  if (ImGui::Button(state.placeAgentMode ? "Place agent: ON" : "Place agent")) {
+    state.placeAgentMode = !state.placeAgentMode;
+    state.statusMessage =
+        state.placeAgentMode
+            ? (canPlace ? "place agent: click inside a room"
+                        : "place agent: on — Apply & compile to place")
+            : "place agent: off";
+  }
+  ImGui::SameLine();
+  if (!canPlace) {
+    ImGui::BeginDisabled();
+  }
+  if (ImGui::Button("Step perception")) {
+    state.session.stepPerception();
+    state.statusMessage =
+        "perception step " + std::to_string(state.session.generation()) +
+        ": " + std::to_string(state.session.observations().size()) +
+        " observation(s)";
+  }
+  if (!canPlace) {
+    ImGui::EndDisabled();
+  }
 }
 
 void drawBlueprintTree(AppState &state) {
@@ -460,8 +506,10 @@ void drawBlueprintTree(AppState &state) {
         bool removed = false;
         if (ImGui::MenuItem("Remove room")) {
           state.buffer.removeRoom(r);
+          state.session.onRoomRemoved(r); // Mirror the re-index for agents.
           state.selectedRoom = -1;
           state.selectedDoor = -1;
+          state.selectedAgent = -1; // Placement indices shifted or dropped.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
                                 // silently point at different rooms.
           state.bufferDirty = true;
@@ -595,7 +643,7 @@ void drawPathsPanel(AppState &state) {
   ImGui::BeginDisabled(!canQuery);
   if (ImGui::Button("Find path")) {
     state.pathResult = queryEditorPath(
-        state.report, state.env, static_cast<std::size_t>(state.pathFrom),
+        state.report(), state.env(), static_cast<std::size_t>(state.pathFrom),
         static_cast<std::size_t>(state.pathTo));
     state.hasPathResult = true;
     state.statusMessage = state.pathResult.message;
@@ -625,7 +673,7 @@ void drawPathsPanel(AppState &state) {
   double liveTotal = 0.0;
   if (result.status == PathResult::kOk) {
     for (const PathHop &hop : result.hops) {
-      liveTotal += edgeWeight(state.env, hop.from, hop.edge);
+      liveTotal += edgeWeight(state.env(), hop.from, hop.edge);
     }
   }
   switch (result.status) {
@@ -671,11 +719,11 @@ void drawPathsPanel(AppState &state) {
         // Status, width, and weight re-resolved live against the current
         // environment: the door may have been opened or closed since the
         // query (a runtime mutation that does not recompile).
-        const DoorRuntime *door = state.env.doorByIndex(hop.edge.doorIndex);
+        const DoorRuntime *door = state.env().doorByIndex(hop.edge.doorIndex);
         const char *statusName =
             door != nullptr ? doorStatusName(door->status) : "unresolved";
         const float doorWidth = door != nullptr ? door->width : 0.0f;
-        const double liveWeight = edgeWeight(state.env, hop.from, hop.edge);
+        const double liveWeight = edgeWeight(state.env(), hop.from, hop.edge);
         char detail[192];
         std::snprintf(detail, sizeof(detail),
                       "    via door (edge %zu, t=%.2f, width %.2f): %s · "
@@ -699,7 +747,7 @@ void drawInspector(AppState &state) {
                            state.selectedDoor));
   const bool hasWall =
       state.compiled && state.selectedWall >= 0 &&
-      static_cast<std::size_t>(state.selectedWall) < state.env.walls().size();
+      static_cast<std::size_t>(state.selectedWall) < state.env().walls().size();
 
   if (!hasRoom && !hasDoor && !hasWall) {
     ImGui::TextDisabled("Select a room, door, or wall.");
@@ -748,8 +796,10 @@ void drawInspector(AppState &state) {
 
       if (ImGui::Button("Remove room")) {
         state.buffer.removeRoom(r);
+        state.session.onRoomRemoved(r); // Mirror the re-index for agents.
         state.selectedRoom = -1;
         state.selectedDoor = -1;
+        state.selectedAgent = -1; // Placement indices shifted or dropped.
         resetPathTool(state); // See the tree's Remove room: indices shift.
         state.bufferDirty = true;
         state.fileDirty = true;
@@ -787,24 +837,24 @@ void drawInspector(AppState &state) {
       // only runs against a clean compile.
       const bool mappingFresh = state.compiled && !state.bufferDirty;
       const std::size_t runtimeIndex =
-          mappingFresh && d < state.report.doorRuntimeIndices.size()
-              ? state.report.doorRuntimeIndices[d]
+          mappingFresh && d < state.report().doorRuntimeIndices.size()
+              ? state.report().doorRuntimeIndices[d]
               : kNoRuntimeIndex;
       if (runtimeIndex != kNoRuntimeIndex &&
-          runtimeIndex < state.env.doorsRuntime().size()) {
-        const DoorRuntime &runtime = state.env.doorsRuntime()[runtimeIndex];
+          runtimeIndex < state.env().doorsRuntime().size()) {
+        const DoorRuntime &runtime = state.env().doorsRuntime()[runtimeIndex];
         const char *statusName = doorStatusName(runtime.status);
         ImGui::Text("Compiled status: %s", statusName);
         if (ImGui::Button("Open")) {
           const Status s =
-              state.env.openDoor(runtime.room, runtime.edgeIndex, runtime.t);
+              state.env().openDoor(runtime.room, runtime.edgeIndex, runtime.t);
           state.statusMessage = ok(s) ? "door opened"
                                       : "open failed (door unknown?)";
         }
         ImGui::SameLine();
         if (ImGui::Button("Close")) {
           const Status s =
-              state.env.closeDoor(runtime.room, runtime.edgeIndex, runtime.t);
+              state.env().closeDoor(runtime.room, runtime.edgeIndex, runtime.t);
           state.statusMessage = ok(s) ? "door closed"
                                       : "close failed (door unknown?)";
         }
@@ -829,7 +879,7 @@ void drawInspector(AppState &state) {
 
   if (hasWall) {
     const std::size_t w = static_cast<std::size_t>(state.selectedWall);
-    const WallRuntime &wall = state.env.walls()[w];
+    const WallRuntime &wall = state.env().walls()[w];
 
     char header[64];
     std::snprintf(header, sizeof(header), "Wall %zu", w);
@@ -850,7 +900,7 @@ void drawInspector(AppState &state) {
 
       // Doors sitting on this wall. Runtime doors reference their wall by
       // index, so this is a direct scan; each line shows its live status.
-      const std::vector<DoorRuntime> &doors = state.env.doorsRuntime();
+      const std::vector<DoorRuntime> &doors = state.env().doorsRuntime();
       int onWall = 0;
       for (const DoorRuntime &d : doors) {
         if (d.wallIndex == w) {
@@ -880,8 +930,8 @@ void drawStatusBar(AppState &state) {
   std::string text = std::to_string(validRooms) + "/" +
                      std::to_string(state.buffer.roomCount()) + " room(s)";
   if (state.compiled) {
-    text += "  ·  " + std::to_string(state.env.walls().size()) + " wall(s)";
-    text += "  ·  " + std::to_string(state.env.doorsRuntime().size()) +
+    text += "  ·  " + std::to_string(state.env().walls().size()) + " wall(s)";
+    text += "  ·  " + std::to_string(state.env().doorsRuntime().size()) +
             " door(s) compiled";
   } else {
     text += "  ·  " + std::to_string(state.buffer.doorCount()) + " door(s)";
@@ -930,6 +980,9 @@ void drawModals(AppState &state) {
         state.selectedRoom = -1;
         state.selectedDoor = -1;
         state.selectedWall = -1;
+        state.selectedAgent = -1;
+        state.placeAgentMode = false;
+        state.session.reset(); // Agents are transient; New drops the runtime world.
         resetPathTool(state);
         state.confirmAction = AppState::ConfirmAction::kNone;
         state.statusMessage = "new session";
@@ -942,6 +995,115 @@ void drawModals(AppState &state) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
+  }
+}
+
+/// \brief Display name for an \c ObservationKind — the log's "reason" field.
+/// Shell-local: it is presentation, not logic, and the enum is closed and
+/// append-only, so the fall-through future-proofs kinds added with
+/// SIM-039/040 (they read "unknown" until given a name here).
+const char *observationKindName(ObservationKind kind) {
+  switch (kind) {
+  case ObservationKind::kSameRoom:
+    return "same room";
+  case ObservationKind::kCount:
+    break; // Sentinel: never carried by a real observation.
+  }
+  return "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Perception panel: the observation view's readout — the placed agents
+// (select / delete) and the latest step's observation log. Agents and
+// observations are session state and are never serialised; see
+// sim_session.hpp. The sight-lines themselves are drawn in the viewport.
+// ---------------------------------------------------------------------------
+void drawPerceptionPanel(AppState &state) {
+  if (!state.compiled) {
+    ImGui::TextDisabled("Compile a blueprint, then place agents\n"
+                        "(Place agent) and step perception to see\n"
+                        "who detects whom.");
+    return;
+  }
+
+  const auto &placements = state.session.placements();
+  const auto &observations = state.session.observations();
+
+  ImGui::Text("Step %d   ·   %zu agent(s)   ·   %zu observation(s)",
+              state.session.generation(), placements.size(),
+              observations.size());
+
+  // --- Agents -------------------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Agents", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (placements.empty()) {
+      ImGui::TextDisabled("(none — use the Place agent toggle)");
+    }
+    for (std::size_t i = 0; i < placements.size(); ++i) {
+      const AgentPlacement &p = placements[i];
+      const bool selected = static_cast<int>(i) == state.selectedAgent;
+      char label[192];
+      std::snprintf(label, sizeof(label), "%s%s",
+                    p.label.empty() ? "<agent>" : p.label.c_str(),
+                    p.spawned ? "" : "  [not placed]");
+      if (ImGui::Selectable(label, selected)) {
+        state.selectedAgent = selected ? -1 : static_cast<int>(i);
+      }
+      if (!p.spawned && !p.error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+        ImGui::TextWrapped("    %s", p.error.c_str());
+        ImGui::PopStyleColor();
+      }
+    }
+    if (state.selectedAgent >= 0 &&
+        state.selectedAgent < static_cast<int>(placements.size())) {
+      if (ImGui::Button("Delete selected agent")) {
+        state.session.removeAgent(static_cast<std::size_t>(state.selectedAgent));
+        state.selectedAgent = -1;
+        state.statusMessage = "agent removed";
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Observation log ----------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Observations (last step)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (observations.empty()) {
+      ImGui::TextDisabled("(none — Step perception)");
+    } else {
+      // Readable labels. Observations carry EntityIds (R1: the record shape
+      // survives threats and world objects unchanged), so the label map is
+      // keyed by EntityId — a placed agent's CharacterId upcasts to it. Room
+      // names come from the compiled blueprint.
+      std::map<EntityId, std::string> labelById;
+      for (const AgentPlacement &p : placements) {
+        if (p.spawned && p.character.valid()) {
+          labelById[static_cast<EntityId>(p.character)] =
+              p.label.empty() ? std::string("<agent>") : p.label;
+        }
+      }
+      std::map<RoomId, std::string> nameByRoom;
+      for (const auto &entry : state.report().blueprint.rooms()) {
+        nameByRoom.emplace(entry.first, entry.second.name());
+      }
+      for (const Observation &o : observations) {
+        const auto lab = labelById.find(o.observer);
+        const auto lob = labelById.find(o.observed);
+        const auto rm = nameByRoom.find(o.room);
+        const char *observerLabel =
+            lab != labelById.end() ? lab->second.c_str() : "<agent>";
+        const char *observedLabel =
+            lob != labelById.end() ? lob->second.c_str() : "<agent>";
+        const char *roomLabel =
+            rm != nameByRoom.end() ? rm->second.c_str() : "<room>";
+        ImGui::BulletText("%s sees %s   ·   %s   ·   %s", observerLabel,
+                          observedLabel, observationKindName(o.reason),
+                          roomLabel);
+      }
+    }
+    ImGui::TreePop();
   }
 }
 
@@ -1053,6 +1215,11 @@ int runApp(const std::string &loadPath) {
         ImGuiID rightId = 0;
         ImGui::DockBuilderSplitNode(rootId, ImGuiDir_Left, 0.22f, &leftId,
                                     &rightId);
+        // Perception panel: bottom half of the Blueprint (left) column.
+        ImGuiID blueprintId = 0;
+        ImGuiID perceptionId = 0;
+        ImGui::DockBuilderSplitNode(leftId, ImGuiDir_Down, 0.5f, &perceptionId,
+                                    &blueprintId);
         ImGuiID bottomId = 0;
         ImGuiID centreId = 0;
         ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.08f, &bottomId,
@@ -1064,7 +1231,8 @@ int runApp(const std::string &loadPath) {
         ImGuiID pathsId = 0;
         ImGui::DockBuilderSplitNode(inspectorId, ImGuiDir_Down, 0.5f,
                                     &pathsId, &inspectorId);
-        ImGui::DockBuilderDockWindow(kWindowBlueprint, leftId);
+        ImGui::DockBuilderDockWindow(kWindowBlueprint, blueprintId);
+        ImGui::DockBuilderDockWindow(kWindowPerception, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
         ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
         ImGui::DockBuilderDockWindow(kWindowPaths, pathsId);
@@ -1106,6 +1274,11 @@ int runApp(const std::string &loadPath) {
     // route itself is drawn in the viewport's Runtime view only.
     ImGui::Begin(kWindowPaths);
     drawPathsPanel(state);
+    ImGui::End();
+
+    // Perception panel: agent list + observation log (observation view).
+    ImGui::Begin(kWindowPerception);
+    drawPerceptionPanel(state);
     ImGui::End();
 
     // Status bar.

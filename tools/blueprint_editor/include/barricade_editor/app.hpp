@@ -12,6 +12,7 @@
 #include "barricade_editor/editor_buffer.hpp"
 #include "barricade_editor/path_tool.hpp"
 #include "barricade_editor/rebuild.hpp"
+#include "barricade_editor/sim_session.hpp"
 #include "barricade/world/environment.hpp"
 
 #include "imgui.h"
@@ -45,16 +46,34 @@ struct ViewportInteraction {
   bool moved = false;    ///< Past the drag threshold since the press.
 };
 
-/// \brief All editor state: the buffer, the last compile, the camera, the
-/// selection, and the UI's transient state.
+/// \brief All editor state: the buffer, the simulation session (compiled
+/// world + transient agents + perception), the camera, the selection, and the
+/// UI's transient state.
 struct AppState {
   // --- Document -----------------------------------------------------------
   EditBuffer buffer;          ///< The edit buffer: the source of truth.
-  RebuildReport report;       ///< Outcome of the last Apply & compile.
-  Environment env;            ///< Compiled environment (valid once compiled).
-  bool compiled = false;      ///< \c env reflects the current buffer.
+  SimSession session;         ///< Runtime counterpart: the compiled world
+                              ///< (environment + entities), the transient
+                              ///< agent placements, and perception stepping.
+                              ///< Replaces the old standalone Environment.
+  bool compiled = false;      ///< A compiled world exists; \c env reflects the
+                              ///< last compile (staleness is \c bufferDirty's job).
   bool bufferDirty = false;   ///< Buffer changed since the last compile.
   bool fileDirty = false;     ///< Buffer changed since the last save/load.
+
+  /// The compiled environment (the session world's). Empty when not compiled,
+  /// so the many read-only call sites stay safe before the first compile.
+  const Environment &env() const noexcept {
+    static const Environment kEmpty;
+    return session.world() != nullptr ? session.world()->environment()
+                                      : kEmpty;
+  }
+  /// Mutable environment access (door open/close). **Precondition: compiled**
+  /// — a world exists; callers gate on \c compiled (and, for edits, that the
+  /// buffer is clean), matching the editor's staleness discipline.
+  Environment &env() noexcept { return session.world()->environment(); }
+  /// The last rebuild's report (room id mapping, skips, accepted doors).
+  const RebuildReport &report() const noexcept { return session.report(); }
 
   // --- Viewport -----------------------------------------------------------
   ViewportCamera camera;
@@ -80,8 +99,8 @@ struct AppState {
   };
   ViewMode viewMode = ViewMode::kDefinition;
 
-  // --- Selection (-1 = none; room/door are buffer indices, wall is a
-  // runtime index) ------------------------------------------------------------
+  // --- Selection (-1 = none; room/door/agent are buffer/spec indices, wall
+  // is a runtime index) --------------------------------------------------------
   int selectedRoom = -1;
   int selectedDoor = -1;
   /// Index into \c env.walls() — a *runtime* index, only meaningful in the
@@ -89,6 +108,15 @@ struct AppState {
   /// re-derived from the buffer), so this is dropped on the next compile
   /// unless the wall it pointed at is unchanged.
   int selectedWall = -1;
+  /// Index into \c session.placements() of the selected agent (-1 = none).
+  /// Placement order is stable across recompiles (specs survive; only the
+  /// world's entity tokens are re-minted).
+  int selectedAgent = -1;
+
+  /// Tool > Place agent toggle: while on (and compiled with a clean buffer),
+  /// a left-click that isn't a vertex drag places an agent; clicking an
+  /// existing agent selects it. See sim_session.hpp.
+  bool placeAgentMode = false;
 
   // --- Path tool (test-only path visualisation) ---------------------------
   // A path is generated against the compiled environment and drawn only in

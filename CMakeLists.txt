@@ -52,6 +52,7 @@ add_library(barricade_core STATIC
   src/world/environment.cpp
   src/world/movement.cpp
   src/world/navigation.cpp
+  src/world/perception.cpp
   src/world/room.cpp
   src/world/world_state.cpp
   src/world/scheduler.cpp

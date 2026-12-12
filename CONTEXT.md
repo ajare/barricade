@@ -60,3 +60,13 @@ simulation time. Movement is requested by an action or another
 authorised simulation operation; the movement system executes it and
 never chooses an agent's goal.
 _Avoid_: travel, transit
+
+### Perception
+
+**Observation**:
+A record that an agent's perception has detected an entity: who observed
+whom, where, when, and under which capability. Observations are generated
+by perception under an agent's capabilities and are the only channel
+through which agents learn about the world; they grant no access to
+authoritative world state.
+_Avoid_: sensor reading, sighting, detection report

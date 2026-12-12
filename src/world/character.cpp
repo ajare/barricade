@@ -8,6 +8,7 @@
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/perception.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -66,9 +67,14 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   // routing identity operations through it. SIM-012 (R1): the idle
   // MovementState is attached alongside the CharacterState and is never
   // detached — arrival, interruption and cancellation reset it to kIdle.
+  // SIM-013 (R3): every character is spawned with the same-room senses —
+  // the M1 capability set, attached here and never detached; definition-
+  // level authoring of senses arrives with SIM-039/040.
   world.entities().enttRegistry().emplace<CharacterState>(
       entity, CharacterState{definition, AgentState{room, position}});
   world.entities().enttRegistry().emplace<MovementState>(entity);
+  world.entities().enttRegistry().emplace<Senses>(
+      entity, Senses{{ObservationKind::kSameRoom}});
 
   // CharacterId <- EntityId: the raw values are identical, but the
   // conversion must be explicit — only the CharacterId -> EntityId

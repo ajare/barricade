@@ -39,6 +39,7 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/perception.hpp"
 
 #include <variant>
 
@@ -112,6 +113,19 @@ struct MovementReplanned {
   RoomId destination;    ///< The unchanged destination (snapshot).
 };
 
+/// \brief An agent's perception detected an entity (SIM-013).
+///
+/// The payload carries the whole \c Observation record by value — a
+/// snapshot: ids, room and position are data frozen at the moment of
+/// detection, never live references (the payload semantics above). The
+/// system stamps the record before publishing (time, confidence, reason),
+/// so a delivered observation is always fully stamped. Perception stores
+/// nothing: this event is a notification, and SIM-014's KnowledgeBase is
+/// its first durable consumer.
+struct ObservationMade {
+  Observation observation; ///< The detection record (perception.hpp).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -130,6 +144,7 @@ template <> inline constexpr bool kIsAnyEventAlternative<ThreatDetected> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<MovementCompleted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<MovementInterrupted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<MovementReplanned> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObservationMade> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -139,6 +154,6 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               CharacterEnteredRoom, ActionStarted,
                               ActionCompleted, ThreatDetected,
                               MovementCompleted, MovementInterrupted,
-                              MovementReplanned>;
+                              MovementReplanned, ObservationMade>;
 
 } // namespace barricade

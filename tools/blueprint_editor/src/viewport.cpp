@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <vector>
 
 namespace barricade {
@@ -52,6 +53,18 @@ constexpr ImU32 kDoorColor = IM_COL32(240, 176, 60, 255);
 constexpr ImU32 kPathDoorColor = IM_COL32(90, 220, 235, 255);
 constexpr ImU32 kPathRouteColor = IM_COL32(90, 220, 235, 150);
 constexpr ImU32 kTextColor = IM_COL32(170, 178, 190, 255);
+
+// Observation view (agents + perception).
+constexpr float kAgentSnapPx = 10.0f; ///< Grab radius for an agent dot.
+constexpr ImU32 kAgentColor = IM_COL32(120, 220, 130, 255); ///< Spawned agent.
+constexpr ImU32 kAgentColorSelected =
+    IM_COL32(255, 255, 255, 255); ///< Selected agent dot.
+constexpr ImU32 kAgentUnspawnedColor =
+    IM_COL32(235, 80, 70, 255); ///< Flagged agent (re-spawn failed).
+constexpr ImU32 kSightLineColor =
+    IM_COL32(250, 220, 90, 210); ///< One observation's sight-line.
+constexpr ImU32 kRangeCircleColor =
+    IM_COL32(120, 220, 130, 90); ///< Selected agent's perception range.
 
 /// \brief Door marker colour by runtime status (proposal §5).
 ImU32 doorStatusColor(DoorStatus status) {
@@ -312,6 +325,27 @@ void renderViewportPanel(AppState &state) {
     return found;
   };
 
+  // --- Agent lookup (screen-space radius) ---------------------------------
+  // The nearest placed agent within the grab radius, for click-to-select.
+  // All placements are candidates (including flagged / unspawned ones, so
+  // they can still be selected and deleted); an agent is drawn at its spec
+  // position, which is where it is picked.
+  auto agentAt = [&](const ImVec2 &p, int &agentOut) {
+    bool found = false;
+    float best = kAgentSnapPx;
+    const auto &placements = state.session.placements();
+    for (std::size_t i = 0; i < placements.size(); ++i) {
+      const ImVec2 s = worldToScreen(placements[i].position);
+      const float d = std::hypot(s.x - p.x, s.y - p.y);
+      if (d < best) {
+        best = d;
+        agentOut = static_cast<int>(i);
+        found = true;
+      }
+    }
+    return found;
+  };
+
   // --- Input ----------------------------------------------------------------
   // Presses and new gestures start only while the cursor is over the
   // canvas, but release handling and drag continuation run even when the
@@ -324,20 +358,44 @@ void renderViewportPanel(AppState &state) {
 
   if (hovered) {
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-      in.pressX = mouse.x;
-      in.pressY = mouse.y;
-      in.moved = false;
-      int room = -1;
-      int vert = -1;
-      if (vertexAt(mouse, room, vert)) {
-        in.mode = ViewportInteraction::kDragVertex;
-        in.dragRoom = room;
-        in.dragVertex = vert;
-        state.selectedRoom = room;
-        state.selectedDoor = -1;
-        state.selectedWall = -1;
-      } else {
-        in.mode = ViewportInteraction::kNone;
+      // A left press never steals the press anchor or the mode from an
+      // in-flight right pan — the symmetric guard the right press below has
+      // for a left vertex drag. Without it, a left click during a pan would
+      // freeze the pan (mode forced to kNone) and the release would fire the
+      // click action mid-gesture.
+      const bool rightPanInProgress =
+          in.mode == ViewportInteraction::kRightPending ||
+          in.mode == ViewportInteraction::kPan;
+      if (!rightPanInProgress) {
+        in.pressX = mouse.x;
+        in.pressY = mouse.y;
+        in.moved = false;
+        // Place-agent mode takes over the left click: no vertex dragging (the
+        // user toggles it off to edit geometry). The release places an agent,
+        // or explains why it cannot — even while the buffer is dirty, so the
+        // click never falls through to door placement / room selection (which
+        // would mutate the document under a placement tool).
+        if (state.placeAgentMode) {
+          in.mode = ViewportInteraction::kNone;
+        } else {
+          int room = -1;
+          int vert = -1;
+          int agent = -1;
+          if (agentAt(mouse, agent)) {
+            // Clicking an agent never starts a vertex drag, so the release can
+            // select it — agents are selectable in every mode.
+            in.mode = ViewportInteraction::kNone;
+          } else if (vertexAt(mouse, room, vert)) {
+            in.mode = ViewportInteraction::kDragVertex;
+            in.dragRoom = room;
+            in.dragVertex = vert;
+            state.selectedRoom = room;
+            state.selectedDoor = -1;
+            state.selectedWall = -1;
+          } else {
+            in.mode = ViewportInteraction::kNone;
+          }
+        }
       }
     }
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
@@ -385,7 +443,51 @@ void renderViewportPanel(AppState &state) {
     in.dragRoom = -1;
     in.dragVertex = -1;
     if (!wasDrag && stayed && hovered) {
-      if (runtimeView) {
+      // Clicking an agent selects it (or deselects it) in every mode,
+      // regardless of buffer state — selecting is inspection, not mutation.
+      // Agents draw on top, so a click on one means "this agent"; it takes
+      // priority over the actions below (agents sit strictly inside rooms,
+      // so door placement on shared edges is never affected).
+      int agent = -1;
+      if (agentAt(mouse, agent)) {
+        state.selectedAgent = state.selectedAgent == agent ? -1 : agent;
+        state.statusMessage =
+            state.selectedAgent >= 0
+                ? "agent " + std::to_string(agent) + " selected"
+                : "agent deselected";
+      } else if (state.placeAgentMode) {
+        // Place-agent mode owns the left click for *placing*: a clean compile
+        // places an agent; otherwise explain why it cannot — it never falls
+        // through to door placement / room selection (which would mutate the
+        // document while a tool claims to be placing transient agents).
+        if (state.compiled && !state.bufferDirty) {
+          const int room = roomAt(state.buffer, mouseWorld);
+          if (room >= 0) {
+            const std::string label =
+                "agent-" + std::to_string(state.session.placements().size());
+            const auto placed = state.session.placeAgent(
+                static_cast<std::size_t>(room), mouseWorld, label);
+            if (ok(placed)) {
+              state.selectedAgent =
+                  static_cast<int>(state.session.placements().size()) - 1;
+              state.statusMessage =
+                  "agent placed in room " + std::to_string(room);
+            } else {
+              // Generic wording: placeAgent can fail for several reasons
+              // (room skipped as invalid, position not strictly interior,
+              // ...) and Status does not carry the cause, so the message
+              // does not pin it to one.
+              state.statusMessage = "could not place an agent there";
+            }
+          } else {
+            state.statusMessage = "click inside a room to place an agent";
+          }
+        } else {
+          state.statusMessage = state.compiled
+              ? "buffer changed — Apply & compile to place agents"
+              : "not compiled — Apply & compile to place agents";
+        }
+      } else if (runtimeView) {
         // Runtime view: a left click inspects the compiled geometry. The
         // nearest wall (within snap) keeps priority — this view's analogue
         // of the Definition view's door-placement priority — and failing
@@ -393,7 +495,7 @@ void renderViewportPanel(AppState &state) {
         // rooms are selectable here too. Selection is a buffer index that
         // both views draw, so it persists across the view switch.
         const int wall = state.compiled
-                             ? wallAt(state.env.walls(), mouseWorld,
+                             ? wallAt(state.env().walls(), mouseWorld,
                                       kEdgeSnapPx / cam.zoom)
                              : -1;
         state.selectedWall = wall;
@@ -639,7 +741,7 @@ void renderViewportPanel(AppState &state) {
 
   if (runtimeView) {
     if (state.compiled) {
-      const std::vector<WallRuntime> &walls = state.env.walls();
+      const std::vector<WallRuntime> &walls = state.env().walls();
       const ImU32 wallColor =
           state.bufferDirty ? kStaleWallColor : kWallColor;
 
@@ -670,7 +772,7 @@ void renderViewportPanel(AppState &state) {
       }
 
       // Compiled door markers, coloured by live status.
-      for (const DoorRuntime &door : state.env.doorsRuntime()) {
+      for (const DoorRuntime &door : state.env().doorsRuntime()) {
         if (door.wallIndex >= walls.size()) {
           continue; // Defensive; compile keeps indices in range.
         }
@@ -699,7 +801,7 @@ void renderViewportPanel(AppState &state) {
         std::vector<ImVec2> route;
         route.reserve(path.hops.size());
         for (const PathHop &hop : path.hops) {
-          const DoorRuntime *door = state.env.doorByIndex(hop.edge.doorIndex);
+          const DoorRuntime *door = state.env().doorByIndex(hop.edge.doorIndex);
           if (door == nullptr || door->wallIndex >= walls.size()) {
             continue;
           }
@@ -820,10 +922,12 @@ void renderViewportPanel(AppState &state) {
   // Ghost door: preview at the hovered shared edge (the authority for
   // placement remains Blueprint::addDoor / EditBuffer::addDoor). This is a
   // door-placement affordance, so it only shows in the Definition view —
-  // the Runtime view selects walls or rooms instead and never places doors.
+  // the Runtime view selects walls or rooms instead and never places doors —
+  // and never while place-agent mode owns the click (the ghost would promise
+  // a door the click will not create).
   const bool idle =
       hovered && in.mode == ViewportInteraction::kNone;
-  if (idle && !runtimeView) {
+  if (idle && !runtimeView && !state.placeAgentMode) {
     int ignoredRoom = -1;
     int ignoredVert = -1;
     if (!vertexAt(mouse, ignoredRoom, ignoredVert)) {
@@ -859,6 +963,67 @@ void renderViewportPanel(AppState &state) {
                       kGhostColor, 5.0f);
           dl->AddCircleFilled(worldToScreen(point), 3.5f, kGhostColor);
         }
+      }
+    }
+  }
+
+  // --- Observation view: agents + perception ------------------------------
+  // Placed agents (both views), the selected agent's perception-range
+  // circle, and the latest step's sight-lines. Agents are transient session
+  // state and the sight-lines show only what perception actually detected
+  // (successful observations); see sim_session.hpp.
+  {
+    const auto &placements = state.session.placements();
+    const auto &observations = state.session.observations();
+
+    // Map each spawned agent's EntityId to its position so an observation's
+    // observer/observed (EntityIds — R1 keeps the record shape
+    // threat-agnostic) can be resolved back to drawable endpoints.
+    std::map<EntityId, Vec2> positionById;
+    for (const AgentPlacement &pl : placements) {
+      if (pl.spawned && pl.character.valid()) {
+        positionById[static_cast<EntityId>(pl.character)] = pl.position;
+      }
+    }
+
+    // Sight-lines (under the agent dots): one line per observation.
+    for (const Observation &o : observations) {
+      const auto from = positionById.find(o.observer);
+      const auto to = positionById.find(o.observed);
+      if (from == positionById.end() || to == positionById.end()) {
+        continue; // Defensive: an endpoint is not a placed agent.
+      }
+      dl->AddLine(worldToScreen(from->second), worldToScreen(to->second),
+                  kSightLineColor, 1.5f);
+    }
+
+    // Selected agent's perception-range circle: an honest radius from
+    // kPerceptionRange, so the range rule is legible on real geometry.
+    if (state.selectedAgent >= 0 &&
+        state.selectedAgent < static_cast<int>(placements.size())) {
+      const AgentPlacement &sel =
+          placements[static_cast<std::size_t>(state.selectedAgent)];
+      if (sel.spawned) {
+        dl->AddCircle(worldToScreen(sel.position), kPerceptionRange * cam.zoom,
+                      kRangeCircleColor, 48, 1.5f);
+      }
+    }
+
+    // Agent dots + labels (topmost). Spawned agents are green (white when
+    // selected); a flagged (unspawned) agent is red so it reads as "needs
+    // attention" rather than simply missing.
+    for (std::size_t i = 0; i < placements.size(); ++i) {
+      const AgentPlacement &pl = placements[i];
+      const bool selected = static_cast<int>(i) == state.selectedAgent;
+      const ImVec2 s = worldToScreen(pl.position);
+      const ImU32 color =
+          pl.spawned ? (selected ? kAgentColorSelected : kAgentColor)
+                     : kAgentUnspawnedColor;
+      dl->AddCircleFilled(s, selected ? 7.0f : 6.0f, color);
+      if (!pl.label.empty()) {
+        const ImVec2 textSize = ImGui::CalcTextSize(pl.label.c_str());
+        dl->AddText(ImVec2(s.x - textSize.x * 0.5f, s.y - textSize.y - 7.0f),
+                    kTextColor, pl.label.c_str());
       }
     }
   }

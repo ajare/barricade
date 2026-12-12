@@ -5,9 +5,11 @@ inspecting **Blueprints** — room and door definitions — and for visually
 validating what `Environment::compile()` produces. The viewport has two
 views: a **Definition** view for authoring (rooms, doors, vertices) and a
 **Runtime** view for inspecting the compiled geometry (walls, door
-statuses). The design rationale lives in `docs/proposals/blueprint-editor.md`;
-this doc describes what was built, how to build and run it, and the
-invariants it preserves.
+statuses). An **observation view** places transient agents into the compiled
+blueprint and steps the real perception system to show which agents detect
+which. The design rationale lives in `docs/proposals/blueprint-editor.md`
+and `docs/proposals/blueprint-editor-observations.md`; this doc describes
+what was built, how to build and run it, and the invariants it preserves.
 
 The editor is a pure *consumer* of the public core API: `barricade_core`
 was not modified for it, and nothing in the simulation depends on it.
@@ -95,17 +97,19 @@ tools/blueprint_editor/
     editor_geometry.hpp   shared-edge / projection helpers
     editor_file.hpp       v1 JSON load/save
     rebuild.hpp           EditBuffer → Blueprint (+ report)
+    sim_session.hpp       SimSession — WorldState owner, placements, perception
     app.hpp               AppState + runApp (GUI shell)
   src/
     editor_buffer.cpp  editor_geometry.cpp  editor_file.cpp  rebuild.cpp
+    sim_session.cpp
     app.cpp  viewport.cpp  main.cpp         (imgui/GLFW shell + CLI)
 ```
 
-The split that matters: **`editor_lib`** (buffer, geometry, file, rebuild)
-contains no imgui or GL includes and is what the test suite links against;
-the **shell** (`app.cpp`, `viewport.cpp`, `main.cpp`) is the untested
-imgui layer. Tests therefore exercise every rule that matters without a
-display.
+The split that matters: **`editor_lib`** (buffer, geometry, file, rebuild,
+sim session) contains no imgui or GL includes and is what the test suite
+links against; the **shell** (`app.cpp`, `viewport.cpp`, `main.cpp`) is the
+untested imgui layer. Tests therefore exercise every rule that matters
+without a display.
 
 ### The edit buffer and the rebuild rule
 
@@ -216,6 +220,66 @@ sitting on it. Walls have no id domain — they are identified by position
 in the compile output's ordered wall list — so the selection is dropped on
 recompile unless the wall at that index kept identical endpoints.
 
+## Observation view (agents + perception)
+
+An observation view turns the editor into a small simulation *window*: place
+a few transient **agents** into the compiled blueprint, run the real
+perception system once, and *see* which agents detect which — as sight-lines
+in the viewport plus a readable log — instead of inferring it from unit
+tests. The design lives in
+`docs/proposals/blueprint-editor-observations.md`. It is deliberately the
+smallest step in that direction and remains a pure consumer of the public
+core API (`barricade_core` was not modified): agents are **transient** (never
+serialised — the file format is untouched), there is **no movement and no
+playback**, and perception advances only on a manual **Step**.
+
+### The simulation session
+
+`SimSession` (`sim_session.hpp/cpp`, in `editor_lib`) is the runtime owner.
+**Apply & compile** now rebuilds the blueprint from the buffer *and constructs
+a fresh `WorldState`* — worlds are non-movable and their blueprints only
+grow, so the session rebuilds rather than mutates. It replays the report's
+rooms and doors into the world's blueprint in ascending id order (so the
+re-issued `RoomId`s match `RebuildReport.roomIds`), compiles the environment,
+adds the shared **Observer** character definition, subscribes the observation
+collector to the new bus, and re-applies transient placements. `AppState`
+holds the session; the viewport, inspector and path tool read the environment
+through it (`state.env()`), replacing the old standalone `Environment`.
+
+### Transient placements
+
+A placement is a spec — `{ label, bufferRoom, position }` plus its spawned
+character and a flag/error — stored as **session state, not document state**,
+and re-applied after every rebuild. Each spawns via `spawnCharacter`, which
+validates strictly-interior placement for free; a spec whose position no
+longer lands inside its room (edited, or skipped as invalid) is **kept and
+flagged**, never silently dropped, matching the editor's keep-and-flag rule.
+Removing a room drops its agents and re-indexes the survivors exactly as
+`EditBuffer::removeRoom` does. Agents are never written to the file; New/Open
+reset them.
+
+### Placement and stepping
+
+The toolbar's **Place agent** toggle arms a click-to-place tool; **Step
+perception** runs `updatePerception` and the bus `resolve()` for real (not a
+re-implementation), collecting `ObservationMade` events through an
+editor-side `ObservationCollector`. Both actions are gated on a **clean
+compile** (`compiled && !bufferDirty`), so agents and observations always sit
+against the environment being drawn; a generation counter labels each step.
+Clicking an agent **selects** it (highlighting its range circle) in **any**
+mode — selection is inspection, not mutation, so it is never gated; only
+*placing* needs the toggle and a clean compile.
+
+### Rendering
+
+Agents draw as labelled dots in **both** views (world-space overlays); the
+selected agent shows a translucent `kPerceptionRange` circle (the constant is
+public, so the radius is honest), and each observation of the current step
+draws a sight-line from observer to observed. A dockable **Perception** panel
+lists the agents (select/delete) and the current step's observations. Only
+detections that *were* generated draw a line — a blocked or out-of-range pair
+draws nothing, which is the point.
+
 ## Usage
 
 ```
@@ -230,10 +294,11 @@ filename is an error, not a silent fallthrough.
 
 ### Panels
 
-One window, four dockable panels (drag/float freely; the layout is applied
+One window, five dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
-**Status** (counts, dirty flags, last message).
+**Perception** (agent list + observation log), **Status** (counts, dirty
+flags, last message).
 
 ### Menu bar
 
@@ -261,6 +326,8 @@ axis independently to the nearest multiple of the current step.
 | Left-click a shared edge *(Definition)* | place a door — only where its exact span fits entirely within the wall, lies fully inside the stretch shared with another room, and overlaps no existing door (ghost preview while hovering; default width 1.0) |
 | Left-click a room *(Definition)* | select it |
 | Left-click near a wall *(Runtime)* | select the wall |
+| Left-click an agent *(any view, any mode)* | select it (click again to deselect) — agents are always selectable, and this takes priority over the door/room/wall clicks |
+| Left-click *(Place agent mode)* | place an agent in the room under the cursor — gated on a clean compile (clicking an existing agent selects it instead) |
 | Right-click an edge | insert a vertex at the click point (doors on that edge rescale to preserve world position) |
 | Right-click a vertex | remove it (doors on the two adjacent edges go with it; refused below 3 vertices) |
 | Right-drag | pan |
@@ -274,8 +341,10 @@ otherwise leave a vertex following the mouse with no button held.
 
 ### Toolbar
 
-**Add room** (5×5 square centred in view) · **Apply & compile** · **Fit**.
-(New / Open / Save live in the File menu.)
+**Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
+**Place agent** (toggle the click-to-place tool) · **Step perception** (run
+one perception step). Both observation actions are gated on a clean compile
+(`compiled && !bufferDirty`). (New / Open / Save live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
 per-door edge/`t`/width plus Open/Close on the compiled environment
@@ -341,6 +410,12 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   invalid-file rejection, and geometry helpers (shared-edge detection,
   projection, vertex insert/remove door re-keying). Links `editor_lib`
   only — no imgui, no GL.
+- `tests/test_sim_session.cpp` (tag `[editor]`) — the observation view's
+  library logic: building a fresh world from a buffer, transient placements
+  (spawn, re-index on room removal, recompile survival, keep-and-flag when a
+  room becomes invalid or is skipped), and perception stepping against
+  SIM-013's own geometry (same-room detection, the room and range gates,
+  concave occlusion, determinism). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_fixtures.cpp` (tag `[editor]`) — each fixture in
   `tests/fixtures/blueprints/` loaded, rebuilt, compiled, and asserted
   against the invariants that matter: wall counts after merging, T-junction
@@ -354,7 +429,8 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
 
 Per the proposal's non-goals: no undo/redo, no connectivity editing or
 display, no door/room deletion semantics beyond the buffer-side rebuild
-rule, no simulation playback, no multi-viewport, no importers beyond the
-editor's own JSON. The imgui shell itself (input handling, docking
-behaviour) is deliberately untested — the logic under it is where the
-invariants live.
+rule, no simulation playback, no agent persistence (placed agents are
+transient session state — the observation view is a step-only slice with no
+movement), no multi-viewport, no importers beyond the editor's own JSON. The
+imgui shell itself (input handling, docking behaviour) is deliberately
+untested — the logic under it is where the invariants live.

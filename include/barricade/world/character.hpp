@@ -222,7 +222,9 @@ struct CharacterState {
 /// On success: the entity is created through \c EntityRegistry (identity),
 /// a \c CharacterState component is attached through the \c enttRegistry()
 /// seam (state) — alongside the idle \c MovementState SIM-012 attaches at
-/// spawn (R1: always present, never detached) — and \c out receives the
+/// spawn (R1: always present, never detached) and the \c Senses
+/// component SIM-013 attaches at spawn with the \c kSameRoom capability
+/// (R3: always present, never detached) — and \c out receives the
 /// character's id (the token's upcast to \c CharacterId is explicit — the
 /// raw values are identical).
 ///

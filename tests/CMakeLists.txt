@@ -28,6 +28,7 @@ add_executable(barricade_tests
   test_characters.cpp
   test_movement.cpp
   test_navigation.cpp
+  test_perception.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE
@@ -47,6 +48,7 @@ if(BARRICADE_BUILD_TOOLS)
     test_editor.cpp
     test_editor_fixtures.cpp
     test_editor_paths.cpp
+    test_sim_session.cpp
   )
   target_link_libraries(barricade_tests PRIVATE editor_lib)
   target_compile_definitions(barricade_tests PRIVATE

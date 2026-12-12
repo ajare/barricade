@@ -178,6 +178,7 @@ add_library(editor_lib STATIC
   src/editor_geometry.cpp
   src/path_tool.cpp
   src/rebuild.cpp
+  src/sim_session.cpp
 )
 target_include_directories(editor_lib PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
