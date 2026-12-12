@@ -42,6 +42,7 @@
 // the same undef internally; ours must come after these includes.
 #undef Status
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -228,6 +229,23 @@ std::string baseNameOf(const std::string &path) {
   return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+/// \brief \c path with the blueprint extension appended when its file name
+/// carries none.
+///
+/// The open dialog can hand back a bare name — typed by the user, or a
+/// platform quirk — and blueprints live at \c *.blueprint.json, so an
+/// extension-less name is completed to \c <name>.blueprint.json. A name
+/// that already carries an extension is returned unchanged: it names a file
+/// the user chose explicitly, and rewriting it (turning \c plan.txt into
+/// \c plan.txt.blueprint.json) would only confuse.
+std::string ensureBlueprintExtension(const std::string &path) {
+  const std::string name = baseNameOf(path);
+  // A leading dot marks a hidden file (".gitignore"), not an extension;
+  // only a dot after position 0 counts as one.
+  const bool hasExtension = name.find('.', 1) != std::string::npos;
+  return hasExtension ? path : path + ".blueprint.json";
+}
+
 /// \brief Parent-window handle for the native dialogs: the GLFW window's
 /// native handle, or an unset handle when the linked GLFW exposes no
 /// native platform (the dialog then opens unparented).
@@ -280,7 +298,9 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
       return;
     }
     const NFD::UniquePathN path(raw);
-    const std::string chosen = path.get();
+    // A bare name from the dialog is completed with the blueprint
+    // extension so the load can find the file (see ensureBlueprintExtension).
+    const std::string chosen = ensureBlueprintExtension(path.get());
     if (state.fileDirty) {
       // Loading over unsaved work is destructive: confirm first (the
       // confirm modal runs in the imgui frame below).
@@ -317,6 +337,37 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
 // Panels
 // ---------------------------------------------------------------------------
 
+/// \brief View > Grid size: pins the grid to a fixed spacing (in metres).
+///
+/// Replaces the old zoom-adaptive spacing — the grid keeps the chosen size
+/// at every zoom level. "Current size" (1 m) is the default.
+void drawGridSizeCombo(AppState &state) {
+  static constexpr const char *kLabels[] = {"Half size (0.5 m)",
+                                            "Current size (1 m)",
+                                            "Double size (2 m)"};
+  static constexpr float kValues[] = {0.5f, 1.0f, 2.0f};
+  const int count = static_cast<int>(IM_ARRAYSIZE(kValues));
+  int index = 1; // "Current size" is the default.
+  for (int i = 0; i < count; ++i) {
+    if (std::fabs(kValues[i] - state.gridSizeMeters) < 1e-6f) {
+      index = i;
+      break;
+    }
+  }
+  if (ImGui::BeginCombo("Grid size", kLabels[index])) {
+    for (int i = 0; i < count; ++i) {
+      const bool selected = (i == index);
+      if (ImGui::Selectable(kLabels[i], selected)) {
+        state.gridSizeMeters = kValues[i];
+      }
+      if (selected) {
+        ImGui::SetItemDefaultFocus();
+      }
+    }
+    ImGui::EndCombo();
+  }
+}
+
 /// \brief The main menu bar: File (document operations) and View (toggles).
 ///
 /// File > Open / Save raise the one-shot native-dialog flag handled by
@@ -342,6 +393,7 @@ void drawMenuBar(AppState &state) {
   if (ImGui::BeginMenu("View")) {
     ImGui::MenuItem("Grid", nullptr, &state.showGrid);
     ImGui::MenuItem("Snap to grid", nullptr, &state.snapToGrid);
+    drawGridSizeCombo(state);
     const bool isRuntime = state.viewMode == AppState::ViewMode::kRuntime;
     if (ImGui::MenuItem("Runtime view", nullptr, isRuntime)) {
       state.viewMode = isRuntime ? AppState::ViewMode::kDefinition

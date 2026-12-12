@@ -65,20 +65,6 @@ ImU32 doorStatusColor(DoorStatus status) {
   }
 }
 
-/// \brief Grid line spacing: the smallest candidate step that is at least
-/// 28 screen pixels apart, so the grid never turns into moiré.
-float gridStep(float zoom) {
-  static constexpr float kSteps[] = {0.1f,  0.25f, 0.5f,  1.0f,
-                                     2.5f,  5.0f,  10.0f, 25.0f,
-                                     50.0f, 100.0f, 250.0f, 500.0f};
-  for (const float step : kSteps) {
-    if (step * zoom >= 28.0f) {
-      return step;
-    }
-  }
-  return kSteps[sizeof(kSteps) / sizeof(kSteps[0]) - 1];
-}
-
 /// \brief Index of the wall whose segment is nearest \c p, within
 /// \c maxDist (world units); -1 when no wall is close enough. Walls are
 /// thin segments, so this is the Runtime-view analogue of an edge grab:
@@ -114,6 +100,26 @@ int roomAt(const EditBuffer &buffer, const Vec2 &p) {
     }
   }
   return picked;
+}
+
+/// \brief Snap a door's edge parameter so its centre lands on a grid-cell
+/// centre.
+///
+/// The door centre must stay on its wall, so it is moved to the centre of
+/// the grid cell nearest the raw position and projected back onto the edge
+/// [a, b]; \p t (the raw parameter along the edge) is returned clamped to
+/// [0, 1]. Grid lines sit at whole multiples of \p step, so a cell centre is
+/// offset half a step from that lattice. With \p snap off, or a non-positive
+/// \p step, \p t is returned unchanged.
+float snapDoorParameter(const Vec2 &a, const Vec2 &b, float t, float step,
+                        bool snap) {
+  if (!snap || step <= 0.0f) {
+    return t;
+  }
+  const Vec2 raw = a + (b - a) * t;
+  const Vec2 cellCentre((std::floor(raw.x / step) + 0.5f) * step,
+                        (std::floor(raw.y / step) + 0.5f) * step);
+  return projectPointOntoSegment(cellCentre, a, b).t;
 }
 
 /// \brief Ear-clip triangulation of a simple-polygon ring, for the faint
@@ -418,14 +424,23 @@ void renderViewportPanel(AppState &state) {
                                 kEdgeSnapPx / cam.zoom);
         if (!hits.empty()) {
           const SharedEdgeHit &hit = hits.front();
+          const RoomEntry &room = state.buffer.rooms()[hit.roomIndex];
+          const std::size_t n = room.vertices.size();
+          const Vec2 a = room.vertices[hit.edgeIndex];
+          const Vec2 b = room.vertices[(hit.edgeIndex + 1) % n];
+          // Grid snapping moves the door centre to the nearest grid-cell
+          // centre — the same rule the ghost preview uses.
+          const float t =
+              snapDoorParameter(a, b, hit.t, state.gridSizeMeters,
+                                state.snapToGrid);
           const BufferResult added = state.buffer.addDoor(
-              hit.roomIndex, hit.edgeIndex, hit.t, 1.0f);
+              hit.roomIndex, hit.edgeIndex, t, 1.0f);
           state.statusMessage = added.ok
                                     ? "door placed (room " +
                                           std::to_string(hit.roomIndex) +
                                           ", edge " +
                                           std::to_string(hit.edgeIndex) +
-                                          ", t=" + std::to_string(hit.t) + ")"
+                                          ", t=" + std::to_string(t) + ")"
                                     : std::string("door rejected: ") +
                                           added.message;
           if (added.ok) {
@@ -542,7 +557,7 @@ void renderViewportPanel(AppState &state) {
         if (state.snapToGrid) {
           // Snap to the visible grid: its lines sit at integer multiples of
           // the current spacing, so round each axis to the nearest multiple.
-          const float step = gridStep(cam.zoom);
+          const float step = state.gridSizeMeters;
           target.x = std::round(mouseWorld.x / step) * step;
           target.y = std::round(mouseWorld.y / step) * step;
         }
@@ -594,7 +609,7 @@ void renderViewportPanel(AppState &state) {
     const Vec2 worldMax = screenToWorld(ImVec2(origin.x + size.x, origin.y));
 
     // Grid.
-    const float step = gridStep(cam.zoom);
+    const float step = state.gridSizeMeters;
     const float startX = std::floor(worldMin.x / step) * step;
     const float startY = std::floor(worldMin.y / step) * step;
     for (float x = startX; x <= worldMax.x; x += step) {
@@ -817,18 +832,24 @@ void renderViewportPanel(AppState &state) {
                               kEdgeSnapPx / cam.zoom);
       if (!hits.empty()) {
         const SharedEdgeHit &hit = hits.front();
+        const RoomEntry &room = state.buffer.rooms()[hit.roomIndex];
+        const std::size_t n = room.vertices.size();
+        const Vec2 a = room.vertices[hit.edgeIndex];
+        const Vec2 b = room.vertices[(hit.edgeIndex + 1) % n];
+        // Grid snapping moves the door centre to the nearest grid-cell
+        // centre before validating and previewing, so the ghost shows
+        // exactly where a click would land.
+        const float t =
+            snapDoorParameter(a, b, hit.t, state.gridSizeMeters,
+                              state.snapToGrid);
         // Only preview where a click would actually succeed: the same
         // validation addDoor applies (fits entirely within the wall, no
         // overlap with another door on this wall). Otherwise the ghost would
         // promise a placement the buffer rejects.
         const BufferResult check = state.buffer.checkDoorPlacement(
-            hit.roomIndex, hit.edgeIndex, hit.t, 1.0f);
+            hit.roomIndex, hit.edgeIndex, t, 1.0f);
         if (check.ok) {
-          const RoomEntry &room = state.buffer.rooms()[hit.roomIndex];
-          const std::size_t n = room.vertices.size();
-          const Vec2 a = room.vertices[hit.edgeIndex];
-          const Vec2 b = room.vertices[(hit.edgeIndex + 1) % n];
-          const Vec2 point = a + (b - a) * hit.t;
+          const Vec2 point = a + (b - a) * t;
           const Vec2 dirRaw = b - a;
           const float dirLen = length(dirRaw);
           const Vec2 dir =

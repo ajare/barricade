@@ -69,6 +69,10 @@ struct AppState {
   bool snapToGrid = false; ///< View > Snap to grid: a dragged vertex snaps to
                            ///< the nearest visible grid line.
 
+  /// View > Grid size: fixed grid spacing in metres (0.5 / 1 / 2). Replaces
+  /// the old zoom-adaptive spacing — the grid keeps this size at every zoom.
+  float gridSizeMeters = 1.0f;
+
   /// Which representation the viewport renders (View > Runtime view).
   enum class ViewMode {
     kDefinition, ///< Authored rooms (the edit buffer).
