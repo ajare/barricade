@@ -46,6 +46,11 @@ constexpr ImU32 kGhostColor = IM_COL32(120, 230, 140, 160);
 /// runtime status, so they use the closed-door amber rather than a status
 /// colour; the Runtime view colours doors by live status.
 constexpr ImU32 kDoorColor = IM_COL32(240, 176, 60, 255);
+/// Path tool route colour (Runtime view only): a ring marks each door the
+/// last query used, and a soft line traces the route through the door
+/// positions. Rooms are deliberately never highlighted.
+constexpr ImU32 kPathDoorColor = IM_COL32(90, 220, 235, 255);
+constexpr ImU32 kPathRouteColor = IM_COL32(90, 220, 235, 150);
 constexpr ImU32 kTextColor = IM_COL32(170, 178, 190, 255);
 
 /// \brief Door marker colour by runtime status (proposal §5).
@@ -92,6 +97,23 @@ int wallAt(const std::vector<WallRuntime> &walls, const Vec2 &p,
     }
   }
   return best;
+}
+
+/// \brief The topmost buffer room whose ring contains \p p, or -1.
+///
+/// Rooms are tested in buffer order and the last one containing the point
+/// wins. \c pointInPolygon has strict-interior semantics, so a click exactly
+/// on a shared wall matches neither neighbour. Shared by the Definition and
+/// Runtime views so room picking — and the selection it persists across the
+/// view switch — behaves identically in both.
+int roomAt(const EditBuffer &buffer, const Vec2 &p) {
+  int picked = -1;
+  for (std::size_t r = 0; r < buffer.roomCount(); ++r) {
+    if (pointInPolygon(p, buffer.rooms()[r].vertices)) {
+      picked = static_cast<int>(r);
+    }
+  }
+  return picked;
 }
 
 /// \brief Ear-clip triangulation of a simple-polygon ring, for the faint
@@ -358,11 +380,12 @@ void renderViewportPanel(AppState &state) {
     in.dragVertex = -1;
     if (!wasDrag && stayed && hovered) {
       if (runtimeView) {
-        // Runtime view: a left click inspects the compiled geometry — it
-        // selects the nearest wall (the runtime analogue of picking a
-        // room). Door placement and room picking are authoring actions and
-        // stay in the Definition view, so the two views never fight over
-        // the same click.
+        // Runtime view: a left click inspects the compiled geometry. The
+        // nearest wall (within snap) keeps priority — this view's analogue
+        // of the Definition view's door-placement priority — and failing
+        // that the click picks the room whose authored ring contains it, so
+        // rooms are selectable here too. Selection is a buffer index that
+        // both views draw, so it persists across the view switch.
         const int wall = state.compiled
                              ? wallAt(state.env.walls(), mouseWorld,
                                       kEdgeSnapPx / cam.zoom)
@@ -373,10 +396,20 @@ void renderViewportPanel(AppState &state) {
           state.selectedDoor = -1;
           state.statusMessage = "wall " + std::to_string(wall) + " selected";
         } else {
-          state.statusMessage =
-              state.compiled
-                  ? "no wall near the cursor"
-                  : "not compiled — Apply & compile to inspect walls";
+          // No wall near: fall back to room picking, exactly as the
+          // Definition view does (topmost room containing the click).
+          const int picked = roomAt(state.buffer, mouseWorld);
+          state.selectedRoom = picked;
+          if (picked >= 0) {
+            state.selectedDoor = -1;
+            state.statusMessage =
+                "room " + std::to_string(picked) + " selected";
+          } else {
+            state.statusMessage =
+                state.compiled
+                    ? "no wall near the cursor"
+                    : "not compiled — Apply & compile to inspect walls";
+          }
         }
       } else {
         // Definition view: place a door on a shared edge, or select a room.
@@ -404,13 +437,7 @@ void renderViewportPanel(AppState &state) {
           }
         } else {
           // Select the topmost room containing the click.
-          int picked = -1;
-          for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
-            if (pointInPolygon(mouseWorld,
-                               state.buffer.rooms()[r].vertices)) {
-              picked = static_cast<int>(r);
-            }
-          }
+          const int picked = roomAt(state.buffer, mouseWorld);
           state.selectedRoom = picked;
           if (picked >= 0) {
             state.selectedDoor = -1;
@@ -644,6 +671,58 @@ void renderViewportPanel(AppState &state) {
                     color, 5.0f);
         dl->AddCircleFilled(worldToScreen(point), 3.5f, color);
       }
+
+      // Path tool (Runtime view only): ring the doors the last query used
+      // and trace the route through the door positions. Rooms are never
+      // highlighted, and nothing path-related renders in the Definition
+      // view. Defensive throughout: a result computed against an older
+      // compile may carry indices this geometry no longer has, and those
+      // doors simply drop out of the drawing.
+      if (state.hasPathResult &&
+          state.pathResult.status == PathResult::kOk) {
+        const EditorPathResult &path = state.pathResult;
+        std::vector<ImVec2> route;
+        route.reserve(path.hops.size());
+        for (const PathHop &hop : path.hops) {
+          const DoorRuntime *door = state.env.doorByIndex(hop.edge.doorIndex);
+          if (door == nullptr || door->wallIndex >= walls.size()) {
+            continue;
+          }
+          const WallRuntime &wall = walls[door->wallIndex];
+          const Vec2 point = wall.start + (wall.end - wall.start) * door->wallT;
+          // The ring sits over the status-coloured marker, so open/closed
+          // stays readable while the route's doors stand out.
+          dl->AddCircle(worldToScreen(point), 9.0f, kPathDoorColor, 24, 2.5f);
+          route.push_back(worldToScreen(point));
+        }
+        if (route.size() >= 2) {
+          dl->AddPolyline(route.data(), static_cast<int>(route.size()),
+                          kPathRouteColor, ImDrawFlags_None, 2.0f);
+        }
+      }
+    }
+
+    // Selected room: highlight its authored ring in this view as well, so a
+    // room picked in either view reads as selected across the switch (and a
+    // room picked here is visible immediately). Rooms are otherwise not
+    // drawn in the Runtime view — it shows the compile output. Drawn last so
+    // the highlight reads on top of the walls.
+    if (state.selectedRoom >= 0 &&
+        static_cast<std::size_t>(state.selectedRoom) <
+            state.buffer.roomCount()) {
+      const RoomEntry &room =
+          state.buffer.rooms()[static_cast<std::size_t>(state.selectedRoom)];
+      const std::vector<Vec2> &ring = room.vertices;
+      if (!ring.empty()) {
+        std::vector<ImVec2> screenRing;
+        screenRing.reserve(ring.size() + 1);
+        for (const Vec2 &v : ring) {
+          screenRing.push_back(worldToScreen(v));
+        }
+        screenRing.push_back(screenRing.front()); // Close the loop visually.
+        dl->AddPolyline(screenRing.data(), static_cast<int>(screenRing.size()),
+                        kRoomOutlineSelected, ImDrawFlags_Closed, 2.5f);
+      }
     }
   } else {
     // Definition view: room interiors + outlines + vertex dots (the buffer).
@@ -726,7 +805,7 @@ void renderViewportPanel(AppState &state) {
   // Ghost door: preview at the hovered shared edge (the authority for
   // placement remains Blueprint::addDoor / EditBuffer::addDoor). This is a
   // door-placement affordance, so it only shows in the Definition view —
-  // the Runtime view selects walls instead and never places doors.
+  // the Runtime view selects walls or rooms instead and never places doors.
   const bool idle =
       hovered && in.mode == ViewportInteraction::kNone;
   if (idle && !runtimeView) {

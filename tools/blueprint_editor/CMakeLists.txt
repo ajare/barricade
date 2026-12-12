@@ -176,6 +176,7 @@ add_library(editor_lib STATIC
   src/editor_buffer.cpp
   src/editor_file.cpp
   src/editor_geometry.cpp
+  src/path_tool.cpp
   src/rebuild.cpp
 )
 target_include_directories(editor_lib PUBLIC

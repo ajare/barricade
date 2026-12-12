@@ -56,6 +56,7 @@ namespace {
 constexpr const char *kWindowBlueprint = "Blueprint";
 constexpr const char *kWindowViewport = "Viewport";
 constexpr const char *kWindowInspector = "Inspector";
+constexpr const char *kWindowPaths = "Paths";
 constexpr const char *kWindowStatus = "Status";
 
 /// \brief Join load errors into one status-bar message.
@@ -68,6 +69,38 @@ std::string joinErrors(const std::vector<std::string> &errors) {
     out += errors[i];
   }
   return out;
+}
+
+/// \brief Human-readable door status name — the single status→label mapping
+/// for the editor; the path panel and both inspector panels share it.
+const char *doorStatusName(DoorStatus status) {
+  switch (status) {
+  case DoorStatus::kOpen:
+    return "open";
+  case DoorStatus::kClosed:
+    return "closed";
+  case DoorStatus::kLocked:
+    return "locked";
+  case DoorStatus::kBroken:
+    return "broken";
+  case DoorStatus::kDestroyed:
+    return "destroyed";
+  }
+  return "unknown";
+}
+
+/// \brief Reset the path tool state: endpoint picks and any result.
+///
+/// Called whenever the buffer's room indexing or identity changes (load,
+/// new, room removal — removal re-indexes the later rooms, so a surviving
+/// endpoint index would silently point at a different room). The panel's
+/// Clear button keeps the endpoint picks (a re-query with the same rooms is
+/// the common follow-up), so it clears only the result, not via here.
+void resetPathTool(AppState &state) {
+  state.pathFrom = -1;
+  state.pathTo = -1;
+  state.hasPathResult = false;
+  state.pathResult = EditorPathResult();
 }
 
 /// \brief The compile message shown after Apply & compile (proposal §5:
@@ -117,6 +150,15 @@ void applyAndCompile(AppState &state) {
           prevWalls[static_cast<std::size_t>(prevWall)].end;
   state.selectedWall = wallUnchanged ? prevWall : -1;
 
+  // A stored path result is a snapshot of one compile: its door indices,
+  // statuses, and weights are compile-bound, and a recompile can renumber
+  // the runtime doors (a removed door shifts every later index) and reset
+  // their statuses. Drop the result rather than let it silently remap onto
+  // different doors; the endpoint picks survive — buffer room indices are
+  // stable across a recompile — so a re-run is one click.
+  state.hasPathResult = false;
+  state.pathResult = EditorPathResult();
+
   state.statusMessage = compileSummary(state.report, state.env);
 
   // The rebuild's runtime-index prediction assumes compile emits exactly
@@ -147,6 +189,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.selectedRoom = -1;
   state.selectedDoor = -1;
   state.selectedWall = -1;
+  resetPathTool(state);
   state.pathInput = path;
   state.statusMessage = "loaded " + path + " (" +
                         std::to_string(state.buffer.roomCount()) + " room(s), " +
@@ -367,6 +410,8 @@ void drawBlueprintTree(AppState &state) {
           state.buffer.removeRoom(r);
           state.selectedRoom = -1;
           state.selectedDoor = -1;
+          resetPathTool(state); // Removal re-indexes rooms: endpoints would
+                                // silently point at different rooms.
           state.bufferDirty = true;
           state.fileDirty = true;
           state.statusMessage = "room removed (doors with it went too)";
@@ -421,6 +466,178 @@ void drawBlueprintTree(AppState &state) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Path tool panel (test-only): pick two rooms, query the compiled navigation
+// graph, and read the route's waypoints. The route itself is drawn in the
+// viewport's Runtime view only — doors on the path are highlighted; rooms
+// never are. Nothing here is executed or serialised (path_tool.hpp).
+// ---------------------------------------------------------------------------
+
+void drawPathsPanel(AppState &state) {
+  ImGui::TextDisabled("Pick two rooms and Find path; the route is drawn in "
+                      "the Runtime view.");
+  ImGui::Spacing();
+
+  const std::size_t roomCount = state.buffer.roomCount();
+
+  // One endpoint selector: a combo of buffer rooms plus a "use the current
+  // selection" button. No viewport click modes — selection stays where the
+  // authoring interaction put it.
+  auto drawEndpoint = [&](const char *label, const char *id, int &selection) {
+    ImGui::SetNextItemWidth(-70.0f);
+    const bool hasSelection =
+        selection >= 0 && static_cast<std::size_t>(selection) < roomCount;
+    char preview[96];
+    if (hasSelection) {
+      const RoomEntry &room =
+          state.buffer.rooms()[static_cast<std::size_t>(selection)];
+      std::snprintf(preview, sizeof(preview), "%zu: %s",
+                    static_cast<std::size_t>(selection),
+                    room.name.empty() ? "<unnamed>" : room.name.c_str());
+    } else {
+      std::snprintf(preview, sizeof(preview), "(none)");
+    }
+    if (ImGui::BeginCombo(label, preview)) {
+      for (std::size_t r = 0; r < roomCount; ++r) {
+        const RoomEntry &room = state.buffer.rooms()[r];
+        char item[112];
+        std::snprintf(item, sizeof(item), "%zu: %s%s", r,
+                      room.name.empty() ? "<unnamed>" : room.name.c_str(),
+                      room.valid ? "" : "  [INVALID]");
+        const bool selected = static_cast<std::size_t>(selection) == r;
+        if (ImGui::Selectable(item, selected)) {
+          selection = static_cast<int>(r);
+        }
+        if (selected) {
+          ImGui::SetItemDefaultFocus();
+        }
+      }
+      if (roomCount == 0) {
+        ImGui::TextDisabled("(no rooms)");
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    char buttonLabel[32];
+    std::snprintf(buttonLabel, sizeof(buttonLabel), "Sel##%s", id);
+    if (ImGui::Button(buttonLabel)) {
+      if (state.selectedRoom >= 0 &&
+          static_cast<std::size_t>(state.selectedRoom) < roomCount) {
+        selection = state.selectedRoom;
+      }
+    }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("Use the currently selected room");
+    }
+  };
+
+  drawEndpoint("From", "from", state.pathFrom);
+  drawEndpoint("To", "to", state.pathTo);
+
+  ImGui::Spacing();
+  const bool endpointsValid =
+      state.pathFrom >= 0 && state.pathTo >= 0 &&
+      static_cast<std::size_t>(state.pathFrom) < roomCount &&
+      static_cast<std::size_t>(state.pathTo) < roomCount;
+  const bool canQuery = state.compiled && endpointsValid;
+  ImGui::BeginDisabled(!canQuery);
+  if (ImGui::Button("Find path")) {
+    state.pathResult = queryEditorPath(
+        state.report, state.env, static_cast<std::size_t>(state.pathFrom),
+        static_cast<std::size_t>(state.pathTo));
+    state.hasPathResult = true;
+    state.statusMessage = state.pathResult.message;
+  }
+  ImGui::EndDisabled();
+  if (!state.compiled) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(Apply & compile first)");
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Clear")) {
+    state.hasPathResult = false;
+    state.pathResult = EditorPathResult();
+  }
+
+  if (!state.hasPathResult) {
+    return;
+  }
+
+  // Outcome line, staleness hint, then the waypoint readout.
+  ImGui::Separator();
+  const EditorPathResult &result = state.pathResult;
+  // Door state is live runtime state: opening or closing a door does not
+  // recompile, so re-resolve each hop's weight against the current
+  // environment rather than showing the query-time snapshot. The route
+  // itself (rooms + doors) stays exactly as the query picked it.
+  double liveTotal = 0.0;
+  if (result.status == PathResult::kOk) {
+    for (const PathHop &hop : result.hops) {
+      liveTotal += edgeWeight(state.env, hop.from, hop.edge);
+    }
+  }
+  switch (result.status) {
+  case PathResult::kOk:
+    ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f),
+                       "Route found — total cost %.2f", liveTotal);
+    break;
+  case PathResult::kNoRoute:
+    ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.4f, 1.0f), "No route");
+    break;
+  case PathResult::kInvalidEndpoints:
+    ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "Invalid endpoints");
+    break;
+  }
+  ImGui::TextDisabled("%s", result.message.c_str());
+  if (state.bufferDirty) {
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
+                       "Stale — buffer is newer than the last compile");
+  }
+  if (result.status != PathResult::kOk) {
+    return;
+  }
+
+  // Waypoints: each room on the route, and the door used to reach the next.
+  // The door line carries the route's per-hop detail: which door (authoring
+  // edge + position + width), its live status, and the hop's cost.
+  ImGui::Spacing();
+  if (ImGui::TreeNodeEx("Waypoints", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (std::size_t i = 0; i < result.rooms.size(); ++i) {
+      const std::size_t bufferRoom = result.bufferRooms[i];
+      const RoomEntry *room =
+          bufferRoom != kNoBufferRoom && bufferRoom < roomCount
+              ? &state.buffer.rooms()[bufferRoom]
+              : nullptr;
+      char header[128];
+      std::snprintf(header, sizeof(header), "%zu. %s", i,
+                    (room != nullptr && !room->name.empty())
+                        ? room->name.c_str()
+                        : "<unnamed>");
+      ImGui::Text("%s", header);
+      if (i < result.hops.size()) {
+        const PathHop &hop = result.hops[i];
+        // Status, width, and weight re-resolved live against the current
+        // environment: the door may have been opened or closed since the
+        // query (a runtime mutation that does not recompile).
+        const DoorRuntime *door = state.env.doorByIndex(hop.edge.doorIndex);
+        const char *statusName =
+            door != nullptr ? doorStatusName(door->status) : "unresolved";
+        const float doorWidth = door != nullptr ? door->width : 0.0f;
+        const double liveWeight = edgeWeight(state.env, hop.from, hop.edge);
+        char detail[192];
+        std::snprintf(detail, sizeof(detail),
+                      "    via door (edge %zu, t=%.2f, width %.2f): %s · "
+                      "cost %.2f",
+                      hop.edge.doorEdgeIndex,
+                      static_cast<double>(hop.edge.doorT),
+                      static_cast<double>(doorWidth), statusName, liveWeight);
+        ImGui::TextDisabled("%s", detail);
+      }
+    }
+    ImGui::TreePop();
+  }
+}
+
 void drawInspector(AppState &state) {
   const bool hasRoom = state.selectedRoom >= 0 &&
                        state.buffer.hasRoom(static_cast<std::size_t>(
@@ -440,7 +657,8 @@ void drawInspector(AppState &state) {
         "vertex; right-click a vertex to remove it; click a shared edge to "
         "place a door. Wheel zooms, right-drag pans, F fits.");
     ImGui::Spacing();
-    ImGui::TextWrapped("In the Runtime view, click a wall to inspect it.");
+    ImGui::TextWrapped("In the Runtime view, click a wall or a room to "
+                       "inspect it.");
     return;
   }
 
@@ -480,6 +698,7 @@ void drawInspector(AppState &state) {
         state.buffer.removeRoom(r);
         state.selectedRoom = -1;
         state.selectedDoor = -1;
+        resetPathTool(state); // See the tree's Remove room: indices shift.
         state.bufferDirty = true;
         state.fileDirty = true;
         state.statusMessage = "room removed";
@@ -522,14 +741,7 @@ void drawInspector(AppState &state) {
       if (runtimeIndex != kNoRuntimeIndex &&
           runtimeIndex < state.env.doorsRuntime().size()) {
         const DoorRuntime &runtime = state.env.doorsRuntime()[runtimeIndex];
-        const char *statusName = "unknown";
-        switch (runtime.status) {
-        case DoorStatus::kOpen: statusName = "open"; break;
-        case DoorStatus::kClosed: statusName = "closed"; break;
-        case DoorStatus::kLocked: statusName = "locked"; break;
-        case DoorStatus::kBroken: statusName = "broken"; break;
-        case DoorStatus::kDestroyed: statusName = "destroyed"; break;
-        }
+        const char *statusName = doorStatusName(runtime.status);
         ImGui::Text("Compiled status: %s", statusName);
         if (ImGui::Button("Open")) {
           const Status s =
@@ -598,14 +810,7 @@ void drawInspector(AppState &state) {
         if (doors[d].wallIndex != w) {
           continue;
         }
-        const char *statusName = "unknown";
-        switch (doors[d].status) {
-        case DoorStatus::kOpen: statusName = "open"; break;
-        case DoorStatus::kClosed: statusName = "closed"; break;
-        case DoorStatus::kLocked: statusName = "locked"; break;
-        case DoorStatus::kBroken: statusName = "broken"; break;
-        case DoorStatus::kDestroyed: statusName = "destroyed"; break;
-        }
+        const char *statusName = doorStatusName(doors[d].status);
         std::snprintf(row, sizeof(row), "door %zu · w=%.2f · %s", d,
                       static_cast<double>(doors[d].width), statusName);
         ImGui::TextDisabled("%s", row);
@@ -673,6 +878,7 @@ void drawModals(AppState &state) {
         state.selectedRoom = -1;
         state.selectedDoor = -1;
         state.selectedWall = -1;
+        resetPathTool(state);
         state.confirmAction = AppState::ConfirmAction::kNone;
         state.statusMessage = "new session";
         ImGui::CloseCurrentPopup();
@@ -802,9 +1008,14 @@ int runApp(const std::string &loadPath) {
         ImGuiID inspectorId = 0;
         ImGui::DockBuilderSplitNode(centreId, ImGuiDir_Right, 0.26f,
                                     &inspectorId, &centreId);
+        // Paths panel: bottom half of the Inspector column.
+        ImGuiID pathsId = 0;
+        ImGui::DockBuilderSplitNode(inspectorId, ImGuiDir_Down, 0.5f,
+                                    &pathsId, &inspectorId);
         ImGui::DockBuilderDockWindow(kWindowBlueprint, leftId);
         ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
         ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
+        ImGui::DockBuilderDockWindow(kWindowPaths, pathsId);
         ImGui::DockBuilderDockWindow(kWindowViewport, centreId);
         ImGui::DockBuilderFinish(rootId);
       }
@@ -837,6 +1048,12 @@ int runApp(const std::string &loadPath) {
     // Inspector panel.
     ImGui::Begin(kWindowInspector);
     drawInspector(state);
+    ImGui::End();
+
+    // Paths panel (path tool): endpoint pickers + waypoint readout. The
+    // route itself is drawn in the viewport's Runtime view only.
+    ImGui::Begin(kWindowPaths);
+    drawPathsPanel(state);
     ImGui::End();
 
     // Status bar.

@@ -46,6 +46,7 @@ if(BARRICADE_BUILD_TOOLS)
   target_sources(barricade_tests PRIVATE
     test_editor.cpp
     test_editor_fixtures.cpp
+    test_editor_paths.cpp
   )
   target_link_libraries(barricade_tests PRIVATE editor_lib)
   target_compile_definitions(barricade_tests PRIVATE

@@ -10,6 +10,7 @@
 /// moves down first.
 
 #include "barricade_editor/editor_buffer.hpp"
+#include "barricade_editor/path_tool.hpp"
 #include "barricade_editor/rebuild.hpp"
 #include "barricade/world/environment.hpp"
 
@@ -84,6 +85,19 @@ struct AppState {
   /// re-derived from the buffer), so this is dropped on the next compile
   /// unless the wall it pointed at is unchanged.
   int selectedWall = -1;
+
+  // --- Path tool (test-only path visualisation) ---------------------------
+  // A path is generated against the compiled environment and drawn only in
+  // the Runtime view (doors on the route); rooms are never highlighted and
+  // nothing is executed or serialised. See path_tool.hpp.
+  /// Buffer room indices picked as the path endpoints (-1 = unset).
+  int pathFrom = -1;
+  int pathTo = -1;
+  /// Outcome of the last Find path, computed against the last compile.
+  /// \c hasPathResult gates rendering; while \c bufferDirty is set the
+  /// result is stale (the buffer is newer than the compile it reflects).
+  bool hasPathResult = false;
+  EditorPathResult pathResult;
 
   // --- UI state -------------------------------------------------------------
   /// Path of the file currently loaded or saved. The native file dialogs
