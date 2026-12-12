@@ -1,9 +1,34 @@
 cmake_minimum_required(VERSION 3.24)
 
+# ---------------------------------------------------------------------------
+# Compiler policy: barricade is built with clang, never GCC.
+#
+# GCC 12's AddressSanitizer runtime livelocks on kernel 7.x hosts (its
+# DEADLYSIGNAL handler re-faults instead of reporting and exiting), which
+# makes the sanitizer configuration unusable with GCC; clang's runtime is
+# unaffected. The CMake presets (cmake --preset debug|release|asan|
+# tools-debug) pin clang++-19; a bare configure defaults to it too. An
+# explicitly requested non-clang compiler is rejected below.
+# ---------------------------------------------------------------------------
+if(NOT CMAKE_CXX_COMPILER)
+  find_program(BARRICADE_CLANGXX NAMES clang++-19 clang++ REQUIRED)
+  set(CMAKE_CXX_COMPILER "${BARRICADE_CLANGXX}"
+      CACHE FILEPATH "C++ compiler (clang required; see compiler policy)" FORCE)
+endif()
+
 project(barricade
   VERSION 0.1.0
   DESCRIPTION "Strategic simulated survival systems"
   LANGUAGES CXX)
+
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  message(FATAL_ERROR
+    "barricade must be built with clang, not ${CMAKE_CXX_COMPILER_ID} "
+    "(${CMAKE_CXX_COMPILER}). Configure with a CMake preset (e.g. "
+    "`cmake --preset debug && cmake --build --preset debug`) or pass "
+    "-DCMAKE_CXX_COMPILER=clang++-19. GCC is unsupported: its "
+    "AddressSanitizer runtime livelocks on kernel 7.x hosts.")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
