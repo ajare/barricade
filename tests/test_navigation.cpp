@@ -386,8 +386,10 @@ TEST_CASE("Navigation: closed doors are routable and weights update live",
   requireValidPath(f.env, f.a, f.b, path, 2.0);
 
   // Fail-safe seam: an edge whose door cannot be found (impossible for
-  // compiled edges) weighs infinite and would never be relaxed.
-  const NavigationEdge unknownEdge{f.b, RoomId(999), 0, 0.5f};
+  // compiled edges) weighs infinite and would never be relaxed. SIM-012
+  // (R6): resolution is by compile-time index now, so the fail-safe case
+  // is an out-of-range index.
+  const NavigationEdge unknownEdge{f.b, RoomId(999), 0, 0.5f, 999};
   REQUIRE(edgeWeight(f.env, f.a, unknownEdge) ==
           std::numeric_limits<double>::infinity());
 }
@@ -701,4 +703,249 @@ TEST_CASE("Navigation: empty environments and door-less rooms degenerate safely"
   REQUIRE(env2.findPath(a, b, path) == PathResult::kOk);
   REQUIRE(path == std::vector<RoomId>({a, b}));
   requireValidPath(env2, a, b, path, 2.0);
+}
+
+// ---------------------------------------------------------------------------
+// SIM-012 amendment (R5): the edge-returning findPath overload
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Navigation: findPath edge overload returns the route's edges in "
+          "travel order",
+          "[navigation]") {
+  // Single hop: one edge, the door's forward edge.
+  {
+    const TwoRoomFixture f = makeTwoRoomFixture();
+    std::vector<RoomId> path;
+    std::vector<NavigationEdge> edges;
+    REQUIRE(f.env.findPath(f.a, f.b, path, edges) == PathResult::kOk);
+    REQUIRE(path == std::vector<RoomId>({f.a, f.b}));
+    REQUIRE(edges.size() == 1u); // one edge per consecutive room pair
+    REQUIRE(edges[0].to == f.b);
+    REQUIRE(edges[0].doorRoom == f.a);
+    REQUIRE(edges[0].doorEdgeIndex == 1u);
+    REQUIRE(edges[0].doorT == Approx(0.5f));
+    // The edge resolves to the exact compiled door (R6).
+    const DoorRuntime *door = f.env.doorByIndex(edges[0].doorIndex);
+    REQUIRE(door != nullptr);
+    REQUIRE(door->room == f.a);
+    REQUIRE(door->edgeIndex == 1u);
+    REQUIRE(door->t == Approx(0.5f));
+  }
+
+  // Multi-hop: edges unwind in travel order, each joining consecutive
+  // rooms, and every edge resolves to its door by index.
+  {
+    const ChainFixture f = makeChainFixture();
+    std::vector<RoomId> path;
+    std::vector<NavigationEdge> edges;
+    REQUIRE(f.env.findPath(f.a, f.c, path, edges) == PathResult::kOk);
+    REQUIRE(path == std::vector<RoomId>({f.a, f.b, f.c}));
+    REQUIRE(edges.size() == 2u);
+    REQUIRE(edges[0].to == f.b); // a -> b
+    REQUIRE(edges[0].doorRoom == f.a);
+    REQUIRE(edges[1].to == f.c); // b -> c
+    REQUIRE(edges[1].doorRoom == f.b);
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+      const DoorRuntime *door = f.env.doorByIndex(edges[i].doorIndex);
+      REQUIRE(door != nullptr);
+      REQUIRE(door->room == edges[i].doorRoom);
+      REQUIRE(door->edgeIndex == edges[i].doorEdgeIndex);
+      REQUIRE(door->t == Approx(edges[i].doorT));
+    }
+  }
+
+  // The edge overload and the room-only overload agree on the path.
+  {
+    const ChainFixture f = makeChainFixture();
+    std::vector<RoomId> pathOnly;
+    std::vector<RoomId> pathWith;
+    std::vector<NavigationEdge> edges;
+    REQUIRE(f.env.findPath(f.a, f.c, pathOnly) == PathResult::kOk);
+    REQUIRE(f.env.findPath(f.a, f.c, pathWith, edges) == PathResult::kOk);
+    REQUIRE(pathOnly == pathWith);
+  }
+}
+
+TEST_CASE("Navigation: failed findPath edge overload clears both outputs",
+          "[navigation]") {
+  const TwoRoomFixture f = makeTwoRoomFixture();
+
+  // kNoRoute: a room with no door to the target.
+  Blueprint bp;
+  Environment env;
+  const RoomId a = addRoom(bp, roomSquare(0.0f, 0.0f), "a");
+  const RoomId b = addRoom(bp, roomSquare(10.0f, 0.0f), "b");
+  const RoomId isolated = addRoom(bp, roomSquare(40.0f, 40.0f), "isolated");
+  REQUIRE(bp.addDoor(a, 1, 0.5f, 1.0f) == Status::kOk);
+  env.compile(bp);
+
+  std::vector<RoomId> p{a}; // stale: must be cleared
+  std::vector<NavigationEdge> e{NavigationEdge{b, a, 1, 0.5f, 0}};
+  REQUIRE(env.findPath(a, isolated, p, e) == PathResult::kNoRoute);
+  REQUIRE(p.empty());
+  REQUIRE(e.empty());
+
+  // kInvalidEndpoints: from == to, and unknown ids (on the two-room
+  // fixture, which has a valid door to exercise the clear on a live env).
+  std::vector<RoomId> path{f.a, f.b};
+  std::vector<NavigationEdge> edges{NavigationEdge{f.b, f.a, 1, 0.5f, 0}};
+  REQUIRE(f.env.findPath(f.a, f.a, path, edges) == PathResult::kInvalidEndpoints);
+  REQUIRE(path.empty());
+  REQUIRE(edges.empty());
+  REQUIRE(f.env.findPath(RoomId(999), f.b, path, edges) ==
+          PathResult::kInvalidEndpoints);
+  REQUIRE(path.empty());
+  REQUIRE(edges.empty());
+  REQUIRE(f.env.findPath(f.b, RoomId(999), path, edges) ==
+          PathResult::kInvalidEndpoints);
+  REQUIRE(path.empty());
+  REQUIRE(edges.empty());
+}
+
+TEST_CASE("Navigation: parallel doors — the edge overload returns the door "
+          "Dijkstra chose",
+          "[navigation]") {
+  // Two doors between one room pair at distinct t (the later-defined one
+  // open, the earlier one closed, so Dijkstra prefers the later door by
+  // cost). The edge overload must return the LATER door's edge — the one
+  // the search actually used — not the first-defined one.
+  Blueprint bp;
+  Environment env;
+  const RoomId a = addRoom(bp, roomSquare(0.0f, 0.0f), "a");
+  const RoomId b = addRoom(bp, roomSquare(10.0f, 0.0f), "b");
+  REQUIRE(bp.addDoor(a, 1, 0.3f, 1.0f) == Status::kOk); // first-defined, closed
+  REQUIRE(bp.addDoor(a, 1, 0.8f, 1.0f) == Status::kOk); // later, opened
+  env.compile(bp);
+  REQUIRE(env.openDoor(a, 1, 0.8f) == Status::kOk); // open costs 1 < 2
+
+  std::vector<RoomId> path;
+  std::vector<NavigationEdge> edges;
+  REQUIRE(env.findPath(a, b, path, edges) == PathResult::kOk);
+  REQUIRE(path == std::vector<RoomId>({a, b}));
+  REQUIRE(edges.size() == 1u);
+  // The chosen edge is the t=0.8 door (open, weight 1), not t=0.3 (closed,
+  // weight 2). Pre-R5/D7 would have re-resolved to the first-defined door.
+  REQUIRE(edges[0].doorT == Approx(0.8f));
+  const DoorRuntime *door = env.doorByIndex(edges[0].doorIndex);
+  REQUIRE(door != nullptr);
+  REQUIRE(door->t == Approx(0.8f));
+}
+
+TEST_CASE("Navigation: equal-cost parallel doors break ties to the first "
+          "defined",
+          "[navigation]") {
+  // Both doors closed: equal weight (base + 1 each). Strict-improvement
+  // relaxation over definition-ordered edges keeps the first discoverer,
+  // so the tie resolves to the first-defined door — and the edge overload
+  // returns exactly that edge.
+  Blueprint bp;
+  Environment env;
+  const RoomId a = addRoom(bp, roomSquare(0.0f, 0.0f), "a");
+  const RoomId b = addRoom(bp, roomSquare(10.0f, 0.0f), "b");
+  REQUIRE(bp.addDoor(a, 1, 0.3f, 1.0f) == Status::kOk); // first-defined
+  REQUIRE(bp.addDoor(a, 1, 0.8f, 1.0f) == Status::kOk); // later
+  env.compile(bp);
+
+  std::vector<RoomId> path;
+  std::vector<NavigationEdge> edges;
+  REQUIRE(env.findPath(a, b, path, edges) == PathResult::kOk);
+  REQUIRE(edges.size() == 1u);
+  REQUIRE(edges[0].doorT == Approx(0.3f)); // first-defined wins the tie
+}
+
+// ---------------------------------------------------------------------------
+// SIM-012 amendment (R6): compile-time door indices
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Navigation: every compiled edge carries its door's index",
+          "[navigation]") {
+  const TriangleFixture f = makeTriangleFixture();
+  // Three doors compiled => indices 0, 1, 2 in authoring order. Every edge
+  // (both directions of each door) resolves by index to its door.
+  REQUIRE(f.env.doorsRuntime().size() == 3u);
+  const std::vector<RoomId> rooms{f.a, f.b, f.c};
+  for (const RoomId r : rooms) {
+    for (const NavigationEdge &edge : f.env.navigation().edges(r)) {
+      const DoorRuntime *door = f.env.doorByIndex(edge.doorIndex);
+      REQUIRE(door != nullptr);
+      REQUIRE(door->room == edge.doorRoom);
+      REQUIRE(door->edgeIndex == edge.doorEdgeIndex);
+      REQUIRE(door->t == Approx(edge.doorT));
+    }
+  }
+}
+
+TEST_CASE("Navigation: duplicate-position doors get distinct indices (R6)",
+          "[navigation]") {
+  // Two doors authored at the SAME wall position from opposite rooms (the
+  // "two definitions, one wall" case). A coordinate scan cannot tell them
+  // apart — findDoor's first match shadows the second (the pre-R6
+  // ambiguity); with compile-time indices each door is its own exact
+  // address. The blueprint's proximity rule is per (room, edgeIndex), so
+  // this authoring is legal.
+  Blueprint bp;
+  Environment env;
+  const RoomId a = addRoom(bp, roomSquare(0.0f, 0.0f), "a");
+  const RoomId b = addRoom(bp, roomSquare(10.0f, 0.0f), "b");
+  REQUIRE(bp.addDoor(a, 1, 0.5f, 1.0f) == Status::kOk); // (10, 5) from a
+  REQUIRE(bp.addDoor(b, 3, 0.5f, 1.0f) == Status::kOk); // (10, 5) from b
+  env.compile(bp);
+
+  // Distinct indices, same resolved wall position.
+  REQUIRE(env.doorsRuntime().size() == 2u);
+  const DoorRuntime *d0 = env.doorByIndex(0);
+  const DoorRuntime *d1 = env.doorByIndex(1);
+  REQUIRE(d0 != nullptr);
+  REQUIRE(d1 != nullptr);
+  REQUIRE(d0 != d1);
+  REQUIRE(d0->room == a);
+  REQUIRE(d1->room == b);
+  REQUIRE(d0->wallIndex == d1->wallIndex); // the same shared wall
+  REQUIRE(d0->wallT == Approx(d1->wallT));
+
+  // Each is individually addressable: open one by index, the other stays
+  // closed — the index surface has no first-match shadow.
+  REQUIRE(env.openDoorByIndex(1) == Status::kOk);
+  REQUIRE(env.doorByIndex(0)->status == DoorStatus::kClosed);
+  REQUIRE(env.doorByIndex(1)->status == DoorStatus::kOpen);
+
+  // Both doors are navigable edges; the open one wins the cost preference,
+  // and the edge overload names it exactly.
+  std::vector<RoomId> path;
+  std::vector<NavigationEdge> edges;
+  REQUIRE(env.findPath(a, b, path, edges) == PathResult::kOk);
+  REQUIRE(edges.size() == 1u);
+  REQUIRE(edges[0].doorIndex == 1u); // the open door (weight 1 < 2)
+
+  // Bounds-checked fail-safe: out-of-range indices answer nullptr / kFailure.
+  REQUIRE(env.doorByIndex(2) == nullptr);
+  REQUIRE(env.doorByIndex(999) == nullptr);
+  REQUIRE(env.openDoorByIndex(2) == Status::kFailure);
+  REQUIRE(env.closeDoorByIndex(999) == Status::kFailure);
+}
+
+TEST_CASE("Navigation: doorByIndex and the index door operations (R6)",
+          "[navigation]") {
+  TwoRoomFixture f = makeTwoRoomFixture();
+  // The single compiled door is index 0.
+  REQUIRE(f.env.doorsRuntime().size() == 1u);
+  const DoorRuntime *door = f.env.doorByIndex(0);
+  REQUIRE(door != nullptr);
+  REQUIRE(door->status == DoorStatus::kClosed);
+
+  // openDoorByIndex: kClosed -> kOpen; already-open is a successful no-op.
+  REQUIRE(f.env.openDoorByIndex(0) == Status::kOk);
+  REQUIRE(f.env.doorByIndex(0)->status == DoorStatus::kOpen);
+  REQUIRE(f.env.openDoorByIndex(0) == Status::kOk); // no-op
+
+  // closeDoorByIndex: kOpen -> kClosed; already-closed is a no-op.
+  REQUIRE(f.env.closeDoorByIndex(0) == Status::kOk);
+  REQUIRE(f.env.doorByIndex(0)->status == DoorStatus::kClosed);
+  REQUIRE(f.env.closeDoorByIndex(0) == Status::kOk); // no-op
+
+  // The index operations and the coordinate operations agree (same core).
+  REQUIRE(f.env.openDoorByIndex(0) == Status::kOk);
+  REQUIRE(f.env.doorStatus(f.a, 1, 0.5f) == DoorStatus::kOpen);
+  REQUIRE(f.env.closeDoor(f.a, 1, 0.5f) == Status::kOk);
+  REQUIRE(f.env.doorByIndex(0)->status == DoorStatus::kClosed);
 }

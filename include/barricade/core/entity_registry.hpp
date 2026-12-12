@@ -152,10 +152,16 @@ public:
   /// tokens issued by \c create() always convert.
   static bool tokenToEntt(EntityId id, entt::entity &out) noexcept;
 
-private:
-  /// entt handle -> opaque uint64 token (low 32 bits carry the handle).
+  /// \brief entt handle -> opaque token (SIM-012: made public, symmetric
+  /// with \c tokenToEntt, same guardrail posture).
+  ///
+  /// The inverse direction for systems that iterate the entt registry
+  /// directly (e.g. a component view) and must turn handles back into
+  /// tokens to publish events or call token-addressed operations. Pure
+  /// function; the low 32 bits carry the handle, the upper bits are zero.
   static EntityId tokenFromEntt(entt::entity entity) noexcept;
 
+private:
   void notifyCreated(EntityId id);
   void notifyDestroyed(EntityId id);
 

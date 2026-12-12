@@ -16,7 +16,9 @@
 ///   edge per \c DoorRuntime; two doors between the same room pair give two
 ///   edges. Edges reference their door by authoring coordinates
 ///   (\c doorRoom, \c doorEdgeIndex, \c doorT) — the stable door identity of
-///   SIM-009 — so weights resolve against live door state at query time.
+///   SIM-009 — so weights resolve against live door state at query time,
+///   and by the door's compile-time index (\c doorIndex, SIM-012/R6) — the
+///   exact runtime instance, resolved in O(1).
 /// - **Path**: an ordered list of rooms in which each consecutive pair is
 ///   joined by a navigation edge (the \c CONTEXT.md term).
 /// - **Edge weight**: the cost of crossing an edge, computed at query time by
@@ -86,12 +88,20 @@ enum class PathResult {
 /// Aggregate value; the graph stores one instance per directed use of a door
 /// (both directions of every door). The door reference is the authoring
 /// coordinate triple — the stable identity of SIM-009 — so an edge's weight
-/// can be resolved against live door state at query time.
+/// can be resolved against live door state at query time. Since SIM-012 the
+/// edge also carries its door's **compile-time index** (R6): the exact
+/// \c DoorRuntime instance, resolved in O(1) bounds-checked random access
+/// instead of a per-edge coordinate scan. The coordinate triple stays on the
+/// edge (recorded edge semantics; reachable and meaningful for existing
+/// consumers and logging) — the index is additive, not a replacement.
 struct NavigationEdge {
   RoomId to;                 ///< The neighbouring vertex.
   RoomId doorRoom;           ///< Door reference: the authoring room.
   std::size_t doorEdgeIndex; ///< Door reference: ring edge index.
   float doorT;               ///< Door reference: position along the ring edge.
+  std::size_t doorIndex;     ///< The door's compile-time index (R6): its
+                             ///< position in the compiled door list — the
+                             ///< exact \c DoorRuntime instance (SIM-012).
 };
 
 /// \brief The cost of crossing a door in a given state: the cost policy as a
@@ -109,12 +119,14 @@ double doorCrossingCost(DoorStatus status) noexcept;
 /// \brief The effective weight of \c edge traversed from vertex \c from.
 ///
 /// The cost-model seam for SIM-011: the edge's door state, resolved against
-/// live environment state and mapped through \c doorCrossingCost. An edge
-/// whose door cannot be found (impossible for compiled edges) fails safe to
-/// infinity. \c from is reserved for future asymmetric cost models and is
-/// unused today. Future cost models (room areas, manhattan door distances,
-/// …) replace this body without touching the graph, the algorithm, or the
-/// result type.
+/// live environment state and mapped through \c doorCrossingCost. Since
+/// SIM-012 (R6) the resolution is O(1): the door is read by its compile-time
+/// index (\c Environment::doorByIndex) instead of a coordinate scan. An edge
+/// whose door cannot be found — an out-of-range index, impossible for
+/// compiled edges — fails safe to infinity. \c from is reserved for future
+/// asymmetric cost models and is unused today. Future cost models (room
+/// areas, manhattan door distances, …) replace this body without touching
+/// the graph, the algorithm, or the result type.
 double edgeWeight(const Environment &env, RoomId from,
                   const NavigationEdge &edge);
 
@@ -182,6 +194,22 @@ class NavigationGraph {
   PathResult shortestPath(const Environment &env, RoomId from, RoomId to,
                           std::vector<RoomId> &outPath) const;
 
+  /// \brief Shortest route **with the edges used** (SIM-012 amendment, R5).
+  ///
+  /// Additive overload: the search, the cost policy and the determinism are
+  /// identical to the room-only \c shortestPath; on \c PathResult::kOk,
+  /// \c outEdges additionally holds the predecessor navigation edges of the
+  /// winning route, in travel order — one edge per consecutive room pair,
+  /// so \c outEdges.size() == \c outPath.size() - 1, and \c outEdges[i] is
+  /// the edge traversed from \c outPath[i] to \c outPath[i + 1]. The edges
+  /// are exactly the ones the relaxation used, so consumers executing them
+  /// reproduce the route's door decisions (parallel doors included) instead
+  /// of re-resolving hops downstream. On any other result both out-
+  /// parameters are cleared.
+  PathResult shortestPath(const Environment &env, RoomId from, RoomId to,
+                          std::vector<RoomId> &outPath,
+                          std::vector<NavigationEdge> &outEdges) const;
+
   /// \brief The edges of \c id, in door definition order.
   ///
   /// Empty for isolated rooms and for unknown ids. The structural view:
@@ -193,6 +221,15 @@ class NavigationGraph {
   bool hasRoom(RoomId id) const noexcept;
 
  private:
+  /// The single Dijkstra implementation (SIM-012): the room-only and
+  /// edge-returning public overloads share it, so the search exists exactly
+  /// once. \c outEdges, when non-null, receives the relaxing edge per
+  /// traversed hop on \c PathResult::kOk (travel order); the room-only
+  /// overload passes null and pays nothing for it.
+  PathResult shortestPathImpl(const Environment &env, RoomId from, RoomId to,
+                              std::vector<RoomId> &outPath,
+                              std::vector<NavigationEdge> *outEdges) const;
+
   /// Room id -> outgoing edges, in door definition order. Every compiled
   /// room has an entry (possibly empty): the vertex set is the full room
   /// set, not just the rooms with edges.

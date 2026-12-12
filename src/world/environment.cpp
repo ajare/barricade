@@ -314,6 +314,15 @@ PathResult Environment::findPath(RoomId from, RoomId to,
   return navigation_.shortestPath(*this, from, to, outPath);
 }
 
+PathResult Environment::findPath(RoomId from, RoomId to,
+                                 std::vector<RoomId> &outPath,
+                                 std::vector<NavigationEdge> &outEdges) const {
+  // SIM-012 amendment (R5): the same search, additionally unwinding the
+  // predecessor edges of the winning route — movement executes them so the
+  // door decisions Dijkstra made travel with the route.
+  return navigation_.shortestPath(*this, from, to, outPath, outEdges);
+}
+
 const NavigationGraph &Environment::navigation() const noexcept {
   return navigation_;
 }
@@ -322,14 +331,10 @@ const NavigationGraph &Environment::navigation() const noexcept {
 // Doors (SIM-009)
 // ---------------------------------------------------------------------------
 
-Status Environment::openDoor(RoomId room, std::size_t edgeIndex, float t) {
-  DoorRuntime *door = findDoor(room, edgeIndex, t);
-  if (door == nullptr) {
-    return Status::kFailure;
-  }
-  switch (door->status) {
+Status Environment::applyOpen(DoorRuntime &door) noexcept {
+  switch (door.status) {
   case DoorStatus::kClosed:
-    door->status = DoorStatus::kOpen;
+    door.status = DoorStatus::kOpen;
     return Status::kOk;
   case DoorStatus::kOpen:
     return Status::kOk; // Successful no-op.
@@ -341,14 +346,10 @@ Status Environment::openDoor(RoomId room, std::size_t edgeIndex, float t) {
   return Status::kFailure; // Unreachable; keeps the switch exhaustive-safe.
 }
 
-Status Environment::closeDoor(RoomId room, std::size_t edgeIndex, float t) {
-  DoorRuntime *door = findDoor(room, edgeIndex, t);
-  if (door == nullptr) {
-    return Status::kFailure;
-  }
-  switch (door->status) {
+Status Environment::applyClose(DoorRuntime &door) noexcept {
+  switch (door.status) {
   case DoorStatus::kOpen:
-    door->status = DoorStatus::kClosed;
+    door.status = DoorStatus::kClosed;
     return Status::kOk;
   case DoorStatus::kClosed:
     return Status::kOk; // Successful no-op.
@@ -358,6 +359,48 @@ Status Environment::closeDoor(RoomId room, std::size_t edgeIndex, float t) {
     return Status::kFailure;
   }
   return Status::kFailure; // Unreachable; keeps the switch exhaustive-safe.
+}
+
+Status Environment::openDoor(RoomId room, std::size_t edgeIndex, float t) {
+  DoorRuntime *door = findDoor(room, edgeIndex, t);
+  if (door == nullptr) {
+    return Status::kFailure;
+  }
+  return applyOpen(*door);
+}
+
+Status Environment::closeDoor(RoomId room, std::size_t edgeIndex, float t) {
+  DoorRuntime *door = findDoor(room, edgeIndex, t);
+  if (door == nullptr) {
+    return Status::kFailure;
+  }
+  return applyClose(*door);
+}
+
+// ---------------------------------------------------------------------------
+// Doors by compile-time index (SIM-012, R6)
+// ---------------------------------------------------------------------------
+
+const DoorRuntime *Environment::doorByIndex(std::size_t doorIndex)
+    const noexcept {
+  if (doorIndex >= doorsRuntime_.size()) {
+    return nullptr; // Bounds-checked fail-safe.
+  }
+  return &doorsRuntime_[doorIndex];
+}
+
+Status Environment::openDoorByIndex(std::size_t doorIndex) {
+  if (doorIndex >= doorsRuntime_.size()) {
+    return Status::kFailure; // Bounds-checked fail-safe.
+  }
+  return applyOpen(doorsRuntime_[doorIndex]);
+}
+
+Status Environment::closeDoorByIndex(std::size_t doorIndex) {
+  if (doorIndex >= doorsRuntime_.size()) {
+    return Status::kFailure; // Bounds-checked fail-safe.
+  }
+  return applyClose(doorsRuntime_[doorIndex]);
 }
 
 bool Environment::isPassable(RoomId room, std::size_t edgeIndex,

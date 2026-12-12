@@ -149,7 +149,8 @@ Two consequences worth stating plainly:
 - **No door events, no locks/keys, no physical traversal** in SIM-009:
   status mutation and passability queries only. SIM-011 consumes doors for
   navigation *planning* (weighted routes, see [navigation.md](navigation.md));
-  physical traversal/movement remains SIM-012.
+  physical traversal is SIM-012's movement system (see
+  [movement.md](movement.md)).
 - **No incremental compile**: a full rebuild per compile is deliberate at
   authored scale (rooms have tens of vertices); optimisation belongs to a
   profiling ticket, not to correctness.

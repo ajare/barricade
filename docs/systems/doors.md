@@ -123,8 +123,9 @@ winding. No hash order, no pointer values.
   surface. SIM-011 consumes doors for navigation *planning* — weighted
   routes whose cost policy treats a closed door as passable-at-cost
   (base + 1) and a locked door as impassable (see
-  [navigation.md](navigation.md)); physical traversal/movement remains
-  SIM-012.
+  [navigation.md](navigation.md)); physical traversal is SIM-012's movement
+  system, which opens closed doors at crossings and restores their state
+  ([movement.md](movement.md)).
 - **No door removal** in M1: the blueprint grows; a removed doorway is
   modelled as `kDestroyed` when the mechanics ticket arrives.
 

@@ -26,6 +26,7 @@ add_executable(barricade_tests
   test_room_definitions.cpp
   test_doors.cpp
   test_characters.cpp
+  test_movement.cpp
   test_navigation.cpp
 )
 

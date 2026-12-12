@@ -51,3 +51,12 @@ An agent aligned with the player's side. Its runtime state references an
 immutable character definition rather than copying definition data; the
 definition describes the character's type and is authored once.
 _Avoid_: person, survivor, unit
+
+### Movement
+
+**Movement**:
+A time-consuming operation that moves an agent along a Path over
+simulation time. Movement is requested by an action or another
+authorised simulation operation; the movement system executes it and
+never chooses an agent's goal.
+_Avoid_: travel, transit

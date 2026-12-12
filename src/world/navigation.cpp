@@ -51,13 +51,14 @@ double doorCrossingCost(DoorStatus status) noexcept {
 double edgeWeight(const Environment &env, RoomId from,
                   const NavigationEdge &edge) {
   (void)from; // Reserved for future asymmetric cost models; unused today.
-  const std::optional<DoorStatus> status =
-      env.doorStatus(edge.doorRoom, edge.doorEdgeIndex, edge.doorT);
-  if (!status.has_value()) {
+  // SIM-012 (R6): O(1) bounds-checked random access by the door's
+  // compile-time index, instead of a per-relaxation coordinate scan.
+  const DoorRuntime *door = env.doorByIndex(edge.doorIndex);
+  if (door == nullptr) {
     // Fail-safe; impossible for edges compiled from live doors.
     return kInfiniteCost;
   }
-  return doorCrossingCost(*status);
+  return doorCrossingCost(door->status);
 }
 
 NavigationGraph NavigationGraph::build(const Environment &env) {
@@ -93,7 +94,13 @@ NavigationGraph NavigationGraph::build(
   //    single-owner wall; zero other owners, or several (an ambiguous
   //    partner), are skipped defensively rather than guessed at. The door
   //    still exists at runtime — it simply contributes no edge.
-  for (const DoorRuntime &door : doorsRuntime) {
+  //    SIM-012 (R6): each emitted edge also carries the door's compile-time
+  //    index — its position in the compiled door list, which is this loop's
+  //    index — so weights and downstream consumers resolve the exact
+  //    DoorRuntime in O(1).
+  for (std::size_t doorIndex = 0; doorIndex < doorsRuntime.size();
+       ++doorIndex) {
+    const DoorRuntime &door = doorsRuntime[doorIndex];
     const auto owners = wallOwners.find(door.wallIndex);
     if (owners == wallOwners.end()) {
       continue; // Unreachable: compile only emits doors onto real walls.
@@ -114,9 +121,10 @@ NavigationGraph NavigationGraph::build(
       continue;
     }
 
-    const NavigationEdge forward{*partner, door.room, door.edgeIndex, door.t};
+    const NavigationEdge forward{*partner, door.room, door.edgeIndex,
+                                 door.t, doorIndex};
     const NavigationEdge backward{door.room, door.room, door.edgeIndex,
-                                  door.t};
+                                  door.t, doorIndex};
     const auto fromRow = graph.edges_.find(door.room);
     const auto toRow = graph.edges_.find(*partner);
     if (fromRow == graph.edges_.end() || toRow == graph.edges_.end()) {
@@ -132,7 +140,27 @@ NavigationGraph NavigationGraph::build(
 PathResult NavigationGraph::shortestPath(const Environment &env, RoomId from,
                                          RoomId to,
                                          std::vector<RoomId> &outPath) const {
-  outPath.clear(); // Atomic: a failed query never leaves a stale path.
+  return shortestPathImpl(env, from, to, outPath, nullptr);
+}
+
+PathResult NavigationGraph::shortestPath(const Environment &env, RoomId from,
+                                         RoomId to,
+                                         std::vector<RoomId> &outPath,
+                                         std::vector<NavigationEdge> &outEdges)
+    const {
+  return shortestPathImpl(env, from, to, outPath, &outEdges);
+}
+
+PathResult NavigationGraph::shortestPathImpl(const Environment &env, RoomId from,
+                                             RoomId to,
+                                             std::vector<RoomId> &outPath,
+                                             std::vector<NavigationEdge> *outEdges)
+    const {
+  // Atomic: a failed query never leaves a stale path (or stale edges).
+  outPath.clear();
+  if (outEdges != nullptr) {
+    outEdges->clear();
+  }
   if (from == to || !hasRoom(from) || !hasRoom(to)) {
     return PathResult::kInvalidEndpoints;
   }
@@ -159,6 +187,10 @@ PathResult NavigationGraph::shortestPath(const Environment &env, RoomId from,
 
   std::map<RoomId, double> dist;
   std::map<RoomId, RoomId> predecessor;
+  // SIM-012 (R5): the relaxing edge per vertex, recorded in lockstep with
+  // the room predecessor — the edge-returning overload unwinds it into the
+  // route's door decisions. Only filled when the caller asked for edges.
+  std::map<RoomId, NavigationEdge> predecessorEdge;
   dist.emplace(from, 0.0);
   queue.push(QueueEntry{0.0, from});
 
@@ -185,12 +217,18 @@ PathResult NavigationGraph::shortestPath(const Environment &env, RoomId from,
       if (seen == dist.end()) {
         dist.emplace(edge.to, candidate);
         predecessor.emplace(edge.to, top.room);
+        if (outEdges != nullptr) {
+          predecessorEdge.emplace(edge.to, edge);
+        }
         queue.push(QueueEntry{candidate, edge.to});
       } else if (candidate < seen->second) {
         // Strict improvement only: equal-cost alternates never replace the
         // first discoverer, keeping the result a function of the inputs.
         seen->second = candidate;
         predecessor[edge.to] = top.room;
+        if (outEdges != nullptr) {
+          predecessorEdge[edge.to] = edge;
+        }
         queue.push(QueueEntry{candidate, edge.to});
       }
     }
@@ -210,6 +248,20 @@ PathResult NavigationGraph::shortestPath(const Environment &env, RoomId from,
   }
   reversed.push_back(from);
   outPath.assign(reversed.rbegin(), reversed.rend());
+
+  // SIM-012 (R5): unwind the recorded edges in the same backward walk, then
+  // reverse into travel order — outEdges[i] is the edge traversed from
+  // outPath[i] to outPath[i + 1]. Every hop on the recovered path relaxed
+  // its vertex, so the predecessor chain is complete by construction.
+  if (outEdges != nullptr) {
+    std::vector<NavigationEdge> reversedEdges;
+    current = to;
+    while (current != from) {
+      reversedEdges.push_back(predecessorEdge.at(current));
+      current = predecessor.at(current);
+    }
+    outEdges->assign(reversedEdges.rbegin(), reversedEdges.rend());
+  }
   return PathResult::kOk;
 }
 

@@ -38,6 +38,7 @@
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/vec2.hpp"
+#include "barricade/world/movement.hpp"
 
 #include <variant>
 
@@ -91,6 +92,26 @@ struct ThreatDetected {
   CharacterId observer; ///< The character that was spotted.
 };
 
+/// \brief A character completed its movement (SIM-012).
+struct MovementCompleted {
+  CharacterId character; ///< Who arrived.
+  RoomId destination;    ///< The room reached (payload snapshot).
+};
+
+/// \brief A character's movement ended before arrival (SIM-012).
+struct MovementInterrupted {
+  CharacterId character;          ///< Who stopped.
+  MovementInterruptReason reason; ///< Why (movement.hpp).
+};
+
+/// \brief A character's movement re-planned its route mid-execution
+/// (SIM-012, R3). The movement **continues**: the original route became
+/// infeasible and a new route to the same destination is now executing.
+struct MovementReplanned {
+  CharacterId character; ///< Who re-planned.
+  RoomId destination;    ///< The unchanged destination (snapshot).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -106,6 +127,9 @@ template <> inline constexpr bool kIsAnyEventAlternative<CharacterEnteredRoom> =
 template <> inline constexpr bool kIsAnyEventAlternative<ActionStarted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ActionCompleted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ThreatDetected> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<MovementCompleted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<MovementInterrupted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<MovementReplanned> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -113,6 +137,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<ThreatDetected> = true;
 /// concrete payload via \c std::get_if inside the bus's dispatch wrappers.
 using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               CharacterEnteredRoom, ActionStarted,
-                              ActionCompleted, ThreatDetected>;
+                              ActionCompleted, ThreatDetected,
+                              MovementCompleted, MovementInterrupted,
+                              MovementReplanned>;
 
 } // namespace barricade

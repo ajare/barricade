@@ -49,9 +49,11 @@ closed door is the planning proxy for the opening effort. A route through a
 closed door is therefore a legitimate `kOk` result — "closed doors are
 respected" as a **routing cost**, not a barrier. Only a **locked** door
 removes a route: Dijkstra never relaxes an infinite-weight edge, so a locked
-door is indistinguishable from an absent one at query time. (SIM-012 will
-reconcile the two layers when it implements movement: opening a closed door
-along a route is an operation, not free passage.)
+door is indistinguishable from an absent one at query time. SIM-012
+reconciled the two layers when it implemented movement: opening a closed
+door along a route is an operation, not free passage — movement opens
+closed doors at crossings and restores their state
+([movement.md](movement.md)).
 
 ## The weight seam
 
@@ -142,14 +144,18 @@ store. (The removal rationale is in proposal §3.7.)
 ## Boundaries
 
 - **Room-level only**: paths are `std::vector<RoomId>`; there are no
-  sub-room waypoints or corridor geometry.
+  sub-room waypoints or corridor geometry — SIM-012's legs add their own
+  waypoint geometry on top of the room chain ([movement.md](movement.md)).
 - **No movement execution**: arrival, interruption, and the opening
-  operation a closed door implies are SIM-012's business.
+  operation a closed door implies are SIM-012's business
+  ([movement.md](movement.md)).
 - **No preference routing**: AI preference evaluation is separate.
 - **No least-bad routing through locked doors**: a locked door removes the
   route entirely; "find the least-bad blocked route" is an M2 GOAP concern.
 - **Extension points**: the `edgeWeight` seam (richer cost models) and the
-  door references carried on each edge (SIM-012's future use).
+  door references carried on each edge — SIM-012 consumes both: routes
+  carry their `NavigationEdge` chains (door choices included), and edge
+  weights resolve through each edge's compile-time door index.
 
 ## References
 

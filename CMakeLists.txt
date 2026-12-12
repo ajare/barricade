@@ -25,6 +25,7 @@ add_library(barricade_core STATIC
   src/world/blueprint.cpp
   src/world/character.cpp
   src/world/environment.cpp
+  src/world/movement.cpp
   src/world/navigation.cpp
   src/world/room.cpp
   src/world/world_state.cpp

@@ -123,6 +123,23 @@ public:
   PathResult findPath(RoomId from, RoomId to,
                       std::vector<RoomId> &outPath) const;
 
+  /// \brief The shortest route between two rooms, **with the edges used**
+  /// (SIM-012 amendment, R5).
+  ///
+  /// Additive overload: the search, the cost policy and the determinism are
+  /// identical to the room-only \c findPath; on \c PathResult::kOk,
+  /// \c outEdges additionally holds the predecessor navigation edges of the
+  /// winning route, in travel order — one edge per consecutive room pair,
+  /// so \c outEdges.size() == \c outPath.size() - 1. Consumers (movement,
+  /// SIM-012) execute **these** edges: the door decisions Dijkstra made
+  /// travel with the route and are never re-made downstream, which
+  /// eliminates the divergence parallel doors would otherwise create.
+  /// On any other result both out-parameters are cleared (a failed query
+  /// never leaves stale output).
+  PathResult findPath(RoomId from, RoomId to,
+                      std::vector<RoomId> &outPath,
+                      std::vector<NavigationEdge> &outEdges) const;
+
   /// \brief The compiled navigation graph: vertices are rooms, one edge per
   /// door.
   ///
@@ -170,6 +187,43 @@ public:
                                        float t) const;
 
   // -------------------------------------------------------------------------
+  // Doors by compile-time index (SIM-012, R6)
+  // -------------------------------------------------------------------------
+  //
+  // Every compiled door carries a dense index: its position in the
+  // compiled door list (authoring order). Under the recorded M1 invariants
+  // — the blueprint only grows and geometry is immutable — compile is
+  // deterministic and doors are only ever appended, so an assigned index
+  // never changes: indices are stable identifiers, not ephemeral handles.
+  // These operations are the O(1), bounds-checked door access for
+  // movement hot paths (Dijkstra edge weights, crossing resolution,
+  // crossing door operations); the coordinate-addressed API above stays
+  // the authoring/action surface. Every use is bounds-checked fail-safe.
+
+  /// \brief The compiled door at its index, or \c nullptr (bounds-checked).
+  ///
+  /// \param doorIndex a door's compile-time index: its position in
+  ///   \c doorsRuntime() (authoring order). Out-of-range indices answer
+  ///   \c nullptr — the fail-safe posture, never UB.
+  const DoorRuntime *doorByIndex(std::size_t doorIndex) const noexcept;
+
+  /// \brief Open a closed door by its compile-time index.
+  ///
+  /// The same validate-once transitions as \c openDoor (\c kClosed →
+  /// \c kOpen; an already-open door is a successful no-op), resolved in
+  /// O(1) with no coordinate lookup. Fails (no state change) for
+  /// out-of-range indices and for any other status.
+  Status openDoorByIndex(std::size_t doorIndex);
+
+  /// \brief Close an open door by its compile-time index.
+  ///
+  /// The same validate-once transitions as \c closeDoor (\c kOpen →
+  /// \c kClosed; an already-closed door is a successful no-op), resolved
+  /// in O(1). Fails (no state change) for out-of-range indices and for any
+  /// other status.
+  Status closeDoorByIndex(std::size_t doorIndex);
+
+  // -------------------------------------------------------------------------
   // Read-only runtime views
   // -------------------------------------------------------------------------
 
@@ -194,6 +248,16 @@ private:
 
   /// Mutable twin of \c findDoor for the status-mutating operations.
   DoorRuntime *findDoor(RoomId room, std::size_t edgeIndex, float t) noexcept;
+
+  /// The single open transition (SIM-012): \c kClosed → \c kOpen, or a
+  /// successful no-op for \c kOpen; failure for every other status. The
+  /// coordinate-addressed and index-addressed open operations share this
+  /// core, so the transition has exactly one implementation.
+  static Status applyOpen(DoorRuntime &door) noexcept;
+
+  /// The single close transition (SIM-012): \c kOpen → \c kClosed, or a
+  /// successful no-op for \c kClosed; failure for every other status.
+  static Status applyClose(DoorRuntime &door) noexcept;
 
   /// Atomic walls, in deterministic compile order. The single referent of
   /// every wall index in the runtime state.

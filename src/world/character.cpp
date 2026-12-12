@@ -7,6 +7,7 @@
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/blueprint.hpp"
+#include "barricade/world/movement.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -62,9 +63,12 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   }
 
   // State: components attach through the documented seam, never by
-  // routing identity operations through it.
+  // routing identity operations through it. SIM-012 (R1): the idle
+  // MovementState is attached alongside the CharacterState and is never
+  // detached — arrival, interruption and cancellation reset it to kIdle.
   world.entities().enttRegistry().emplace<CharacterState>(
       entity, CharacterState{definition, AgentState{room, position}});
+  world.entities().enttRegistry().emplace<MovementState>(entity);
 
   // CharacterId <- EntityId: the raw values are identical, but the
   // conversion must be explicit — only the CharacterId -> EntityId

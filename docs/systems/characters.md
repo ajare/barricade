@@ -104,7 +104,9 @@ change mid-simulation, and no API exposes it for mutation.
 
 - **SIM-012 (movement)** must move agents through `setLocation` (or uphold
   the containment invariant itself) — recorded in the proposal so the
-  obligation is on record.
+  obligation is on record. **Discharged**: movement writes positions
+  exclusively through `setLocation`
+  ([movement.md](movement.md)).
 - **SIM-039 (threats)** adds `ThreatDefinition` to the catalog variant,
   `ThreatState` beside `CharacterState`, and `spawnThreat` beside
   `spawnCharacter` — sharing the id domain, catalog and `AgentState`.
@@ -122,12 +124,16 @@ worlds yields identical ids and state (pinned by
 
 ## Boundaries
 
-- No movement progress, path segments or interruption state — SIM-012's
-  `MovementSystem`.
+- No movement progress, path segments or interruption state **in this
+  module** — SIM-012's `MovementState` component carries them beside
+  `CharacterState` ([movement.md](movement.md)); `AgentState` itself
+  stays location-only.
 - No goals, knowledge or perception — SIM-013/014/017+.
-- No location-change events yet: `EntityCreated`/`EntityDestroyed` already
-  flow through the lifecycle bridge (SIM-005); a `CharacterMoved` event
-  waits for a consumer.
+- No location-change events published **by this module**: `EntityCreated`/
+  `EntityDestroyed` already flow through the lifecycle bridge (SIM-005);
+  `CharacterMoved`/`CharacterEnteredRoom` wait in the catalogue for their
+  publisher — SIM-012's movement system is it
+  ([movement.md](movement.md)).
 - No per-instance naming, no definition removal, no definition mutation.
 
 ## References
