@@ -39,9 +39,13 @@
 /// \c stepPerception runs the **real** system, not a re-implementation:
 /// \c updatePerception publishes \c ObservationMade onto the world's bus and
 /// \c resolve() delivers them to the \c ObservationCollector (the library
-/// analogue of the test \c EventRecorder). Perception consumes no simulation
-/// time, so a manual step is the natural unit; each step replaces the
-/// displayed observation set and bumps a generation counter.
+/// analogue of the test \c EventRecorder) **and** to the knowledge
+/// subscriber installed by \c installKnowledge at apply time — so each step
+/// also turns the observations into the observing agents' durable
+/// \c KnowledgeBase (SIM-014), which the observation view inspects per
+/// selected agent. Perception consumes no simulation time, so a manual step
+/// is the natural unit; each step replaces the displayed observation set and
+/// bumps a generation counter.
 ///
 /// No imgui, no GL: pure logic over \c editor_lib and the core API, so the
 /// \c `[editor]` suite covers it without a display (the thin-shell rule).
@@ -56,6 +60,7 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/events.hpp"
+#include "barricade/world/knowledge.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/world_state.hpp"
 

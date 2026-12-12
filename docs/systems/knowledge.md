@@ -1,0 +1,148 @@
+# Knowledge
+
+SIM-014 (M1 — Core simulation) adds the belief layer: every character
+carries an independent record of what its perception has observed (see
+[CONTEXT.md](../../CONTEXT.md) for the Knowledge term). SIM-013 made
+perception the only channel through which agents learn about the world;
+this ticket is the first durable consumer of that channel — the subscriber
+that converts `ObservationMade` events into what agents *know*. Before
+this ticket, observations were published and evaporated: the bus keeps no
+history.
+
+## The idea
+
+Knowledge is **not a class** — it is a component and free functions over
+`WorldState&` (the SIM-003 access contract; the `perception.hpp`/
+`character.hpp` pattern). The pieces:
+
+- `KnowledgeBase` — the entt component holding one agent's knowledge.
+  Attached by `spawnCharacter` (always present, never detached — the
+  `Senses`/`MovementState` precedent), queried through `findKnowledge`.
+  Three containers: `known` (the belief index — one `KnownEntity` slot per
+  observed entity), `observations` (the append-only channel history),
+  `knownRooms` (rooms ever observed, cumulative).
+- `KnownEntity` — one fact-belief about one entity: last-known position,
+  last-known room, the timestamp of the observation that froze them, and
+  the observation's confidence. Inert data, overwritten as a whole record.
+- `KnowledgeFact` — the closed policy enum (`kPosition`, `kRoom`) that
+  keys the per-kind staleness window table. A policy key, not a storage
+  key: facts live in typed fields, so the key→type link is structural.
+- `installKnowledge(world)` — the subscriber install (once per world,
+  before the first resolve). `updateKnowledge(world)` — the prune task, an
+  ordinary `SimTask` beside `updatePerception`.
+
+## The update path
+
+Agents never subscribe to the bus individually. One world-level handler,
+installed by `installKnowledge`, routes every `ObservationMade` to the
+component named by its `observer`:
+
+```
+kb = observer's KnowledgeBase                     // fail-safe; drop if absent
+kb.observations.push_back(observation)            // log: what was delivered
+if slot exists and obs.time < slot.lastObserved:  // guard: never roll back
+  return
+kb.known[obs.observed] = snapshot(obs)            // belief: atomic whole-record
+kb.knownRooms.insert(obs.room)
+```
+
+Properties the path pins:
+
+- **Payload only.** The handler reads no world state beyond resolving the
+  observer's own component — knowledge is built from observations, never
+  from direct world-state inspection (the ticket's requirement, made
+  structural).
+- **One observer, one component.** Every record names exactly one observer
+  and updates exactly that observer's knowledge. Detection stays with its
+  observer; there is no path from one agent's perception to another's
+  knowledge.
+- **Last-wins, atomically.** One slot per entity; the whole record is
+  overwritten in one pass, so position, room, time and confidence always
+  agree on the instant the observation froze. The bus delivers in
+  publication order and simulation time never runs backwards, so
+  most-recently-delivered is most-recent — and the monotonicity guard
+  keeps a seam-injected older record from rolling back a newer belief.
+- **The log records deliveries; the slot holds beliefs.** The log is
+  exempt from the guard (history outlives belief); the slot is guarded.
+
+## Staleness
+
+Staleness is **derived, never stored**. Every fact-belief carries one
+timestamp — the instant its snapshot was true — and a fact is stale when
+its age exceeds that fact kind's window:
+
+| Piece | Role |
+|---|---|
+| `kKnowledgeStaleDuration` | the default window (30 s; the seam SIM-030 attributes replace) |
+| `kFactStaleDurations` | per-fact-kind windows, indexed by `KnowledgeFact` (M1: every kind defaults) |
+| `staleDurationFor(fact)` | the lookup (fail-closed on the sentinel) |
+| `factIsStale(entry, fact, now)` | `age > window` — stale is *strictly* past the window (an age equal to it is still fresh, deliberately the other way round from the range gate) |
+| `entryIsStale(entry, now)` | every fact stale — the prune candidate rule |
+
+`updateKnowledge` walks every `KnowledgeBase` in ascending token order and
+erases the fully-stale entries; partial staleness (position aged, room
+fresh) is a legitimate state consumers may act on — "knows the room, not
+the position within it". The log and `knownRooms` are never pruned, and no
+authoritative state is written at any point: staleness is a pure function
+of `(lastObserved, window, now)`.
+
+There is deliberately no per-record TTL on `Observation`: staleness is a
+relationship between a record and *now*, not a property of the record, and
+reliability policy belongs to the knowledge layer, not perception.
+
+## Belief versus truth
+
+A `KnowledgeBase` is per-agent and never authoritative. "Where is B?" has
+two answers that never mix through this API: `findAgent` (the world's
+truth, SIM-010) and `findKnownEntity` (what one agent believes). The last-
+known position can age, be pruned, or disagree with reality — none of it
+changes where the entity actually is, which is the ticket's last
+acceptance criterion made structural.
+
+One documented deviation (proposal D1): the `EntityDestroyed` handler drops
+entries for destroyed entities from every knowledge base. Strictly, agents
+would otherwise hold current-looking beliefs about entities that no longer
+exist; this is a registry-integrity measure (it also covers the common case
+of the token-recycling hazard), not perception — the log keeps the raw
+records.
+
+## Determinism
+
+Handler execution follows publication order; the prune task and the
+destroy-invalidation walk holders in ascending token order (the SIM-012
+rule — explicit sort, never entt's create/destroy-dependent iteration);
+`std::map`/`std::set` iterate in id order; no randomness is consumed.
+Identical setups and operation sequences yield bit-identical knowledge
+state — pinned by a two-run comparison test.
+
+## Boundaries
+
+M1 knowledge is deliberately small:
+
+- Last-wins belief only — no revision, no source weighting, no merging.
+  Contradictory beliefs between agents simply coexist (reconciliation is
+  SIM-047's territory, communication).
+- Two fact kinds (`kPosition`, `kRoom`), both on the default window;
+  per-entity staleness overrides are not proposed.
+- Constant confidence (`1.0f`) until attribute-driven perception (SIM-030)
+  gives the field graded semantics.
+- `knownRooms` cumulative and never aged; the observation log unbounded.
+- The destroy-invalidation walk is O(K) per destroyed entity (K =
+  knowledge holders at that moment) — fine at M1 scale; a note on record
+  for SIM-039's threat-scale entity churn.
+- Threats attach their own `KnowledgeBase` from SIM-039 (the component is
+  agent-level, `EntityId`-keyed — no schema change); #41 builds on it.
+- The update ordering beside perception, movement and decisions — and the
+  snapshot-fairness guarantees around it — is SIM-016's, not this ticket's.
+
+## References
+
+- Proposal and decisions: `docs/proposals/sim-014-character-knowledge.md`
+- Tests: `tests/test_knowledge.cpp`
+- Related: `docs/systems/perception.md` (the observation channel this
+  subscribes to), `docs/systems/characters.md` (the authoritative location
+  state belief is kept against), `docs/systems/event-system.md` (the
+  delivery model)
+- Verification surface: the blueprint editor's observation view shows the
+  selected agent's knowledge base — the session installs this subscriber at
+  apply time (`docs/systems/blueprint-editor.md`)

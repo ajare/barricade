@@ -29,6 +29,7 @@ add_executable(barricade_tests
   test_movement.cpp
   test_navigation.cpp
   test_perception.cpp
+  test_knowledge.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE

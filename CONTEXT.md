@@ -70,3 +70,12 @@ by perception under an agent's capabilities and are the only channel
 through which agents learn about the world; they grant no access to
 authoritative world state.
 _Avoid_: sensor reading, sighting, detection report
+
+### Beliefs
+
+**Knowledge**:
+An agent's own record of what its perception has observed — known entities,
+last-known positions and known rooms. Knowledge is per-agent belief, never
+authoritative truth; every entry carries the time of the observation that
+produced it and can become stale.
+_Avoid_: memory, intel, awareness

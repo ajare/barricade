@@ -81,6 +81,13 @@ void SimSession::apply(const EditBuffer &buffer) {
   collector_.clear();
   generation_ = 0;
 
+  // Install the knowledge subscriber (SIM-014) on the fresh bus, before the
+  // first resolve: every step's observations then become the observing
+  // agents' durable KnowledgeBase, which the observation view displays for
+  // the selected agent. Same one-world-level-subscriber design as the
+  // systems (agents never subscribe individually).
+  installKnowledge(*world_);
+
   // Re-apply the transient placements against the fresh world.
   reapplyPlacements();
 }
@@ -194,8 +201,10 @@ void SimSession::stepPerception() {
   collector_.clear();
   updatePerception(*world_);
   // resolve() delivers the queued ObservationMade events to the collector
-  // (and drains any EntityCreated events from spawning, which evaporate — the
-  // collector subscribes to ObservationMade only).
+  // (and to the knowledge subscriber — observations become belief here) and
+  // drains the other queued events (EntityCreated from spawning, and
+  // EntityDestroyed from removals, which the knowledge subscriber acts on
+  // per D1); anything no one subscribes to evaporates.
   world_->events().resolve(*world_);
   ++generation_;
 }

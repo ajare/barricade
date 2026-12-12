@@ -15,6 +15,7 @@
 
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/knowledge.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -526,4 +527,136 @@ TEST_CASE(
     REQUIRE(first[i].position.x == Approx(second[i].position.x));
     REQUIRE(first[i].position.y == Approx(second[i].position.y));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge (SIM-014): the session installs the knowledge subscriber at
+// apply time, so every step's observations become the observing agents'
+// durable beliefs — the observation view's knowledge panel reads exactly
+// these records. Time stays frozen in the session (perception consumes
+// none), so belief timestamps equal the epoch throughout.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: stepping fills each agent's knowledge independently",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  buffer.addRoom("b", square(10, 0, 10, 10));
+  session.apply(buffer);
+
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "x")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "y")));
+  REQUIRE(ok(session.placeAgent(1, {15, 5}, "z")));
+
+  // Before the first step: the bases exist (spawn attaches them) but hold
+  // nothing.
+  for (const AgentPlacement &p : session.placements()) {
+    const KnowledgeBase *kb =
+        findKnowledge(*session.world(), static_cast<EntityId>(p.character));
+    REQUIRE(kb != nullptr);
+    REQUIRE(kb->known.empty());
+    REQUIRE(kb->observations.empty());
+    REQUIRE(kb->knownRooms.empty());
+  }
+
+  session.stepPerception();
+
+  const CharacterId x = session.placements()[0].character;
+  const CharacterId y = session.placements()[1].character;
+  const CharacterId z = session.placements()[2].character;
+  const RoomId roomA = session.report().roomIds[0];
+  const RoomId roomB = session.report().roomIds[1];
+
+  // x and y know each other, with the observed positions and room.
+  const KnownEntity *knownY = findKnownEntity(*session.world(),
+                                              static_cast<EntityId>(x),
+                                              static_cast<EntityId>(y));
+  REQUIRE(knownY != nullptr);
+  REQUIRE(knownY->lastKnownPosition.x == Approx(7.0f));
+  REQUIRE(knownY->lastKnownPosition.y == Approx(5.0f));
+  REQUIRE(knownY->lastKnownRoom == roomA);
+  REQUIRE(knownY->lastObserved == session.world()->now());
+  REQUIRE(findKnownEntity(*session.world(), static_cast<EntityId>(y),
+                          static_cast<EntityId>(x)) != nullptr);
+
+  // z is in the other room: it observed nothing, and knows nothing of a or
+  // of room a (the room gate, at the knowledge layer).
+  const KnowledgeBase *kbZ =
+      findKnowledge(*session.world(), static_cast<EntityId>(z));
+  REQUIRE(kbZ != nullptr);
+  REQUIRE(kbZ->known.empty());
+  REQUIRE(kbZ->observations.empty());
+  REQUIRE(kbZ->knownRooms.empty());
+  REQUIRE_FALSE(knowsRoom(*session.world(), static_cast<EntityId>(z), roomA));
+
+  // Belief index and channel history agree for x.
+  const KnowledgeBase *kbX =
+      findKnowledge(*session.world(), static_cast<EntityId>(x));
+  REQUIRE(kbX->known.size() == 1u);
+  REQUIRE(kbX->observations.size() == 1u);
+  REQUIRE(kbX->observations[0].observed == static_cast<EntityId>(y));
+  REQUIRE(kbX->knownRooms.count(roomA) == 1u);
+  REQUIRE(kbX->knownRooms.count(roomB) == 0u);
+}
+
+TEST_CASE("session: the knowledge log accumulates across steps; the belief "
+          "slot stays single",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "x")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "y")));
+
+  session.stepPerception();
+  session.stepPerception();
+
+  const CharacterId x = session.placements()[0].character;
+  const KnowledgeBase *kbX =
+      findKnowledge(*session.world(), static_cast<EntityId>(x));
+  REQUIRE(kbX != nullptr);
+  // R7: the log is append-only — two steps, two records. R3: the belief is
+  // one atomic slot (the second step's equal-timestamp record re-stamps
+  // it; the monotonicity guard admits equal, rejects older).
+  REQUIRE(kbX->observations.size() == 2u);
+  REQUIRE(kbX->known.size() == 1u);
+  const KnownEntity *known = &kbX->known.begin()->second;
+  REQUIRE(known->lastObserved == session.world()->now());
+}
+
+TEST_CASE("session: removing an observed agent drops the belief on the next "
+          "resolve",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "x")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "y")));
+  session.stepPerception();
+
+  const CharacterId x = session.placements()[0].character;
+  const CharacterId y = session.placements()[1].character;
+  REQUIRE(findKnownEntity(*session.world(), static_cast<EntityId>(x),
+                          static_cast<EntityId>(y)) != nullptr);
+
+  // D1's destroy-invalidation is event-driven: removeAgent destroys the
+  // entity (queuing EntityDestroyed), but the belief survives until the
+  // next resolve — the next step.
+  REQUIRE(ok(session.removeAgent(1)));
+  REQUIRE(findKnownEntity(*session.world(), static_cast<EntityId>(x),
+                          static_cast<EntityId>(y)) != nullptr);
+
+  session.stepPerception();
+  REQUIRE(findKnownEntity(*session.world(), static_cast<EntityId>(x),
+                          static_cast<EntityId>(y)) == nullptr);
+  // History outlives belief: x's log still carries the raw record, and the
+  // room knowledge is unaffected.
+  const KnowledgeBase *kbX =
+      findKnowledge(*session.world(), static_cast<EntityId>(x));
+  REQUIRE(kbX != nullptr);
+  REQUIRE(kbX->observations.size() == 1u);
+  REQUIRE(kbX->knownRooms.count(session.report().roomIds[0]) == 1u);
 }

@@ -10,6 +10,8 @@
 #include "barricade_editor/editor_file.hpp"
 #include "barricade_editor/editor_geometry.hpp"
 
+#include "barricade/world/knowledge.hpp"
+
 #include "imgui.h"
 #include "imgui_internal.h" // DockBuilder* live here on the docking branch.
 #include "imgui_impl_glfw.h"
@@ -42,6 +44,7 @@
 // the same undef internally; ours must come after these includes.
 #undef Status
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1033,6 +1036,27 @@ void drawPerceptionPanel(AppState &state) {
               state.session.generation(), placements.size(),
               observations.size());
 
+  // Readable label maps, shared by the observation log and the knowledge
+  // section. Observations and knowledge records carry EntityIds (R1: the
+  // record shape survives threats and world objects unchanged), so the
+  // label map is keyed by EntityId — a placed agent's CharacterId upcasts
+  // to it. Room names come from the compiled blueprint.
+  std::map<EntityId, std::string> labelById;
+  for (const AgentPlacement &p : placements) {
+    if (p.spawned && p.character.valid()) {
+      labelById[static_cast<EntityId>(p.character)] =
+          p.label.empty() ? std::string("<agent>") : p.label;
+    }
+  }
+  std::map<RoomId, std::string> nameByRoom;
+  for (const auto &entry : state.report().blueprint.rooms()) {
+    nameByRoom.emplace(entry.first, entry.second.name());
+  }
+  auto roomNameOf = [&nameByRoom](RoomId room) -> const char * {
+    const auto it = nameByRoom.find(room);
+    return it != nameByRoom.end() ? it->second.c_str() : "<room>";
+  };
+
   // --- Agents -------------------------------------------------------------
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Agents", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1060,7 +1084,109 @@ void drawPerceptionPanel(AppState &state) {
       if (ImGui::Button("Delete selected agent")) {
         state.session.removeAgent(static_cast<std::size_t>(state.selectedAgent));
         state.selectedAgent = -1;
-        state.statusMessage = "agent removed";
+        // The destroy event is queued, not delivered: other agents' beliefs
+        // about it clear at the next resolve (the next step) — D1's
+        // eventual-consistency semantics, visible right here.
+        state.statusMessage =
+            "agent removed — knowledge of it clears on the next step";
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Knowledge (selected agent) ------------------------------------------
+  // SIM-014: the selected agent's KnowledgeBase, read live from the world
+  // (findKnowledge is a query, so a step's beliefs appear as soon as they
+  // land). The session freezes simulation time (perception consumes none),
+  // so ages read 0 s and entries are fresh until the session grows a clock.
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Knowledge (selected agent)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    const bool hasSelection =
+        state.selectedAgent >= 0 &&
+        state.selectedAgent < static_cast<int>(placements.size());
+    if (!hasSelection) {
+      ImGui::TextDisabled("(select an agent above)");
+    } else {
+      const AgentPlacement &p =
+          placements[static_cast<std::size_t>(state.selectedAgent)];
+      if (!p.spawned || !p.character.valid()) {
+        ImGui::TextDisabled("(not placed%s)",
+                            p.error.empty() ? "" : p.error.c_str());
+      } else if (state.session.world() == nullptr) {
+        // Defensive: compiled implies a world (apply always recreates it),
+        // but the session's other consumers null-check too.
+        ImGui::TextDisabled("(no world)");
+      } else {
+        const KnowledgeBase *kb =
+            findKnowledge(*state.session.world(),
+                          static_cast<EntityId>(p.character));
+        if (kb == nullptr) {
+          ImGui::TextDisabled("(no knowledge base on the entity)");
+        } else {
+          ImGui::Text(
+              "entity id %u   ·   %zu known entit%s   ·   %zu room(s)   ·   "
+              "log: %zu record(s)",
+              static_cast<unsigned>(p.character.raw()), kb->known.size(),
+              kb->known.size() == 1u ? "y" : "ies", kb->knownRooms.size(),
+              kb->observations.size());
+          if (kb->known.empty() && kb->observations.empty()) {
+            ImGui::TextDisabled("(nothing yet — Step perception)");
+          }
+          const SimTimePoint now = state.session.world()->now();
+          // Belief index: one row per known entity (ascending token order —
+          // std::map iteration is deterministic).
+          for (const auto &entry : kb->known) {
+            const KnownEntity &known = entry.second;
+            const auto lab = labelById.find(entry.first);
+            const char *label =
+                lab != labelById.end() ? lab->second.c_str() : "<entity>";
+            const SimDuration age = now - known.lastObserved;
+            // "At least one fact aged" — with M1's single lastObserved
+            // timestamp and identical per-kind windows this coincides
+            // exactly with entryIsStale (the prune rule).
+            const bool stale =
+                factIsStale(known, KnowledgeFact::kPosition, now) ||
+                factIsStale(known, KnowledgeFact::kRoom, now);
+            ImGui::BulletText("%s — %s · (%.1f, %.1f) · age %.0fs · conf "
+                              "%.2f%s",
+                              label, roomNameOf(known.lastKnownRoom),
+                              known.lastKnownPosition.x,
+                              known.lastKnownPosition.y,
+                              static_cast<double>(age.count()),
+                              known.confidence, stale ? "  [STALE]" : "");
+          }
+          // Rooms ever observed (cumulative, never aged).
+          if (!kb->knownRooms.empty()) {
+            std::string rooms;
+            for (const RoomId room : kb->knownRooms) {
+              if (!rooms.empty()) {
+                rooms += ", ";
+              }
+              rooms += roomNameOf(room);
+            }
+            ImGui::TextDisabled("known rooms: %s", rooms.c_str());
+          }
+          // The channel history this agent has accumulated: newest first,
+          // capped so a long session stays readable.
+          constexpr std::size_t kLogShown = 8;
+          const std::size_t total = kb->observations.size();
+          const std::size_t shown = std::min(total, kLogShown);
+          if (total > shown) {
+            ImGui::TextDisabled("… %zu earlier record(s)", total - shown);
+          }
+          for (std::size_t n = 0; n < shown; ++n) {
+            const Observation &o = kb->observations[total - 1 - n];
+            const auto lob = labelById.find(o.observed);
+            const char *observedLabel =
+                lob != labelById.end() ? lob->second.c_str() : "<entity>";
+            ImGui::TextDisabled("  saw %s · %s · %s · t=%lds",
+                                observedLabel, observationKindName(o.reason),
+                                roomNameOf(o.room),
+                                static_cast<long>(o.time.time_since_epoch()
+                                                      .count()));
+          }
+        }
       }
     }
     ImGui::TreePop();
@@ -1073,34 +1199,16 @@ void drawPerceptionPanel(AppState &state) {
     if (observations.empty()) {
       ImGui::TextDisabled("(none — Step perception)");
     } else {
-      // Readable labels. Observations carry EntityIds (R1: the record shape
-      // survives threats and world objects unchanged), so the label map is
-      // keyed by EntityId — a placed agent's CharacterId upcasts to it. Room
-      // names come from the compiled blueprint.
-      std::map<EntityId, std::string> labelById;
-      for (const AgentPlacement &p : placements) {
-        if (p.spawned && p.character.valid()) {
-          labelById[static_cast<EntityId>(p.character)] =
-              p.label.empty() ? std::string("<agent>") : p.label;
-        }
-      }
-      std::map<RoomId, std::string> nameByRoom;
-      for (const auto &entry : state.report().blueprint.rooms()) {
-        nameByRoom.emplace(entry.first, entry.second.name());
-      }
       for (const Observation &o : observations) {
         const auto lab = labelById.find(o.observer);
         const auto lob = labelById.find(o.observed);
-        const auto rm = nameByRoom.find(o.room);
         const char *observerLabel =
             lab != labelById.end() ? lab->second.c_str() : "<agent>";
         const char *observedLabel =
             lob != labelById.end() ? lob->second.c_str() : "<agent>";
-        const char *roomLabel =
-            rm != nameByRoom.end() ? rm->second.c_str() : "<room>";
         ImGui::BulletText("%s sees %s   ·   %s   ·   %s", observerLabel,
                           observedLabel, observationKindName(o.reason),
-                          roomLabel);
+                          roomNameOf(o.room));
       }
     }
     ImGui::TreePop();

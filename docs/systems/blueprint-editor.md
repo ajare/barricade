@@ -242,9 +242,12 @@ grow, so the session rebuilds rather than mutates. It replays the report's
 rooms and doors into the world's blueprint in ascending id order (so the
 re-issued `RoomId`s match `RebuildReport.roomIds`), compiles the environment,
 adds the shared **Observer** character definition, subscribes the observation
-collector to the new bus, and re-applies transient placements. `AppState`
-holds the session; the viewport, inspector and path tool read the environment
-through it (`state.env()`), replacing the old standalone `Environment`.
+collector to the new bus, installs the **knowledge subscriber**
+(`installKnowledge`, SIM-014 — so each step's observations also become the
+observing agents' durable beliefs), and re-applies transient placements.
+`AppState` holds the session; the viewport, inspector and path tool read the
+environment through it (`state.env()`), replacing the old standalone
+`Environment`.
 
 ### Transient placements
 
@@ -276,9 +279,24 @@ Agents draw as labelled dots in **both** views (world-space overlays); the
 selected agent shows a translucent `kPerceptionRange` circle (the constant is
 public, so the radius is honest), and each observation of the current step
 draws a sight-line from observer to observed. A dockable **Perception** panel
-lists the agents (select/delete) and the current step's observations. Only
-detections that *were* generated draw a line — a blocked or out-of-range pair
-draws nothing, which is the point.
+lists the agents (select/delete), the selected agent's knowledge, and the
+current step's observations. Only detections that *were* generated draw a
+line — a blocked or out-of-range pair draws nothing, which is the point.
+
+### Knowledge (selected agent)
+
+The Perception panel's third section shows the selected agent's
+`KnowledgeBase` — SIM-014's belief layer, read live through `findKnowledge`:
+what the agent knows (per entity: label, last-known position and room, age,
+confidence, and a staleness tag), the rooms it has ever known, and its
+cumulative observation log (newest first, capped at eight entries for
+readability). The session installs the real `installKnowledge` subscriber at
+apply time, so the panel shows exactly what the system produces — the same
+records the `[editor]` suite asserts — not an editor-side re-implementation.
+Simulation time is frozen in the session (perception consumes none), so ages
+read 0 s and entries stay fresh until the session grows a clock. Removing an
+observed agent clears other agents' beliefs about it on the *next* step —
+D1's event-driven invalidation, observable right in the panel.
 
 ## Usage
 

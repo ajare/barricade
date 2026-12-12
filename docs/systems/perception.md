@@ -134,4 +134,6 @@ ticket's.
 - Related: `docs/systems/movement.md` (the precedent system),
   `docs/systems/characters.md` (the observables `findAgent` resolves),
   `docs/systems/event-system.md` (the delivery model),
-  `docs/systems/doors.md` (why doors are absent from M1 detection).
+  `docs/systems/doors.md` (why doors are absent from M1 detection),
+  `docs/systems/knowledge.md` (the first durable consumer of
+  `ObservationMade`).

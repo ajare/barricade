@@ -7,6 +7,7 @@
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/blueprint.hpp"
+#include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/room.hpp"
@@ -75,6 +76,11 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   world.entities().enttRegistry().emplace<MovementState>(entity);
   world.entities().enttRegistry().emplace<Senses>(
       entity, Senses{{ObservationKind::kSameRoom}});
+  // SIM-014: the empty KnowledgeBase is attached here and never detached
+  // (the Senses/MovementState precedent). It is updated only by the
+  // installed knowledge subscriber (installKnowledge) — perception
+  // publishes observations, this component is where they become belief.
+  world.entities().enttRegistry().emplace<KnowledgeBase>(entity);
 
   // CharacterId <- EntityId: the raw values are identical, but the
   // conversion must be explicit — only the CharacterId -> EntityId
