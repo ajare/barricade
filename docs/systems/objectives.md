@@ -5,7 +5,10 @@ type vocabulary: the reusable types of goals agents pursue (see
 [CONTEXT.md](../../CONTEXT.md) for the Objective term). SIM-018 adds the
 runtime half: objective **instances** — one agent's live pursual of one
 goal — with an explicit lifecycle, live-world validity rules and the
-events that make objective state observable. Navigation answers
+events that make objective state observable. SIM-019 adds the **manager**:
+the per-agent holdings (one primary plus up to two secondary slots), the
+`ObjectiveId` issuance authority, and the insertion / replacement /
+suspension / removal rules that govern them. Navigation answers
 *which rooms can be reached* ([navigation.md](navigation.md)); movement
 answers *how an agent gets there* ([movement.md](movement.md)); orders
 answer *what the player wants* ([orders.md](orders.md)); objectives answer
@@ -277,13 +280,14 @@ three-place change: payload + trait + `AnyEvent`):
 `{objective, owner}` (the `ActionStarted{action, actor}` shape, so
 handlers route per-agent without a lookup), and the abandoned one
 carrying its closed `ObjectiveAbandonReason` (`kExplicit`,
-`kTargetInvalid`; SIM-019's replacement and plan failure append values
-as first consumers demand). The reason rides on the event and is stored
-nowhere else: the instance is live state, the event is the record
-channel. Invalidation is deliberately **not** a separate event — it is
-not a transition, and what the world needs recorded is the ending. The
-`ObjectiveId` in a payload is data: no registry stands behind objective
-ids yet, and no consumer may assume one "resolves".
+`kTargetInvalid`, and `kSuperseded` — appended by SIM-019's replacement
+rule, the value SIM-018's D7 reserved; plan failure appends its own when
+SIM-026/027 land). The reason rides on the event and is stored nowhere
+else: the instance is live state, the event is the record channel.
+Invalidation is deliberately **not** a separate event — it is not a
+transition, and what the world needs recorded is the ending. The
+`ObjectiveId` in a payload is data: the manager mints ids (below), but no
+registry stands behind them and no consumer may assume one "resolves".
 
 ### Independence from plans and actions
 
@@ -304,18 +308,172 @@ The ticket's fourth acceptance criterion holds twice over:
   and the objective is untouched. The objective layer neither sees nor
   steers the movement system (pinned by a test).
 
+## The manager: holdings and rules
+
+`include/barricade/world/objective_manager.hpp` (+ its implementation
+TU). SIM-018 left three questions open — *who holds the instances, mints
+their ids, and when they sweep* — and the manager answers the first two.
+It is held **by value** inside `WorldState` (one owner per state
+category, the world's ownership contract), reached through
+`world.objectives()`; it holds no world reference of its own — every
+method takes `WorldState&` as a parameter, the access contract like
+everywhere.
+
+### Holdings: slots, not a list
+
+Each agent's holding is an `ObjectiveSet`: **one primary slot plus two
+secondary slots** — a hard capacity of three *held* intentions — stored
+in a map keyed by `CharacterId`. Every entry is an `ObjectiveEntry`: the
+instance **by value** (SIM-018's trivially-copyable guarantee is what
+makes this cheap and copy-safe), plus the two manager-side facts:
+
+```cpp
+struct ObjectiveEntry {
+  ObjectiveInstance instance; // the held instance, by value
+  float priority;             // explicit committed importance (below)
+  ObjectiveSlot slot;         // kPrimary / kSecondary — standing
+};
+```
+
+A set exists in storage **only while it holds something**: when an
+agent's last holding leaves, the agent's map entry is erased
+(erase-on-empty), so "holds nothing" and "no entry" are one fact. The
+holding invariant is maintained structurally: every held instance has a
+valid id and a **non-terminal** status — entries enter only through a
+successful `startObjective`, and the terminal wrappers erase on success.
+Terminal instances are never held; they are ended events, not state.
+
+### Issuance
+
+The manager is the `ObjectiveId` authority: a **per-world monotonic
+counter starting at 1** (the `AgentCatalog` shape exactly — it never
+issues the invalid sentinel, and exhaustion is a checked result). Ids
+consumed by a *failed* start are not reused — a documented, harmless gap
+(ids are opaque; ordering is the only thing raw values carry, and
+monotonicity survives gaps). Each `WorldState` owns its own manager, so
+issuance is per-world by construction.
+
+### The four rule families
+
+The ticket's own list — insertion, replacement, suspension, removal —
+plus the queries:
+
+- **Insertion** (`insertObjective`): a fixed check order — owner →
+  capacity → priority → issuance → `startObjective` → auto-placement
+  (primary if empty, else the first empty secondary). A full set is a
+  **rejection** (`kSlotsFull`), never an implicit eviction: the ticket
+  names replacement as a separate rule, and evicting on insert would hide
+  a loss decision inside a call the caller believes is additive. The
+  manager is type-blind — the rules never branch on `ObjectiveType`
+  (SIM-017's extensibility criterion pays off here).
+- **Replacement** (`replaceObjective`): id-addressed and
+  **make-before-break** — the new instance is created, validated and
+  published *before* the displaced is ended, so a failed replacement
+  cannot corrupt any holding (the ticket's "replacing one objective does
+  not corrupt unrelated objectives" is unreachable by construction, not
+  tested into existence). The displaced is abandoned with the reserved
+  `kSuperseded` reason; the event order is deterministic —
+  `ObjectiveStarted` (new) then `ObjectiveAbandoned` (old). The new
+  objective always belongs to the displaced's owner: replacement is one
+  agent changing its mind, not a transfer.
+- **Suspension** (`suspendObjective` / `resumeObjective`): locate +
+  delegate to the instance layer. The **slot keeps its occupant**
+  (capacity is three *held* intentions — a suspended objective is still
+  that agent's intention; freeing its slot would orphan it), and a
+  suspended objective is **not eligible**. Suspending never promotes
+  anything (an interruption cycle is never a hidden *promotion* path);
+  resuming into an empty primary slot does enforce the invariant (below).
+  Suspension never re-checks target validity (SIM-018 D4).
+- **Removal** (`completeObjective` / `abandonObjective` /
+  `purgeAgent`): the terminal wrappers are *delegate + erase* as one
+  unit — the instance transition publishes the ending, the erase frees
+  the slot (and the agent's entry if that was the last holding).
+  `purgeAgent(world, owner)` reclaims an agent's entries — abandoning
+  each held objective with `kExplicit` in slot order, then erasing the
+  entry — and deliberately works on **dead** owners (reclaiming a dead
+  agent's set is its primary job; the blueprint editor's `removeAgent`
+  is the recorded consumer).
+
+**Auto-promotion** is part of the removal rules, stated as a
+**postcondition of every state-changing operation**: after any
+operation, if the primary slot is empty and an eligible holding exists,
+the best eligible secondary is promoted — highest priority wins, ties
+break to the lowest id (a total order over finite-guarded priorities ×
+unique ids). The promoted entry keeps every field and moves to the
+primary slot; the promotion publishes **no event** (slot standing is
+queryable state, and the ending that triggered it is already recorded).
+The manager does not leave "committed to nothing" while holding pursuable
+intentions: the invariant it maintains is *"if any eligible holding
+exists, the primary slot is occupied"*.
+
+### Queries: current and eligible
+
+The ticket's fifth detail. **Current** — `findSet(owner)` (the agent's
+whole holding; null iff unknown, dead or holding nothing) and `find(id)`
+(const and mutable forms — the mutable one is the sanctioned path for
+consumer-owned writes like the executor's `progress`). **Eligible** —
+held ∧ `status == kActive`; `ObjectiveSet::eligibleCount()` answers the
+count, and per-entry eligibility is the public status field (the rule is
+one comparison; a named predicate would hide it). Eligibility says
+nothing about *validity*: an eligible objective can have a dead target
+until the sweep (SIM-021) ends it through the wrappers — identification
+and ending stay separate (SIM-018 D4).
+
+**Dead = invisible**: `insertObjective` validates the owner directly;
+the id-addressed operations inherit the check through the queries'
+dead-owner filtering — a dead owner's holdings are invisible, so they
+are `kUnknownObjective` (there is no separate dead-owner rejection).
+`purgeAgent` is the one documented exception. Correctness does not
+depend on cleanup timing: the registry's generational tokens make a
+destroyed character's id unresolvable, so a dead agent's stale entry can
+never be inherited by a live character; stale entries cost memory only.
+
+### Priority: committed importance, not a score
+
+Every holding carries an explicit `float priority` the caller passes at
+insertion/replacement — a **required parameter** (there is no silent
+default; the manager never reads `definition.priorityDefault`, which
+stays the seed it was billed as, for the first scorer, SIM-022).
+Non-finite priorities are rejected at the boundary: the promotion rule
+is a total order only over finite values. Priority orders *decisions*
+(the cascade's promotion rule), never *layout* (secondaries stay in
+insertion order — a determinism fact, not semantics). It is **never**
+compared across agents: each agent's set is independent, and cross-agent
+importance is a group-system question (SIM-034/049), not a storage one.
+
+### Storage separate from scoring
+
+The ticket's fourth detail, as three structural guarantees: the API has
+**no scoring surface** (no score/weight/utility concept is nameable from
+the header — the include list makes it so); the manager is **not a
+candidate pool** (it holds *accepted* objectives only — SIM-021's
+candidate set is assembled from `findSet` plus the generator's own
+unaccepted candidates, so scoring can weigh candidates the agent does
+not hold); and priority is committed importance used by the manager's
+own rules, never a per-candidate evaluation (SIM-022's territory —
+neither reads the other's numbers).
+
+### The manager publishes no events
+
+Every event a manager operation causes is published by the **instance
+layer**, in the documented orders. Slot movement — insertion placement,
+replacement swap, auto-promotion — is *not* a lifecycle transition: it
+is queryable state (`ObjectiveEntry::slot`), and diagnostics (SIM-029)
+diff queries/events rather than needing an `ObjectivePromoted` payload.
+Adding events for it would multiply the catalog for a concept the ticket
+never asks to be observable.
+
 ## What is deliberately absent
 
-From this layer even after SIM-018: no instance **storage**, no id
-**minting**, no manager (primary/secondary slots, insertion and
-replacement rules), no per-tick update or validity sweep, no generation,
-no scoring, no selection, no actions, no planner, no execution — all
-later M2 tickets (SIM-019–029). Instances exist, transition and can be
-inspected; *who holds them, mints their ids and when they sweep* are
-SIM-019/021's questions. The vocabulary header's include list still
-makes SIM-017's absence structural, and SIM-028 will rewire
-`interpretOrder`'s body to call `startObjective` without touching its
-signature (SIM-015 §5.1).
+From this layer even after SIM-019: no **scoring** or candidate
+generation (SIM-020–022), no **selection** — every *switching* decision
+belongs to SIM-023, and no explicit promote/demote API exists yet (no
+consumer; SIM-023 is the anticipated first one), no per-tick update or
+validity **sweep** (SIM-021), no plan or action types (SIM-024 onward),
+no differential persistence semantics (SIM-026/027). The manager stores
+and rules; it does not decide *what an agent should want* — that is the
+generation/scoring/selection pipeline's job, and the separation is
+structural (the header cannot name a scoring type), not a convention.
 
 ## Determinism
 
@@ -325,8 +483,17 @@ vocabulary is bit-identical across runs by construction. SIM-018 extends
 the guarantee from tables to state: transitions are pure functions of
 `(instance, world)` — same status in → same status out, same event or same
 rejection — and `startObjective`'s validation order is fixed, so the same
-invalid input always reports the same result. The remaining determinism
-questions (id issuance order, manager iteration) arrive with SIM-019.
+invalid input always reports the same result. SIM-019 answers the
+remaining questions: **issuance** is a per-world monotonic counter (gaps
+after failed starts are deterministic and never reused); **manager
+iteration** is ordered (`std::map` keyed by `CharacterId`); check orders
+are fixed, so the same invalid input always yields the same result value
+with the same (non-)effects; the promotion rule is a total order (finite
+priorities × unique ids), so the cascade's winner never depends on
+iteration or allocation order; secondaries are in insertion order. Every
+operation is a pure function of (manager state, world state at call
+time, arguments) — same inputs, bit-identical state and the same event
+stream (pinned by a two-world determinism test).
 
 ## Boundaries
 
@@ -344,16 +511,26 @@ questions (id issuance order, manager iteration) arrive with SIM-019.
   transition. The holder composes them — nothing auto-terminates.
 - **World vs knowledge**: instance validity reads the world only; belief
   staleness and assumption filtering are SIM-021's half.
+- **Storage vs scoring**: the manager holds accepted objectives and their
+  committed importance; scoring weighs candidates (held or not) with
+  factor breakdowns. Neither reads the other's numbers.
+- **Holdings vs decisions**: the manager maintains the invariant
+  (committed-to-something-when-possible) and rejects; every *choice* —
+  which candidate to pursue, when to switch, when to drop — belongs to
+  SIM-023 and beyond. Auto-promotion is a structural postcondition, not
+  a selection decision: it fires on removals/resumes/replacements, never
+  on scoring churn, so it cannot oscillate.
 - **Policy vs behaviour**: the vocabulary decides *what exists and what
-  must agree*; the lifecycle decides *when an objective ends*; every
-  *what-happens-next* question (planning, execution, recovery) belongs
-  to SIM-025 onward.
+  must agree*; the lifecycle decides *when an objective ends*; the
+  manager decides *what an agent may hold*; every *what-happens-next*
+  question (planning, execution, recovery) belongs to SIM-025 onward.
 
 ## References
 
 - Proposal (SIM-017): [sim-017-objective-definitions.md](../proposals/sim-017-objective-definitions.md)
 - Proposal (SIM-018): [sim-018-objective-instances.md](../proposals/sim-018-objective-instances.md)
-- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18)
+- Proposal (SIM-019): [sim-019-objective-manager.md](../proposals/sim-019-objective-manager.md)
+- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`

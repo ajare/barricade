@@ -29,6 +29,12 @@ AgentCatalog &WorldState::catalog() noexcept { return catalog_; }
 
 const AgentCatalog &WorldState::catalog() const noexcept { return catalog_; }
 
+ObjectiveManager &WorldState::objectives() noexcept { return objectives_; }
+
+const ObjectiveManager &WorldState::objectives() const noexcept {
+  return objectives_;
+}
+
 Environment &WorldState::environment() noexcept { return environment_; }
 
 const Environment &WorldState::environment() const noexcept {

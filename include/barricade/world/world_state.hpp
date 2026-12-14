@@ -22,6 +22,8 @@
 /// - authored agent definitions (character definitions, definition id
 ///   issuance) -> \c AgentCatalog (SIM-010; same scope rule as the
 ///   blueprint — definitions are data, never entities);
+/// - per-agent objective holdings and \c ObjectiveId issuance ->
+///   \c ObjectiveManager (SIM-019; storage and rules, not scoring);
 /// - environment runtime (walls, room and door runtime forms, the
 ///   navigation graph)
 ///   -> \c Environment, rebuilt from the blueprint by \c
@@ -58,6 +60,7 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
+#include "barricade/world/objective_manager.hpp"
 #include "barricade/world/random_service.hpp"
 
 #include <cstdint>
@@ -110,6 +113,15 @@ public:
   /// AgentDefinitionId. See character.hpp.
   AgentCatalog &catalog() noexcept;
   const AgentCatalog &catalog() const noexcept;
+
+  /// \brief The world's per-agent objective holdings (SIM-019).
+  ///
+  /// Objective storage, \c ObjectiveId issuance and the insertion/
+  /// replacement/suspension/removal rules live here; scoring and
+  /// candidate generation are deliberately not (see objective_manager.hpp
+  /// and docs/systems/objectives.md).
+  ObjectiveManager &objectives() noexcept;
+  const ObjectiveManager &objectives() const noexcept;
 
   /// \brief The world's environment runtime (walls, room/door runtime
   /// forms, the navigation graph).
@@ -179,6 +191,8 @@ private:
   EntityRegistry entities_;
   Blueprint blueprint_;   ///< Authored room/door definitions (SIM-009).
   AgentCatalog catalog_;  ///< Authored agent definitions (SIM-010).
+  ObjectiveManager
+      objectives_; ///< Per-agent objective holdings + id issuance (SIM-019).
   Environment environment_; ///< Runtime environment; compiled from blueprint_.
   EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
   RandomService random_; ///< Master seed + random streams (SIM-006).

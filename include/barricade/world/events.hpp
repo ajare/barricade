@@ -182,10 +182,11 @@ struct ObjectiveCompleted {
 ///
 /// The one terminal event type for every non-achievement ending:
 /// explicit cancellation, invalidation (the composed
-/// checkObjectiveValidity → abandon path) and — once SIM-019/026 append
-/// their reason values — replacement and plan failure. Invalidation is
-/// deliberately **not** a separate event: it is not a transition, and
-/// what the world needs recorded is the ending.
+/// checkObjectiveValidity → abandon path), replacement (SIM-019's
+/// appended \c kSuperseded) and — once SIM-026 appends its reason value
+/// — plan failure. Invalidation is deliberately **not** a separate
+/// event: it is not a transition, and what the world needs recorded is
+/// the ending.
 struct ObjectiveAbandoned {
   ObjectiveId objective;         ///< The objective that was abandoned.
   CharacterId owner;             ///< Whose objective it is.

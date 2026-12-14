@@ -146,14 +146,16 @@ enum class ObjectiveStartResult {
 
 /// \brief Why an objective was abandoned.
 ///
-/// Closed enum, appended to only — SIM-019's replacement rule and plan
-/// failure (SIM-026/027) append their reasons as first consumers demand.
+/// Closed enum, appended to only — plan failure (SIM-026/027) appends
+/// its reason when that consumer lands. \c kSuperseded is SIM-019's
+/// replacement rule's value (SIM-018 D7's reservation, kept as promised).
 /// The reason rides on the \c ObjectiveAbandoned event and is stored
 /// nowhere else: the instance is live state, the event is the record
 /// channel, and a terminal instance is typically removed by its holder.
 enum class ObjectiveAbandonReason {
   kExplicit,      ///< The holder ended it deliberately (cancellation).
   kTargetInvalid, ///< The validity query failed; the composed end path.
+  kSuperseded,    ///< A replacement displaced it (SIM-019's rule).
 };
 
 // ---------------------------------------------------------------------------
@@ -227,9 +229,11 @@ static_assert(std::is_aggregate_v<ObjectiveInstance>,
 /// population, so a delivered event always describes a made instance.
 ///
 /// Deliberately **not** checked: duplicate ids (no registry, no
-/// storage — SIM-019's concern), definition field sanity (validation
-/// lands with the first consumer that scores them — SIM-022) and
-/// owner-objective compatibility (SIM-019's insertion rules).
+/// storage here — the holder's monotonic issuance makes them impossible,
+/// SIM-019), definition field sanity (validation lands with the first
+/// consumer that scores them — SIM-022) and owner-objective
+/// compatibility (no consumer yet — the manager's insertion rules are
+/// type-blind, SIM-019).
 ObjectiveStartResult startObjective(WorldState &world, ObjectiveInstance &out,
                                     CharacterId owner, ObjectiveId id,
                                     const ObjectiveDefinition &definition,
@@ -278,9 +282,10 @@ ObjectiveTransitionResult completeObjective(WorldState &world,
 ///
 /// The general exit — explicit cancellation (\c kExplicit), invalidation
 /// via the composed query→abandon path (\c kTargetInvalid), replacement
-/// (SIM-019, a reason value appended when it lands). The reason rides
-/// on the \c ObjectiveAbandoned event and is stored nowhere else.
-/// Publishes \c ObjectiveAbandoned{objective, owner, reason}.
+/// (\c kSuperseded — SIM-019's replacement rule ends the displaced
+/// holding this way). The reason rides on the \c ObjectiveAbandoned
+/// event and is stored nowhere else. Publishes \c
+/// ObjectiveAbandoned{objective, owner, reason}.
 ObjectiveTransitionResult abandonObjective(WorldState &world,
                                            ObjectiveInstance &instance,
                                            ObjectiveAbandonReason reason);
