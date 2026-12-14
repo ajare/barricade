@@ -34,7 +34,9 @@ One `step()` call runs five phases, in this order:
 Phase 1 is deliberately empty: the ticket required the phases to be
 *defined*, and defining them as ordered, documented slots is the
 deliverable. Snapshot machinery would be speculative until SIM-065 lands.
-Phase 5 was filled by SIM-005 (event system).
+Phase 5 was filled by SIM-005 (event system). Phase 4's simulation
+content — the canonical system order (movement → perception → knowledge)
+— was defined by SIM-016: see [turn-resolution.md](turn-resolution.md).
 
 ## Ordering rules
 
@@ -80,7 +82,9 @@ belongs to one scheduler and dies with it.
 - Ticket: [#4 — SIM-004](https://github.com/ajare/barricade/issues/4)
 - Proposal: `docs/proposals/sim-004-clock-scheduler.md`
 - Tests: `tests/test_scheduler.cpp`
-- Related: [event-system.md](event-system.md) (SIM-005),
+- Related: [turn-resolution.md](turn-resolution.md) (SIM-016, the
+  canonical phase-4 system order),
+  [event-system.md](event-system.md) (SIM-005),
   [world-state.md](world-state.md) (SIM-003),
   [entity-system.md](entity-system.md) (SIM-002),
   [core-types.md](../types/core-types.md) (SIM-001)

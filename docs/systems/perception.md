@@ -125,7 +125,7 @@ M1 perception is deliberately small:
 
 The update ordering of perception beside movement and knowledge updates —
 and the snapshot-fairness guarantees around it — is SIM-016's, not this
-ticket's.
+ticket's (resolved: [turn-resolution.md](turn-resolution.md)).
 
 ## References
 

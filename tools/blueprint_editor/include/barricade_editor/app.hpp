@@ -54,7 +54,8 @@ struct AppState {
   EditBuffer buffer;          ///< The edit buffer: the source of truth.
   SimSession session;         ///< Runtime counterpart: the compiled world
                               ///< (environment + entities), the transient
-                              ///< agent placements, and perception stepping.
+                              ///< agent placements, canonical turns, and
+                              ///< movement orders.
                               ///< Replaces the old standalone Environment.
   bool compiled = false;      ///< A compiled world exists; \c env reflects the
                               ///< last compile (staleness is \c bufferDirty's job).
@@ -117,6 +118,18 @@ struct AppState {
   /// a left-click that isn't a vertex drag places an agent; clicking an
   /// existing agent selects it. See sim_session.hpp.
   bool placeAgentMode = false;
+
+  /// The order panel's destination: a **buffer room index** (-1 = unset),
+  /// mapped through \c report().roomIds when the order is issued — the same
+  /// spec-vs-world discipline as \c AgentPlacement::bufferRoom. UI-transient
+  /// session state; never serialised. See sim_session.hpp (orders).
+  int orderTargetRoom = -1;
+
+  /// Draw the selected agent's committed movement plan as a route overlay
+  /// in the viewport (the Orders section's "Show plan in viewport" checkbox
+  /// owns this flag). UI-transient session state; never serialised. See
+  /// sim_session.hpp (\c plannedRoutePoints).
+  bool showPlanPath = false;
 
   // --- Path tool (test-only path visualisation) ---------------------------
   // A path is generated against the compiled environment and drawn only in

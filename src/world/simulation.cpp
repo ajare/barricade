@@ -1,0 +1,38 @@
+// SIM-016: Turn and time resolution — the canonical simulation update
+// sequence. See simulation.hpp for the turn model and the fairness
+// argument; the design decisions (R1-R2, D1-D6) live in
+// docs/proposals/sim-016-turn-and-time-resolution.md, and the
+// high-level concept doc in docs/systems/turn-resolution.md.
+
+#include "barricade/world/simulation.hpp"
+
+#include "barricade/world/knowledge.hpp"
+#include "barricade/world/movement.hpp"
+#include "barricade/world/perception.hpp"
+#include "barricade/world/scheduler.hpp"
+
+namespace barricade {
+
+void installSimulationSystems(Scheduler &scheduler) {
+  // The canonical order, in one place (D1). Registration order is
+  // execution order (SIM-004): these three addSystem calls *are* the
+  // canonical turn sequence — no priority mechanism, no scheduler
+  // change (D4).
+  //
+  // 1. Movement first: every position write, door crossing and arrival
+  //    of the turn is final before any observation is sampled, so every
+  //    observer of the turn samples the same consistent state.
+  scheduler.addSystem(updateMovement);
+  // 2. Perception second: read-only over the final world state;
+  //    publishes ObservationMade events (enqueues only — SIM-005).
+  scheduler.addSystem(updatePerception);
+  // 3. Knowledge prune third: time-driven housekeeping over beliefs
+  //    installed by previous turns' resolutions. Belief *installation*
+  //    is not registered here — it is installKnowledge's bus handler,
+  //    delivered in phase 5 (event resolution), after every perception
+  //    run of the turn has finished: no agent's beliefs can feed
+  //    another agent's perception within a turn (fairness point 3).
+  scheduler.addSystem(updateKnowledge);
+}
+
+} // namespace barricade

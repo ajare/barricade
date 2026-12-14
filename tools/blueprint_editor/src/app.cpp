@@ -10,7 +10,10 @@
 #include "barricade_editor/editor_file.hpp"
 #include "barricade_editor/editor_geometry.hpp"
 
+#include "barricade/core/geometry.hpp"
 #include "barricade/world/knowledge.hpp"
+#include "barricade/world/movement.hpp"
+#include "barricade/world/orders.hpp"
 
 #include "imgui.h"
 #include "imgui_internal.h" // DockBuilder* live here on the docking branch.
@@ -109,6 +112,16 @@ void resetPathTool(AppState &state) {
   state.pathResult = EditorPathResult();
 }
 
+/// \brief Reset the order panel's destination pick.
+///
+/// The same discipline as \c resetPathTool: room removal re-indexes the
+/// later rooms (and load/new replace the document), so a surviving
+/// destination index would silently point at a *different* room — the
+/// order would go to a room the user never picked. The pick survives agent
+/// switches and buffer edits (it is per-document, not per-agent), so only
+/// these reset sites drop it.
+void resetOrderTarget(AppState &state) { state.orderTargetRoom = -1; }
+
 /// \brief The compile message shown after Apply & compile (proposal §5:
 /// the status bar says recompiling resets door statuses).
 std::string compileSummary(const RebuildReport &report,
@@ -206,6 +219,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.placeAgentMode = false;
   state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
+  resetOrderTarget(state); // The new document's rooms are unrelated.
   state.pathInput = path;
   state.statusMessage = "loaded " + path + " (" +
                         std::to_string(state.buffer.roomCount()) + " room(s), " +
@@ -452,15 +466,15 @@ void drawToolbar(AppState &state) {
   }
 
   // --- Observation-view controls -------------------------------------------
-  // Placing agents and stepping perception both operate against the compiled
-  // world, so both *actions* are gated on a clean compile (the buffer must not
-  // be ahead of the world): placing into — or perceiving against — a stale
-  // world would show something that does not match the buffer being edited.
-  // The Place-agent *toggle* stays clickable regardless, so the mode can always
-  // be turned off even while the buffer is dirty; the viewport owns the click
-  // and explains (and refuses) when it cannot act. Stepping stays disabled
-  // until a clean compile, but not on having agents, so the last step's log can
-  // be cleared without recompiling.
+  // Placing agents and stepping turns both operate against the compiled
+  // world, so both *actions* are gated on a clean compile (the buffer must
+  // not be ahead of the world): placing into — or stepping — a stale world
+  // would show something that does not match the buffer being edited. The
+  // Place-agent *toggle* stays clickable regardless, so the mode can always
+  // be turned off even while the buffer is dirty; the viewport owns the
+  // click and explains (and refuses) when it cannot act. Stepping stays
+  // disabled until a clean compile, but not on having agents, so the last
+  // turn's log can be cleared without recompiling.
   const bool canPlace = state.compiled && !state.bufferDirty;
   if (ImGui::Button(state.placeAgentMode ? "Place agent: ON" : "Place agent")) {
     state.placeAgentMode = !state.placeAgentMode;
@@ -474,12 +488,16 @@ void drawToolbar(AppState &state) {
   if (!canPlace) {
     ImGui::BeginDisabled();
   }
-  if (ImGui::Button("Step perception")) {
-    state.session.stepPerception();
+  if (ImGui::Button("Step turn")) {
+    // One canonical turn (SIM-016): movement → perception → knowledge,
+    // resolved. Time advances by one scheduler step per turn.
+    state.session.stepTurn();
     state.statusMessage =
-        "perception step " + std::to_string(state.session.generation()) +
-        ": " + std::to_string(state.session.observations().size()) +
-        " observation(s)";
+        "turn " + std::to_string(state.session.turnCount()) + ", t=" +
+        std::to_string(state.session.world()->now().time_since_epoch().count()) +
+        "s: " + std::to_string(state.session.observations().size()) +
+        " observation(s), " +
+        std::to_string(state.session.turnLog().size()) + " event(s)";
   }
   if (!canPlace) {
     ImGui::EndDisabled();
@@ -515,6 +533,7 @@ void drawBlueprintTree(AppState &state) {
           state.selectedAgent = -1; // Placement indices shifted or dropped.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
                                 // silently point at different rooms.
+          resetOrderTarget(state); // Same drift hazard for the order target.
           state.bufferDirty = true;
           state.fileDirty = true;
           state.statusMessage = "room removed (doors with it went too)";
@@ -804,6 +823,7 @@ void drawInspector(AppState &state) {
         state.selectedDoor = -1;
         state.selectedAgent = -1; // Placement indices shifted or dropped.
         resetPathTool(state); // See the tree's Remove room: indices shift.
+        resetOrderTarget(state); // Same drift hazard for the order target.
         state.bufferDirty = true;
         state.fileDirty = true;
         state.statusMessage = "room removed";
@@ -987,6 +1007,7 @@ void drawModals(AppState &state) {
         state.placeAgentMode = false;
         state.session.reset(); // Agents are transient; New drops the runtime world.
         resetPathTool(state);
+        resetOrderTarget(state); // No document: no order target.
         state.confirmAction = AppState::ConfirmAction::kNone;
         state.statusMessage = "new session";
         ImGui::CloseCurrentPopup();
@@ -1015,26 +1036,77 @@ const char *observationKindName(ObservationKind kind) {
   return "unknown";
 }
 
+// Plan-entry progress colours (the Orders section's Plan details):
+// complete / current / pending. The green matches the agent-dot family,
+// the white is the default text colour, and the grey is lighter than
+// TextDisabled so the three states stay distinct.
+constexpr ImU32 kPlanDoneColor = IM_COL32(110, 215, 125, 255);
+constexpr ImU32 kPlanCurrentColor = IM_COL32(255, 255, 255, 255);
+constexpr ImU32 kPlanPendingColor = IM_COL32(175, 180, 190, 255);
+
 // ---------------------------------------------------------------------------
-// Perception panel: the observation view's readout — the placed agents
-// (select / delete) and the latest step's observation log. Agents and
-// observations are session state and are never serialised; see
-// sim_session.hpp. The sight-lines themselves are drawn in the viewport.
+// Perception panel: the simulation view's readout — the placed agents
+// (select / delete / order), the latest turn's log, and the selected
+// agent's knowledge. Agents, orders and turns are session state and are
+// never serialised; see sim_session.hpp. The sight-lines themselves are
+// drawn in the viewport.
 // ---------------------------------------------------------------------------
+
+/// \brief An \c OrderResult as a short status-bar label (the core keeps no
+/// name table — the editor owns its presentation).
+const char *orderResultName(OrderResult result) {
+  switch (result) {
+    case OrderResult::kOk:
+      return "ok";
+    case OrderResult::kAlreadyTrue:
+      return "already true";
+    case OrderResult::kInvalidCharacter:
+      return "invalid character";
+    case OrderResult::kInvalidTarget:
+      return "invalid target room";
+    case OrderResult::kUnreachable:
+      return "unreachable (no route)";
+    case OrderResult::kRouteRejected:
+      return "route rejected";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+/// \brief A \c MovementInterruptReason as a short turn-log label.
+const char *movementInterruptReasonName(MovementInterruptReason reason) {
+  switch (reason) {
+    case MovementInterruptReason::kNoRoute:
+      return "no route";
+    case MovementInterruptReason::kPathInvalid:
+      return "path invalid";
+    case MovementInterruptReason::kCancelled:
+      return "cancelled";
+    case MovementInterruptReason::kSuperseded:
+      return "superseded";
+  }
+  return "unknown"; // Fail-closed.
+}
+
 void drawPerceptionPanel(AppState &state) {
   if (!state.compiled) {
     ImGui::TextDisabled("Compile a blueprint, then place agents\n"
-                        "(Place agent) and step perception to see\n"
-                        "who detects whom.");
+                        "(Place agent), order them around the map\n"
+                        "(Orders) and Step turn to run the sim.");
     return;
   }
 
   const auto &placements = state.session.placements();
   const auto &observations = state.session.observations();
+  // The same staleness discipline as the toolbar: stepping a stale world
+  // would show something that does not match the buffer being edited.
+  const bool canStep = !state.bufferDirty;
 
-  ImGui::Text("Step %d   ·   %zu agent(s)   ·   %zu observation(s)",
-              state.session.generation(), placements.size(),
-              observations.size());
+  ImGui::Text("Turn %d   ·   t=%lds   ·   %zu agent(s)   ·   %zu observation(s)",
+              state.session.turnCount(),
+              static_cast<long>(state.session.world()->now()
+                                    .time_since_epoch()
+                                    .count()),
+              placements.size(), observations.size());
 
   // Readable label maps, shared by the observation log and the knowledge
   // section. Observations and knowledge records carry EntityIds (R1: the
@@ -1081,14 +1153,245 @@ void drawPerceptionPanel(AppState &state) {
     }
     if (state.selectedAgent >= 0 &&
         state.selectedAgent < static_cast<int>(placements.size())) {
+      const AgentPlacement &sel =
+          placements[static_cast<std::size_t>(state.selectedAgent)];
+      // Spec vs. live: the spec is the spawn definition; the live readout is
+      // the character's current world state (turns move it). After a crossing
+      // the two differ — showing both is the point.
+      if (sel.spawned && sel.character.valid() &&
+          state.session.world() != nullptr) {
+        if (const CharacterState *cs =
+                findCharacter(*state.session.world(), sel.character)) {
+          const MovementState *ms =
+              findMovement(*state.session.world(), sel.character);
+          ImGui::TextDisabled("    live: (%.1f, %.1f) in %s · %s",
+                              cs->agent.position.x, cs->agent.position.y,
+                              roomNameOf(cs->agent.room),
+                              ms != nullptr &&
+                                          ms->status == MovementStatus::kMoving
+                                  ? "moving"
+                                  : "idle");
+        }
+      }
+      // The spec half of the readout: the spawn definition the spec carries
+      // (room via the report's mapping, position as authored).
+      {
+        const RoomId specRoom =
+            sel.bufferRoom < state.report().roomIds.size()
+                ? state.report().roomIds[sel.bufferRoom]
+                : invalidId<RoomId>();
+        ImGui::TextDisabled("    spec: (%.1f, %.1f) in %s", sel.position.x,
+                            sel.position.y,
+                            specRoom.valid() ? roomNameOf(specRoom) : "<room>");
+      }
       if (ImGui::Button("Delete selected agent")) {
         state.session.removeAgent(static_cast<std::size_t>(state.selectedAgent));
         state.selectedAgent = -1;
         // The destroy event is queued, not delivered: other agents' beliefs
-        // about it clear at the next resolve (the next step) — D1's
+        // about it clear at the next resolve (the next turn) — D1's
         // eventual-consistency semantics, visible right here.
         state.statusMessage =
-            "agent removed — knowledge of it clears on the next step";
+            "agent removed — knowledge of it clears on the next turn";
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Orders (selected agent) ---------------------------------------------
+  // SIM-015/SIM-016: issue player orders to the selected agent. MoveToRoom
+  // routes at issue time; the plan is consumed across turns (Step turn). The
+  // OrderResult lands in the status bar; OrderRejected joins the turn log —
+  // the rejection channel works through the bus, no special-casing.
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Orders (selected agent)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    const bool hasSelection =
+        state.selectedAgent >= 0 &&
+        state.selectedAgent < static_cast<int>(placements.size());
+    if (!hasSelection) {
+      ImGui::TextDisabled("(select an agent above)");
+    } else {
+      const std::size_t selIndex =
+          static_cast<std::size_t>(state.selectedAgent);
+      const AgentPlacement &sel = placements[selIndex];
+      const bool orderable = sel.spawned && sel.character.valid() &&
+                             state.session.world() != nullptr;
+      if (!orderable) {
+        ImGui::TextDisabled("(not placed%s — Apply & compile to place)",
+                            sel.error.empty() ? "" : sel.error.c_str());
+      } else if (!canStep) {
+        // Placed, but the buffer is ahead of the world — the door panel's
+        // staleness pattern, for orders (the agent is placed; the order is
+        // merely gated as stale).
+        ImGui::TextDisabled("Stale — Apply & compile to order");
+      } else {
+        // The destination label, shared by the combo preview and the items:
+        // the same <unnamed>/[INVALID] discipline as the room tree, so the
+        // closed preview never diverges from what the list says.
+        auto destinationLabel = [&state](std::size_t r, char *out,
+                                         std::size_t cap) {
+          const RoomEntry &room = state.buffer.rooms()[r];
+          std::snprintf(out, cap, "%s%s",
+                        room.name.empty() ? "<unnamed>" : room.name.c_str(),
+                        room.valid ? "" : "  [INVALID]");
+        };
+        const bool hasTarget =
+            state.orderTargetRoom >= 0 &&
+            state.orderTargetRoom < static_cast<int>(state.buffer.roomCount());
+        char preview[160] = "(pick a room)";
+        if (hasTarget) {
+          destinationLabel(static_cast<std::size_t>(state.orderTargetRoom),
+                           preview, sizeof(preview));
+        }
+        if (ImGui::BeginCombo("Destination", preview)) {
+          for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+            char label[160];
+            destinationLabel(r, label, sizeof(label));
+            const bool itemSelected =
+                static_cast<int>(r) == state.orderTargetRoom;
+            // Mark invalid rooms like the room tree does — an order to an
+            // invalid room fails closed (kInvalidTarget) and the label says
+            // why before the click.
+            if (ImGui::Selectable(label, itemSelected)) {
+              state.orderTargetRoom = static_cast<int>(r);
+            }
+            if (itemSelected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+        if (!hasTarget) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Move to room")) {
+          const RoomId room =
+              state.report().roomIds[static_cast<std::size_t>(
+                  state.orderTargetRoom)];
+          state.statusMessage = std::string("order: ") +
+                                orderResultName(state.session.issueOrder(
+                                    selIndex, MoveToRoom{room}));
+        }
+        if (!hasTarget) {
+          ImGui::EndDisabled();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Stay put")) {
+          state.statusMessage = std::string("order: ") +
+                                orderResultName(state.session.issueOrder(
+                                    selIndex, StayPut{}));
+        }
+        // The committed plan, broken down: the room chain, the current
+        // phase's progress, and the per-leg / per-crossing detail. The
+        // checkbox below draws the same plan as a route overlay in the
+        // viewport (plannedRoutePoints).
+        if (const MovementState *ms =
+                findMovement(*state.session.world(), sel.character)) {
+          if (ms->status == MovementStatus::kMoving) {
+            // Room chain: a → b → c.
+            std::string chain;
+            for (const RoomId room : ms->path) {
+              if (!chain.empty()) {
+                chain += " → ";
+              }
+              chain += roomNameOf(room);
+            }
+            ImGui::TextDisabled("plan: %s", chain.c_str());
+
+            // Current phase: which leg / crossing is being paid for, and
+            // how much is left in it. legs and crossings share indices:
+            // crossing i is the doorway hop after leg i.
+            const MovementLeg &leg = ms->legs[ms->legIndex];
+            std::string phaseText =
+                ms->phase == MovementPhase::kLeg
+                    ? std::string("walking")
+                    : "crossing into " + std::string(
+                                              roomNameOf(ms->crossings[ms->legIndex].to));
+            ImGui::TextDisabled("  leg %zu/%zu (%s) · %s · %.1f m left",
+                                ms->legIndex + 1, ms->legs.size(),
+                                roomNameOf(leg.room), phaseText.c_str(),
+                                static_cast<double>(ms->distanceRemaining));
+
+            // The full breakdown, in execution order: leg 0, crossing 0,
+            // leg 1, crossing 1, … — legs and crossings share indices
+            // (crossing i is the doorway hop after leg i), so one loop
+            // walks the plan in the order the character walks it. Entries
+            // are coloured by progress: complete (green), current (white),
+            // pending (light grey).
+            if (ImGui::TreeNodeEx("Plan details",
+                                  ImGuiTreeNodeFlags_DefaultOpen)) {
+              for (std::size_t i = 0; i < ms->legs.size(); ++i) {
+                const MovementLeg &l = ms->legs[i];
+                float legLength = 0.0f;
+                for (std::size_t w = 0; w + 1 < l.waypoints.size(); ++w) {
+                  legLength += length(l.waypoints[w + 1] - l.waypoints[w]);
+                }
+                // The leg's *walk* is complete once the plan has moved past
+                // it — including while its crossing is being paid (legIndex
+                // still names this leg, but the walk itself ended at its
+                // last waypoint). Exactly one entry is "current" at a time:
+                // the leg while kLeg, its crossing while kCrossing.
+                const bool legDone =
+                    ms->legIndex > i ||
+                    (ms->legIndex == i &&
+                     ms->phase == MovementPhase::kCrossing);
+                const bool legCurrent =
+                    ms->legIndex == i && ms->phase == MovementPhase::kLeg;
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                                      legDone
+                                          ? kPlanDoneColor
+                                          : legCurrent ? kPlanCurrentColor
+                                                       : kPlanPendingColor);
+                ImGui::BulletText("leg %zu: %s · %.2f m · %zu waypoint(s)%s",
+                                  i + 1, roomNameOf(l.room),
+                                  static_cast<double>(legLength),
+                                  l.waypoints.size(),
+                                  legCurrent ? "  ← current" : "");
+                ImGui::PopStyleColor();
+                if (i < ms->crossings.size()) {
+                  const DoorCrossing &c = ms->crossings[i];
+                  const DoorRuntime *door =
+                      state.env().doorByIndex(c.doorIndex);
+                  char doorDesc[96] = "";
+                  if (door != nullptr) {
+                    std::snprintf(doorDesc, sizeof(doorDesc),
+                                  " (t=%.2f, w=%.2f)", door->t, door->width);
+                  }
+                  // The crossing is complete once the plan has moved past
+                  // it (the next leg exists); it is current while it is
+                  // being paid.
+                  const bool crossDone = ms->legIndex > i;
+                  const bool crossCurrent =
+                      ms->legIndex == i &&
+                      ms->phase == MovementPhase::kCrossing;
+                  ImGui::PushStyleColor(ImGuiCol_Text,
+                                        crossDone
+                                            ? kPlanDoneColor
+                                            : crossCurrent ? kPlanCurrentColor
+                                                           : kPlanPendingColor);
+                  ImGui::BulletText("crossing %zu: door #%zu%s → %s%s",
+                                    i + 1, c.doorIndex, doorDesc,
+                                    roomNameOf(c.to),
+                                    crossCurrent ? "  ← current" : "");
+                  ImGui::PopStyleColor();
+                }
+              }
+              // The arrival is the plan's last entry: pending until the
+              // plan completes — and a completed plan replaces the
+              // breakdown with "plan: idle".
+              ImGui::PushStyleColor(ImGuiCol_Text, kPlanPendingColor);
+              ImGui::BulletText("arrival: (%.1f, %.1f) in %s", ms->arrivalPoint.x,
+                                ms->arrivalPoint.y, roomNameOf(ms->destination));
+              ImGui::PopStyleColor();
+              ImGui::TreePop();
+            }
+
+            // Viewport toggle: draw the plan as a route overlay.
+            ImGui::Checkbox("Show plan in viewport", &state.showPlanPath);
+          } else {
+            ImGui::TextDisabled("plan: idle");
+          }
+        }
       }
     }
     ImGui::TreePop();
@@ -1096,9 +1399,9 @@ void drawPerceptionPanel(AppState &state) {
 
   // --- Knowledge (selected agent) ------------------------------------------
   // SIM-014: the selected agent's KnowledgeBase, read live from the world
-  // (findKnowledge is a query, so a step's beliefs appear as soon as they
-  // land). The session freezes simulation time (perception consumes none),
-  // so ages read 0 s and entries are fresh until the session grows a clock.
+  // (findKnowledge is a query, so a turn's beliefs appear as soon as they
+  // land). Turns advance simulation time (SIM-016), so ages and staleness
+  // below are the honest ones — a belief ages exactly as fast as the sim.
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Knowledge (selected agent)",
                         ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1131,7 +1434,7 @@ void drawPerceptionPanel(AppState &state) {
               kb->known.size() == 1u ? "y" : "ies", kb->knownRooms.size(),
               kb->observations.size());
           if (kb->known.empty() && kb->observations.empty()) {
-            ImGui::TextDisabled("(nothing yet — Step perception)");
+            ImGui::TextDisabled("(nothing yet — Step turn)");
           }
           const SimTimePoint now = state.session.world()->now();
           // Belief index: one row per known entity (ascending token order —
@@ -1194,10 +1497,10 @@ void drawPerceptionPanel(AppState &state) {
 
   // --- Observation log ----------------------------------------------------
   ImGui::Separator();
-  if (ImGui::TreeNodeEx("Observations (last step)",
+  if (ImGui::TreeNodeEx("Observations (last turn)",
                         ImGuiTreeNodeFlags_DefaultOpen)) {
     if (observations.empty()) {
-      ImGui::TextDisabled("(none — Step perception)");
+      ImGui::TextDisabled("(none — Step turn)");
     } else {
       for (const Observation &o : observations) {
         const auto lab = labelById.find(o.observer);
@@ -1209,6 +1512,60 @@ void drawPerceptionPanel(AppState &state) {
         ImGui::BulletText("%s sees %s   ·   %s   ·   %s", observerLabel,
                           observedLabel, observationKindName(o.reason),
                           roomNameOf(o.room));
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Turn log (last turn) --------------------------------------------------
+  // The events that make a turn readable (SIM-015/016 integration): arrivals,
+  // interruptions, room entries and order rejections, formatted here from the
+  // typed payloads (the library stores them by value; presentation lives in
+  // the shell). Capped for readability — the editor is not a replay recorder.
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Turn log (last turn)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    const auto &log = state.session.turnLog();
+    if (log.empty()) {
+      ImGui::TextDisabled("(none — Step turn)");
+    } else {
+      auto labelOf = [&labelById](EntityId id) -> const char * {
+        const auto it = labelById.find(id);
+        return it != labelById.end() ? it->second.c_str() : "<agent>";
+      };
+      constexpr std::size_t kLogShown = 16;
+      const std::size_t total = log.size();
+      const std::size_t shown = std::min(total, kLogShown);
+      if (total > shown) {
+        ImGui::TextDisabled("… %zu earlier event(s)", total - shown);
+      }
+      for (std::size_t n = total - shown; n < total; ++n) {
+        const TurnEventCollector::Entry &entry = log[n];
+        // Fail-closed format chain over the four collected types.
+        std::string text;
+        if (const MovementCompleted *e =
+                std::get_if<MovementCompleted>(&entry.event)) {
+          text = std::string(labelOf(e->character)) + " arrived in " +
+                 roomNameOf(e->destination);
+        } else if (const MovementInterrupted *e =
+                       std::get_if<MovementInterrupted>(&entry.event)) {
+          text = std::string(labelOf(e->character)) + " interrupted (" +
+                 movementInterruptReasonName(e->reason) + ")";
+        } else if (const CharacterEnteredRoom *e =
+                       std::get_if<CharacterEnteredRoom>(&entry.event)) {
+          text = std::string(labelOf(e->character)) + " entered " +
+                 roomNameOf(e->room);
+        } else if (const OrderRejected *e =
+                       std::get_if<OrderRejected>(&entry.event)) {
+          text = std::string(labelOf(e->character)) +
+                 " order rejected: " + orderResultName(e->reason);
+        } else {
+          text = "<event>";
+        }
+        ImGui::BulletText("t=%lds   %s",
+                          static_cast<long>(entry.when.time_since_epoch()
+                                                .count()),
+                          text.c_str());
       }
     }
     ImGui::TreePop();
@@ -1384,7 +1741,8 @@ int runApp(const std::string &loadPath) {
     drawPathsPanel(state);
     ImGui::End();
 
-    // Perception panel: agent list + observation log (observation view).
+    // Perception panel: agent list + orders + observation and turn logs +
+    // knowledge (simulation view).
     ImGui::Begin(kWindowPerception);
     drawPerceptionPanel(state);
     ImGui::End();

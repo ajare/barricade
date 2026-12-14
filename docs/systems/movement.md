@@ -195,7 +195,9 @@ is geometry, not speed, and stays a constant.
 - Tests: `tests/test_movement.cpp` (tag `[movement]`),
   `tests/test_navigation.cpp` (tag `[navigation]` — the edge-overload and
   door-index amendments)
-- Related: [navigation.md](navigation.md) (the routes movement consumes),
+- Related: [turn-resolution.md](turn-resolution.md) (the canonical turn
+  order this system runs first in — SIM-016),
+  [navigation.md](navigation.md) (the routes movement consumes),
   [doors.md](doors.md) (the door layer crossings resolve against),
   [characters.md](characters.md) (the position invariant movement writes
   through), [rooms.md](rooms.md) (the interiors legs are validated

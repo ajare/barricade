@@ -88,3 +88,13 @@ last-known positions and known rooms. Knowledge is per-agent belief, never
 authoritative truth; every entry carries the time of the observation that
 produced it and can become stale.
 _Avoid_: memory, intel, awareness
+
+### Time
+
+**Turn**:
+One fixed simulation step: the unit in which time advances uniformly
+and all agents act against the same consistent snapshot. A turn is the
+observation and consistency boundary, not the action boundary — orders
+are consumed over turns as distance budgets, never executed turn by
+turn.
+_Avoid_: tick, frame, round

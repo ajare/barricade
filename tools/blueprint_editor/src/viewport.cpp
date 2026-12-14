@@ -8,6 +8,8 @@
 #include "barricade_editor/app.hpp"
 
 #include "barricade/core/geometry.hpp"
+#include "barricade/world/character.hpp"
+#include "barricade/world/movement.hpp"
 #include "barricade_editor/editor_geometry.hpp"
 
 #include "imgui.h"
@@ -65,6 +67,10 @@ constexpr ImU32 kSightLineColor =
     IM_COL32(250, 220, 90, 210); ///< One observation's sight-line.
 constexpr ImU32 kRangeCircleColor =
     IM_COL32(120, 220, 130, 90); ///< Selected agent's perception range.
+constexpr ImU32 kPlanPathColor =
+    IM_COL32(225, 130, 210, 220); ///< Selected agent's plan route.
+constexpr ImU32 kPlanArrivalColor =
+    IM_COL32(225, 130, 210, 255); ///< Plan's arrival-point marker.
 
 /// \brief Door marker colour by runtime status (proposal §5).
 ImU32 doorStatusColor(DoorStatus status) {
@@ -325,17 +331,33 @@ void renderViewportPanel(AppState &state) {
     return found;
   };
 
+  // --- Live agent position ---------------------------------------------------
+  // An agent's current world position when it is spawned (turns move it),
+  // its spec position otherwise. Drawing and picking both use this, so a
+  // walking agent is drawn — and picked — where it actually is. The spec
+  // remains the spawn definition (see sim_session.hpp).
+  auto livePositionOf = [&](const AgentPlacement &pl) -> Vec2 {
+    if (pl.spawned && pl.character.valid() &&
+        state.session.world() != nullptr) {
+      if (const CharacterState *cs =
+              findCharacter(*state.session.world(), pl.character)) {
+        return cs->agent.position;
+      }
+    }
+    return pl.position;
+  };
+
   // --- Agent lookup (screen-space radius) ---------------------------------
   // The nearest placed agent within the grab radius, for click-to-select.
   // All placements are candidates (including flagged / unspawned ones, so
-  // they can still be selected and deleted); an agent is drawn at its spec
-  // position, which is where it is picked.
+  // they can still be selected and deleted); an agent is picked at its live
+  // position — the same place it is drawn.
   auto agentAt = [&](const ImVec2 &p, int &agentOut) {
     bool found = false;
     float best = kAgentSnapPx;
     const auto &placements = state.session.placements();
     for (std::size_t i = 0; i < placements.size(); ++i) {
-      const ImVec2 s = worldToScreen(placements[i].position);
+      const ImVec2 s = worldToScreen(livePositionOf(placements[i]));
       const float d = std::hypot(s.x - p.x, s.y - p.y);
       if (d < best) {
         best = d;
@@ -969,20 +991,21 @@ void renderViewportPanel(AppState &state) {
 
   // --- Observation view: agents + perception ------------------------------
   // Placed agents (both views), the selected agent's perception-range
-  // circle, and the latest step's sight-lines. Agents are transient session
+  // circle, and the latest turn's sight-lines. Agents are transient session
   // state and the sight-lines show only what perception actually detected
-  // (successful observations); see sim_session.hpp.
+  // (successful observations); agents are drawn at their live positions, so
+  // turns move them through the map; see sim_session.hpp.
   {
     const auto &placements = state.session.placements();
     const auto &observations = state.session.observations();
 
-    // Map each spawned agent's EntityId to its position so an observation's
-    // observer/observed (EntityIds — R1 keeps the record shape
+    // Map each spawned agent's EntityId to its live position so an
+    // observation's observer/observed (EntityIds — R1 keeps the record shape
     // threat-agnostic) can be resolved back to drawable endpoints.
     std::map<EntityId, Vec2> positionById;
     for (const AgentPlacement &pl : placements) {
       if (pl.spawned && pl.character.valid()) {
-        positionById[static_cast<EntityId>(pl.character)] = pl.position;
+        positionById[static_cast<EntityId>(pl.character)] = livePositionOf(pl);
       }
     }
 
@@ -999,23 +1022,51 @@ void renderViewportPanel(AppState &state) {
 
     // Selected agent's perception-range circle: an honest radius from
     // kPerceptionRange, so the range rule is legible on real geometry.
+    // Centred on the agent's live position (it walks with the circle).
     if (state.selectedAgent >= 0 &&
         state.selectedAgent < static_cast<int>(placements.size())) {
       const AgentPlacement &sel =
           placements[static_cast<std::size_t>(state.selectedAgent)];
       if (sel.spawned) {
-        dl->AddCircle(worldToScreen(sel.position), kPerceptionRange * cam.zoom,
-                      kRangeCircleColor, 48, 1.5f);
+        dl->AddCircle(worldToScreen(livePositionOf(sel)),
+                      kPerceptionRange * cam.zoom, kRangeCircleColor, 48, 1.5f);
+      }
+    }
+
+    // Selected agent's plan route (the Orders section's "Show plan in
+    // viewport" toggle): the full committed plan as a polyline — every leg,
+    // bridged through the doors, ending at the arrival point. The panel
+    // carries the precise progress; this is the "where does the plan go"
+    // overlay. Drawn in both views, like the agents and sight-lines.
+    if (state.showPlanPath && state.selectedAgent >= 0 &&
+        state.selectedAgent < static_cast<int>(placements.size()) &&
+        state.session.world() != nullptr) {
+      const AgentPlacement &sel =
+          placements[static_cast<std::size_t>(state.selectedAgent)];
+      if (sel.spawned && sel.character.valid()) {
+        if (const MovementState *ms =
+                findMovement(*state.session.world(), sel.character)) {
+          if (ms->status == MovementStatus::kMoving) {
+            const std::vector<Vec2> route = plannedRoutePoints(*ms);
+            for (std::size_t i = 0; i + 1 < route.size(); ++i) {
+              dl->AddLine(worldToScreen(route[i]), worldToScreen(route[i + 1]),
+                          kPlanPathColor, 2.0f);
+            }
+            dl->AddCircleFilled(worldToScreen(ms->arrivalPoint), 4.0f,
+                                kPlanArrivalColor);
+          }
+        }
       }
     }
 
     // Agent dots + labels (topmost). Spawned agents are green (white when
     // selected); a flagged (unspawned) agent is red so it reads as "needs
-    // attention" rather than simply missing.
+    // attention" rather than simply missing. Drawn at the live position:
+    // turns move the dot through doors and rooms.
     for (std::size_t i = 0; i < placements.size(); ++i) {
       const AgentPlacement &pl = placements[i];
       const bool selected = static_cast<int>(i) == state.selectedAgent;
-      const ImVec2 s = worldToScreen(pl.position);
+      const ImVec2 s = worldToScreen(livePositionOf(pl));
       const ImU32 color =
           pl.spawned ? (selected ? kAgentColorSelected : kAgentColor)
                      : kAgentUnspawnedColor;

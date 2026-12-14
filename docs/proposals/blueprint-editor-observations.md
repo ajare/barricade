@@ -40,7 +40,10 @@ may depend on the editor. (SIM-013 already ships everything needed:
 - **No movement, no playback loop.** Perception consumes no simulation time,
   so a manual **"Step perception"** button is sufficient; there is no
   scheduler, no ticking, no agents walking. (Movement integration is a
-  later, larger step.)
+  later, larger step — *resolved*: it shipped as turns + orders, see
+  [blueprint-editor-turns-and-orders.md](blueprint-editor-turns-and-orders.md);
+  the UI's stepping unit is now "Step turn", and `stepPerception` remains
+  only as a time-less library probe.)
 - **No threats, no per-definition senses.** All placed agents are characters
   sharing one definition with the `kSameRoom` capability. Threat placement
   and definition-authored senses arrive with SIM-039/040.

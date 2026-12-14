@@ -56,6 +56,7 @@ add_library(barricade_core STATIC
   src/world/orders.cpp
   src/world/perception.cpp
   src/world/room.cpp
+  src/world/simulation.cpp
   src/world/world_state.cpp
   src/world/scheduler.cpp
   src/world/event_bus.cpp

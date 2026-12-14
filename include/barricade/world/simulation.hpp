@@ -1,0 +1,124 @@
+#pragma once
+
+/// \file
+/// \brief Turn and time resolution: the canonical simulation update
+/// sequence (SIM-016).
+///
+/// \par What this is
+/// The turn model's public surface: one function, \c
+/// installSimulationSystems, which registers the simulation's systems in
+/// their canonical order. A **turn** is one fixed simulation step (one
+/// successful \c Scheduler::step()): the unit in which time advances
+/// uniformly and every agent acts against the same consistent snapshot
+/// (CONTEXT.md, *Turn*). The module is a registration seam, not a state
+/// holder and not a new system: it changes nothing about how movement,
+/// perception or knowledge behave — it defines, in one documented and
+/// executable place, *in what order they run each turn* and *why that
+/// order is fair*.
+///
+/// \par The canonical order
+/// Phase 4 of the step lifecycle (system update) runs, in this order:
+/// 1. \c updateMovement (SIM-012) — every moving agent consumes its
+///    movement budget for the turn; positions, door crossings and
+///    arrivals are final for the turn when it returns.
+/// 2. \c updatePerception (SIM-013) — every observer samples the
+///    post-movement world and publishes \c ObservationMade events.
+/// 3. \c updateKnowledge (SIM-014) — fully-stale belief entries are
+///    pruned.
+/// Belief *installation* is not a system: it is the \c installKnowledge
+/// bus handler, delivered in phase 5 (event resolution) — after every
+/// perception run of the turn has finished. Phase 1 (snapshot
+/// preparation) stays the no-op extension point SIM-004 reserved for
+/// SIM-065 (replay); this ticket adds no snapshot machinery.
+///
+/// \par Why this order is the fairness mechanism
+/// The ticket requires that one character's update order grant no other
+/// character unfair access to newly generated information. The guarantee
+/// is structural, in five points:
+/// 1. **Movement completes before any observation is sampled** — every
+///    observer of a turn samples the same final world state; nobody
+///    observes a half-updated turn.
+/// 2. **Perception is read-only** — it never mutates world or agent
+///    state, so observers cannot influence each other's detections
+///    within a turn, and the ascending-token processing order is a
+///    determinism rule, not a fairness lever.
+/// 3. **Belief installation is deferred to phase 5** — an agent's
+///    knowledge of an observation exists only after every perception run
+///    finished; no agent's beliefs can feed another agent's perception
+///    in the same turn (and perception never reads \c KnowledgeBase
+///    anyway — the non-omniscience boundary enforces it twice over).
+/// 4. **Token order everywhere** — systems process entities in ascending
+///    token order (the SIM-012 rule), so "processing order" is canonical
+///    and reproducible, never create/destroy-dependent.
+/// 5. **No cross-agent state reads in movement** — a character's movement
+///    reads its own plan, its leg's geometry and door state, never
+///    another character; and a crossing always restores the door to the
+///    state it found it, so no mid-turn door state leaks an advantage.
+///
+/// \par Orders across turns
+/// An order is **not** decomposed into turns. At issue time it becomes a
+/// distance-budget plan (SIM-012's legs and crossings, committed once by
+/// \c startMovement) consumed against a per-turn movement budget (\c
+/// kDefaultMovementSpeed × step size) over successive turns: a doorway
+/// crossing costs a fixed 2 × \c kDoorwayClearance metres, legs cost what
+/// their geometry costs, and door count sets the floor while path length
+/// sets the duration. Per-turn work for a moving agent is O(1) regardless
+/// of route length — the lone exception being a reactive re-plan,
+/// triggered only by that agent's own infeasible leg or blocked crossing.
+/// The worked example lives in docs/systems/turn-resolution.md.
+///
+/// \par The setup recipe
+/// The installer is scheduler-only by design: \c installKnowledge is a
+/// world-level bus subscription with its own precondition (once per
+/// world, before the first resolve), so the documented recipe is:
+/// \code
+/// WorldState world(seed);              // seeded world
+/// installKnowledge(world);             // once per world, before first resolve
+/// Scheduler scheduler;                 // fixed step, default 1 s
+/// installSimulationSystems(scheduler); // the canonical order
+/// // ... author rooms, spawn characters, issue orders ...
+/// scheduler.step(world);               // the canonical turn
+/// \endcode
+///
+/// \par Determinism
+/// Nothing new is introduced: the canonical order is fixed, all three
+/// systems are already deterministic (ascending token order, fixed-order
+/// float arithmetic, no randomness), and the phase semantics are
+/// SIM-004's. The same setup and the same input sequence yield
+/// bit-identical positions, beliefs and event streams.
+///
+/// \par Scope boundaries
+/// Install once per scheduler: double-installing duplicates systems (the
+/// \c addSystem posture — the list is not a set), and \c updatePerception
+/// run twice per turn would publish twice. No variable time slices, no
+/// agent initiative, no per-turn action scripting (the M1 turn model is
+/// fixed-step and uniform). M2 decision systems (SIM-021+) will join the
+/// list; the one-turn belief lag their phase-4 placement implies for
+/// SIM-028 is recorded in docs/proposals/sim-016-turn-and-time-resolution.md
+/// §5.1. See docs/systems/turn-resolution.md.
+
+namespace barricade {
+
+class Scheduler; ///< The installer below takes it by reference only.
+
+/// \brief Register the canonical simulation systems, in canonical order.
+///
+/// Calls \c Scheduler::addSystem for \c updateMovement, \c updatePerception
+/// and \c updateKnowledge, in that order — which, by SIM-004's
+/// registration-order semantics, *is* the canonical order: movement
+/// completes before any observation is sampled, perception samples the
+/// final world, and the knowledge prune runs before the turn's events
+/// resolve (phase 5), where \c installKnowledge's handler installs fresh
+/// beliefs. See the file-level documentation for the fairness argument.
+///
+/// The function registers systems and nothing else: it does not call \c
+/// installKnowledge (a world-level concern with its own precondition),
+/// does not schedule tasks, does not touch time and registers no other
+/// work. Call it **once per scheduler**; double-installing duplicates the
+/// systems (the \c addSystem posture — caller discipline, documented,
+/// not policed).
+///
+/// Does not throw and has no failure mode: registration cannot fail.
+void installSimulationSystems(Scheduler &scheduler);
+
+} // namespace barricade

@@ -27,6 +27,22 @@ void ObservationCollector::subscribe(EventBus &bus) {
 }
 
 // ---------------------------------------------------------------------------
+// TurnEventCollector
+// ---------------------------------------------------------------------------
+
+void TurnEventCollector::subscribe(EventBus &bus) {
+  // The four turn-relevant catalogue types (SIM-015/016 integration): the
+  // events that make a turn readable. Same lifetime rule as
+  // ObservationCollector::subscribe (handlers capture `this`; the collector
+  // outlives the bus by SimSession's declaration order). The payloads are
+  // stored by value — the shell formats them with its label maps.
+  subscribeTo<MovementCompleted>(bus);
+  subscribeTo<MovementInterrupted>(bus);
+  subscribeTo<CharacterEnteredRoom>(bus);
+  subscribeTo<OrderRejected>(bus);
+}
+
+// ---------------------------------------------------------------------------
 // SimSession
 // ---------------------------------------------------------------------------
 
@@ -37,7 +53,9 @@ void SimSession::apply(const EditBuffer &buffer) {
 
   // A fresh world per compile: WorldState is non-movable and Blueprint only
   // grows, so the session rebuilds rather than mutates. The default seed is
-  // fine — perception and spawn consume no randomness.
+  // fine — perception, spawn, movement, knowledge and orders consume no
+  // randomness, so runs are deterministic regardless of the seed (the
+  // SIM-016 reproducibility criterion holds editor-side).
   world_ = std::make_unique<WorldState>();
 
   // Replay the report's blueprint into the world's blueprint. Rooms are
@@ -76,10 +94,13 @@ void SimSession::apply(const EditBuffer &buffer) {
     observerDef_ = defId;
   }
 
-  // Subscribe the collector to the fresh bus and reset the per-step state.
+  // Subscribe the collectors to the fresh bus and reset the per-step state.
   collector_.subscribe(world_->events());
   collector_.clear();
   generation_ = 0;
+  turnLog_.subscribe(world_->events());
+  turnLog_.clear();
+  turnCount_ = 0;
 
   // Install the knowledge subscriber (SIM-014) on the fresh bus, before the
   // first resolve: every step's observations then become the observing
@@ -88,17 +109,29 @@ void SimSession::apply(const EditBuffer &buffer) {
   // systems (agents never subscribe individually).
   installKnowledge(*world_);
 
+  // A fresh scheduler per world, with the canonical systems installed
+  // (SIM-016's setup recipe): the scheduler is rebuilt here rather than kept
+  // across applies because installSimulationSystems *registers* systems —
+  // re-registering on a kept scheduler would double-run them (the system list
+  // is not a set). The systems themselves are stateless free functions, so a
+  // fresh scheduler steps the fresh world identically.
+  scheduler_ = std::make_unique<Scheduler>();
+  installSimulationSystems(*scheduler_);
+
   // Re-apply the transient placements against the fresh world.
   reapplyPlacements();
 }
 
 void SimSession::reset() noexcept {
   world_.reset();
+  scheduler_.reset();
   placements_.clear();
   report_ = RebuildReport{};
   observerDef_ = invalidId<AgentDefinitionId>();
   generation_ = 0;
+  turnCount_ = 0;
   collector_.clear();
+  turnLog_.clear();
 }
 
 void SimSession::reapplyPlacements() {
@@ -207,6 +240,70 @@ void SimSession::stepPerception() {
   // per D1); anything no one subscribes to evaporates.
   world_->events().resolve(*world_);
   ++generation_;
+}
+
+void SimSession::stepTurn() {
+  if (world_ == nullptr) {
+    return;
+  }
+  // Clear first so the collectors hold exactly this turn's deliveries: the
+  // turn's events are resolved inside step() (phase 5) and land here during
+  // the call.
+  collector_.clear();
+  turnLog_.clear();
+  // One canonical turn (SIM-016): movement → perception → knowledge systems,
+  // then event resolution. Simulation time advances by one scheduler step,
+  // so movement budgets, belief ages and staleness all behave as in the core
+  // simulation. step() can only fail on time-advance overflow — practically
+  // unreachable with the default 1 s step — so the counter tracks calls and
+  // the collectors stay cleared regardless; no guarded-increment semantics
+  // are worth the branch for an unreachable failure.
+  scheduler_->step(*world_);
+  ++turnCount_;
+}
+
+OrderResult SimSession::issueOrder(std::size_t placementIndex,
+                                   const PlayerOrder &order) {
+  if (world_ == nullptr || placementIndex >= placements_.size()) {
+    return OrderResult::kInvalidCharacter;
+  }
+  const AgentPlacement &placement = placements_[placementIndex];
+  if (!placement.spawned || !placement.character.valid()) {
+    // The spec has no live character in this world (flagged re-spawn): the
+    // honest closest outcome is the invalid-character rejection, without
+    // world contact.
+    return OrderResult::kInvalidCharacter;
+  }
+  return interpretOrder(*world_, placement.character, order);
+}
+
+// ---------------------------------------------------------------------------
+// plannedRoutePoints
+// ---------------------------------------------------------------------------
+
+std::vector<Vec2> plannedRoutePoints(const MovementState &movement) {
+  std::vector<Vec2> points;
+  if (movement.status != MovementStatus::kMoving || movement.legs.empty()) {
+    return points; // Idle (or nothing committed): nothing to draw.
+  }
+  for (std::size_t i = 0; i < movement.legs.size(); ++i) {
+    const std::vector<Vec2> &waypoints = movement.legs[i].waypoints;
+    if (waypoints.empty()) {
+      continue; // Defensive: legs guarantee ≥ 2 waypoints.
+    }
+    // Bridge the doorway hop: the crossing carries no waypoints, so the
+    // polyline runs straight from this point to the next leg's start (the
+    // hop is through the door; the bridge is the honest drawing of it).
+    // Consecutive legs never share a point (different rooms), so the first
+    // leg's start is simply the polyline's start.
+    points.insert(points.end(), waypoints.begin(), waypoints.end());
+  }
+  // The final hop: the last crossing lands the character at the arrival
+  // point, strictly inside the destination room.
+  if (points.empty() || points.back() != movement.arrivalPoint) {
+    points.push_back(movement.arrivalPoint);
+  }
+  return points;
 }
 
 } // namespace editor

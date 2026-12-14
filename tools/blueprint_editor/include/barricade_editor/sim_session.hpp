@@ -2,7 +2,7 @@
 
 /// \file
 /// \brief The simulation session: the editor's window onto a running world
-/// (observation view — transient agents + perception).
+/// (observation view — transient agents, canonical turns, movement orders).
 ///
 /// \par What this is
 /// The blueprint editor used to own a standalone \c Environment: author a
@@ -11,6 +11,15 @@
 /// spawn agents into and step the perception system against. \c SimSession is
 /// that owner. It is the editor's single runtime counterpart to the
 /// \c EditBuffer (the document counterpart).
+///
+/// Since SIM-015/SIM-016 the session is more than an observation view: it
+/// owns a \c Scheduler and runs **canonical turns** (\c stepTurn — the
+/// movement → perception → knowledge order \c installSimulationSystems
+/// registers, SIM-016), and it issues **movement orders** to placed agents
+/// (\c issueOrder → \c interpretOrder, SIM-015). Placed agents can walk
+/// routes through doors while perception tracks them and knowledge updates —
+/// the observation view became a simulation window. The time-less
+/// \c stepPerception probe remains for library consumers.
 ///
 /// \par The session lifecycle
 /// One \c Apply & compile builds a **fresh** \c WorldState from the buffer
@@ -44,8 +53,26 @@
 /// also turns the observations into the observing agents' durable
 /// \c KnowledgeBase (SIM-014), which the observation view inspects per
 /// selected agent. Perception consumes no simulation time, so a manual step
-/// is the natural unit; each step replaces the displayed observation set and
-/// bumps a generation counter.
+/// is the natural unit for the time-less probe; each step replaces the
+/// displayed observation set and bumps the generation counter.
+///
+/// \par Turns
+/// \c stepTurn runs one **canonical turn** (SIM-016): \c Scheduler::step()
+/// over the session's scheduler — movement, perception and the knowledge
+/// prune in the canonical order, then event resolution. The scheduler is
+/// rebuilt on every apply (fresh per world, like everything else here), with
+/// \c installSimulationSystems registering the canonical systems. A turn
+/// advances simulation time by one step and replaces the displayed
+/// observation set and turn log; \c turnCount counts turns since the last
+/// apply.
+///
+/// \par Orders
+/// \c issueOrder maps a placement index to the live character and calls
+/// \c interpretOrder (SIM-015): the \c OrderResult goes to the caller (the
+/// status bar), and an \c OrderRejected report reaches the \c
+/// TurnEventCollector through the bus at the next resolution — the
+/// session adds no special channel. Unspawned placements and out-of-range
+/// indices answer \c OrderResult::kInvalidCharacter without world contact.
 ///
 /// No imgui, no GL: pure logic over \c editor_lib and the core API, so the
 /// \c `[editor]` suite covers it without a display (the thin-shell rule).
@@ -61,7 +88,11 @@
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
+#include "barricade/world/movement.hpp"
+#include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/scheduler.hpp"
+#include "barricade/world/simulation.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <cstddef>
@@ -121,10 +152,74 @@ class ObservationCollector {
   std::vector<Observation> observations_;
 };
 
+/// \brief Per-turn event sink: collects the events that make a turn
+/// readable (SIM-015/016 integration).
+///
+/// Subscribes handlers for the four turn-relevant catalogue types —
+/// \c MovementCompleted, \c MovementInterrupted, \c CharacterEnteredRoom
+/// and \c OrderRejected — appending each delivered payload by value (the
+/// \c EventRecorder pattern). The session clears it per turn and reads it
+/// for display; the shell formats the entries with its label maps, so the
+/// library never formats UI text. Like \c ObservationCollector the handler
+/// captures \c this: **non-copyable and non-movable**, and it must outlive
+/// the bus it is subscribed to.
+class TurnEventCollector {
+ public:
+  TurnEventCollector() = default;
+  TurnEventCollector(const TurnEventCollector &) = delete;
+  TurnEventCollector &operator=(const TurnEventCollector &) = delete;
+  TurnEventCollector(TurnEventCollector &&) = delete;
+  TurnEventCollector &operator=(TurnEventCollector &&) = delete;
+
+  /// One delivered event: when it was delivered and what it was.
+  struct Entry {
+    SimTimePoint when; ///< \c world.now() at delivery (the turn's time).
+    AnyEvent event;    ///< Payload snapshot (by value, as the bus stores it).
+  };
+
+  /// \brief Subscribe to the four turn-relevant types on \c bus.
+  ///
+  /// Call once per world, before the first resolve: from now on, every
+  /// delivered \c MovementCompleted, \c MovementInterrupted,
+  /// \c CharacterEnteredRoom or \c OrderRejected is appended to
+  /// \c entries(). Subscribing twice appends twice (the bus does not
+  /// deduplicate), so the session subscribes exactly once per world.
+  void subscribe(EventBus &bus);
+
+  /// \brief Drop the collected entries (per turn; subscriptions stay).
+  void clear() noexcept { entries_.clear(); }
+
+  /// \brief The entries collected since the last \c clear.
+  const std::vector<Entry> &entries() const noexcept { return entries_; }
+
+ private:
+  /// One typed subscriber: appends the delivery with its timestamp.
+  template <typename T> void subscribeTo(EventBus &bus) {
+    bus.subscribe<T>([this](const T &event, WorldState &world) {
+      entries_.push_back(Entry{world.now(), AnyEvent{event}});
+    });
+  }
+
+  std::vector<Entry> entries_;
+};
+
+/// \brief The planned movement route as a drawable polyline.
+///
+/// The viewport's route overlay for a moving agent's committed plan: every
+/// leg's waypoints in order, consecutive legs bridged by a straight segment
+/// (a \c DoorCrossing carries no waypoints of its own — the hop is through
+/// the door, and the bridge is the honest drawing of it), ending at the
+/// arrival point. Pure assembly over public movement state — no geometry is
+/// invented beyond the straight bridges.
+///
+/// Empty when the movement is idle or has no legs (nothing to draw).
+std::vector<Vec2> plannedRoutePoints(const MovementState &movement);
+
 /// \brief The editor's simulation session: a \c WorldState the editor owns.
 ///
-/// Non-copyable and non-movable: it owns a \c WorldState (itself non-movable)
-/// and an \c ObservationCollector whose bus handler captures \c this.
+/// Non-copyable and non-movable: it owns a \c WorldState (itself non-movable),
+/// a per-apply \c Scheduler, and two collectors (\c ObservationCollector,
+/// \c TurnEventCollector) whose bus handlers capture \c this.
 class SimSession {
  public:
   SimSession() = default;
@@ -139,8 +234,12 @@ class SimSession {
   /// rebuildBlueprint), replay the fresh blueprint into the new world's
   /// blueprint (rooms in ascending id order, so the world re-issues the same
   /// \c RoomIds and \c report().roomIds stays valid), compile the world's
-  /// environment, add the shared observer definition, subscribe the collector
-  /// to the fresh bus, and re-apply the transient placements.
+  /// environment, add the shared observer definition, subscribe the
+  /// collectors to the fresh bus, install the canonical systems on a fresh
+  /// per-apply \c Scheduler (SIM-016's setup recipe, beside \c
+  /// installKnowledge), and re-apply the transient placements. Turns, turn
+  /// count and per-turn state reset with the world: a re-compile is a fresh
+  /// run, and every agent is back at its spec position, idle.
   void apply(const EditBuffer &buffer);
 
   /// \brief Discard the world and the placements (New / Load).
@@ -192,7 +291,7 @@ class SimSession {
   /// next \c apply.
   void onRoomRemoved(std::size_t removedRoomIndex);
 
-  // --- Perception ---------------------------------------------------------
+  // --- Perception (time-less probe) ------------------------------------------
 
   /// \brief Run one perception step: \c updatePerception + resolve + collect.
   ///
@@ -200,16 +299,66 @@ class SimSession {
   /// the real system, resolves the bus so \c ObservationMade reaches the
   /// collector, and bumps the generation. Perception consumes no time, so
   /// repeated steps re-emit the same observations (SIM-013 D4); each step
-  /// replaces the displayed set.
+  /// replaces the displayed set. This is the **time-less probe** — the UI's
+  /// stepping unit is \c stepTurn (one canonical turn, SIM-016); this method
+  /// remains for consumers that want to sample perception without advancing
+  /// the clock. Note it does not run the movement or knowledge systems.
   void stepPerception();
 
-  /// \brief The observations from the latest \c stepPerception.
+  /// \brief The observations from the latest \c stepPerception or
+  /// \c stepTurn (whichever ran last).
   const std::vector<Observation> &observations() const noexcept {
     return collector_.observations();
   }
 
   /// \brief How many \c stepPerception calls have run since the last \c apply.
   int generation() const noexcept { return generation_; }
+
+  // --- Turns (SIM-016) -------------------------------------------------------
+
+  /// \brief Run one canonical turn: \c Scheduler::step over the session's
+  /// scheduler — movement, perception and the knowledge prune in the
+  /// canonical order, then event resolution (the \c installSimulationSystems
+  /// recipe).
+  ///
+  /// Requires a compiled world (no-op otherwise). Clears the observation
+  /// collector and the turn log, runs the turn, and bumps the turn count.
+  /// Simulation time advances by one scheduler step per turn, so knowledge
+  /// ages, movement budgets and belief staleness all behave as in the core
+  /// simulation.
+  void stepTurn();
+
+  /// \brief How many \c stepTurn calls have run since the last \c apply.
+  int turnCount() const noexcept { return turnCount_; }
+
+  /// \brief The turn log entries from the latest \c stepTurn, in delivery
+  /// order (movement completions/interruptions, room entries, order
+  /// rejections).
+  ///
+  /// The log is cleared at the start of every \c stepTurn, so it holds
+  /// exactly the latest turn's deliveries. Events queued between turns (an
+  /// \c OrderRejected at issue time, an \c EntityCreated from placing) are
+  /// delivered at the next resolution — which a \c stepPerception probe's
+  /// resolve also performs, delivering into this log without clearing it;
+  /// the next \c stepTurn then clears it like any other turn's entries.
+  const std::vector<TurnEventCollector::Entry> &turnLog() const noexcept {
+    return turnLog_.entries();
+  }
+
+  // --- Orders (SIM-015) ------------------------------------------------------
+
+  /// \brief Issue a player order to a placed agent: \c interpretOrder
+  /// against the live character.
+  ///
+  /// Maps the placement index (the UI's selection currency) to the live
+  /// \c CharacterId; out-of-range indices and unspawned / unspawnable
+  /// placements answer \c OrderResult::kInvalidCharacter without world
+  /// contact. The \c OrderResult of a real order is passed through from
+  /// \c interpretOrder; an \c OrderRejected report reaches the turn log
+  /// through the bus at the next resolution — the session adds no special
+  /// channel.
+  OrderResult issueOrder(std::size_t placementIndex,
+                         const PlayerOrder &order);
 
  private:
   /// \brief Re-spawn every placement spec into the current world (after apply).
@@ -220,11 +369,22 @@ class SimSession {
   /// subscribed to (see ObservationCollector::subscribe).
   ObservationCollector collector_;
 
+  /// \brief Per-turn event sink. Same ordering rule as \c collector_.
+  TurnEventCollector turnLog_;
+
   std::unique_ptr<WorldState> world_; ///< Fresh per apply; null when not compiled.
+
+  /// \brief The turn scheduler. Fresh per apply (the systems are registered
+  /// on it, and re-registering would double-run them), holding exactly the
+  /// canonical systems \c installSimulationSystems installs. Null when not
+  /// compiled.
+  std::unique_ptr<Scheduler> scheduler_;
+
   RebuildReport report_;              ///< Last rebuild (room id mapping).
   std::vector<AgentPlacement> placements_; ///< Transient specs.
   AgentDefinitionId observerDef_ = invalidId<AgentDefinitionId>();
-  int generation_ = 0;
+  int generation_ = 0;                ///< \c stepPerception calls since apply.
+  int turnCount_ = 0;                 ///< \c stepTurn calls since apply.
 };
 
 } // namespace editor

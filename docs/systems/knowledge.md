@@ -133,7 +133,8 @@ M1 knowledge is deliberately small:
 - Threats attach their own `KnowledgeBase` from SIM-039 (the component is
   agent-level, `EntityId`-keyed — no schema change); #41 builds on it.
 - The update ordering beside perception, movement and decisions — and the
-  snapshot-fairness guarantees around it — is SIM-016's, not this ticket's.
+  snapshot-fairness guarantees around it — is SIM-016's, not this ticket's
+  (resolved: [turn-resolution.md](turn-resolution.md)).
 
 ## References
 

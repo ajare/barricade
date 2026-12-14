@@ -90,8 +90,9 @@ driving code. An accepted order's plan is visible to the next
 `updateMovement` run; a rejected order leaves the loop unable to observe
 anything (nothing was committed). In-step issuance is legal and follows
 the caller's registration order; the canonical system ordering is
-SIM-016's. Completion is observed through the existing movement events —
-there is no `OrderCompleted` in M1.
+SIM-016's — see [turn-resolution.md](turn-resolution.md). Completion is
+observed through the existing movement events — there is no
+`OrderCompleted` in M1.
 
 ## Events
 

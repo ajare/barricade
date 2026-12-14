@@ -31,6 +31,7 @@ add_executable(barricade_tests
   test_orders.cpp
   test_perception.cpp
   test_knowledge.cpp
+  test_simulation.cpp
 )
 
 target_link_libraries(barricade_tests PRIVATE
@@ -50,6 +51,7 @@ if(BARRICADE_BUILD_TOOLS)
     test_editor.cpp
     test_editor_fixtures.cpp
     test_editor_paths.cpp
+    test_editor_turns.cpp
     test_sim_session.cpp
   )
   target_link_libraries(barricade_tests PRIVATE editor_lib)

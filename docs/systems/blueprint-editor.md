@@ -5,10 +5,12 @@ inspecting **Blueprints** — room and door definitions — and for visually
 validating what `Environment::compile()` produces. The viewport has two
 views: a **Definition** view for authoring (rooms, doors, vertices) and a
 **Runtime** view for inspecting the compiled geometry (walls, door
-statuses). An **observation view** places transient agents into the compiled
-blueprint and steps the real perception system to show which agents detect
-which. The design rationale lives in `docs/proposals/blueprint-editor.md`
-and `docs/proposals/blueprint-editor-observations.md`; this doc describes
+statuses). A **simulation view** places transient agents into the compiled
+blueprint, orders them around the map, and steps canonical turns (movement →
+perception → knowledge) to watch the simulation run. The design rationale
+lives in `docs/proposals/blueprint-editor.md`,
+`docs/proposals/blueprint-editor-observations.md` and
+`docs/proposals/blueprint-editor-turns-and-orders.md`; this doc describes
 what was built, how to build and run it, and the invariants it preserves.
 
 The editor is a pure *consumer* of the public core API: `barricade_core`
@@ -97,7 +99,7 @@ tools/blueprint_editor/
     editor_geometry.hpp   shared-edge / projection helpers
     editor_file.hpp       v1 JSON load/save
     rebuild.hpp           EditBuffer → Blueprint (+ report)
-    sim_session.hpp       SimSession — WorldState owner, placements, perception
+    sim_session.hpp       SimSession — WorldState owner, placements, turns, orders
     app.hpp               AppState + runApp (GUI shell)
   src/
     editor_buffer.cpp  editor_geometry.cpp  editor_file.cpp  rebuild.cpp
@@ -220,18 +222,21 @@ sitting on it. Walls have no id domain — they are identified by position
 in the compile output's ordered wall list — so the selection is dropped on
 recompile unless the wall at that index kept identical endpoints.
 
-## Observation view (agents + perception)
+## Simulation view (agents + turns + orders)
 
-An observation view turns the editor into a small simulation *window*: place
-a few transient **agents** into the compiled blueprint, run the real
-perception system once, and *see* which agents detect which — as sight-lines
-in the viewport plus a readable log — instead of inferring it from unit
+The simulation view turns the editor into a small simulation *window*: place
+a few transient **agents** into the compiled blueprint, **order them around
+the map**, **step canonical turns**, and *see* the result — agents walking
+routes through doors, sight-lines tracking them, knowledge aging, and
+rejected orders landing in a readable log — instead of inferring it from unit
 tests. The design lives in
-`docs/proposals/blueprint-editor-observations.md`. It is deliberately the
-smallest step in that direction and remains a pure consumer of the public
-core API (`barricade_core` was not modified): agents are **transient** (never
-serialised — the file format is untouched), there is **no movement and no
-playback**, and perception advances only on a manual **Step**.
+`docs/proposals/blueprint-editor-observations.md` (the original observation
+view) and
+`docs/proposals/blueprint-editor-turns-and-orders.md` (turns + orders). It
+remains a pure consumer of the public core API (`barricade_core` was not
+modified): agents, orders and turns are **transient** session state (never
+serialised — the file format is untouched), there is **no auto-play**, and
+the world advances only on a manual **Step turn**.
 
 ### The simulation session
 
@@ -242,11 +247,15 @@ grow, so the session rebuilds rather than mutates. It replays the report's
 rooms and doors into the world's blueprint in ascending id order (so the
 re-issued `RoomId`s match `RebuildReport.roomIds`), compiles the environment,
 adds the shared **Observer** character definition, subscribes the observation
-collector to the new bus, installs the **knowledge subscriber**
-(`installKnowledge`, SIM-014 — so each step's observations also become the
-observing agents' durable beliefs), and re-applies transient placements.
-`AppState` holds the session; the viewport, inspector and path tool read the
-environment through it (`state.env()`), replacing the old standalone
+collector *and* the turn event collector to the new bus, installs the
+**knowledge subscriber** (`installKnowledge`, SIM-014 — so each turn's
+observations also become the observing agents' durable beliefs), builds a
+fresh **`Scheduler`** with the canonical systems installed
+(`installSimulationSystems`, SIM-016 — the session adopts the documented
+setup recipe), and re-applies transient placements. A re-compile is a fresh
+run: every agent is back at its spec position, idle, with the counters
+reset. `AppState` holds the session; the viewport, inspector and path tool
+read the environment through it (`state.env()`), replacing the old standalone
 `Environment`.
 
 ### Transient placements
@@ -257,35 +266,63 @@ and re-applied after every rebuild. Each spawns via `spawnCharacter`, which
 validates strictly-interior placement for free; a spec whose position no
 longer lands inside its room (edited, or skipped as invalid) is **kept and
 flagged**, never silently dropped, matching the editor's keep-and-flag rule.
-Removing a room drops its agents and re-indexes the survivors exactly as
-`EditBuffer::removeRoom` does. Agents are never written to the file; New/Open
-reset them.
+The spec is the **spawn definition**: turns move the *live* character away
+from it, and the viewport draws — and picks — the live position while the
+Inspector readout shows both. Removing a room drops its agents and re-indexes
+the survivors exactly as `EditBuffer::removeRoom` does. Agents are never
+written to the file; New/Open reset them.
 
-### Placement and stepping
+### Placement, turns and orders
 
 The toolbar's **Place agent** toggle arms a click-to-place tool; **Step
-perception** runs `updatePerception` and the bus `resolve()` for real (not a
-re-implementation), collecting `ObservationMade` events through an
-editor-side `ObservationCollector`. Both actions are gated on a **clean
-compile** (`compiled && !bufferDirty`), so agents and observations always sit
-against the environment being drawn; a generation counter labels each step.
-Clicking an agent **selects** it (highlighting its range circle) in **any**
-mode — selection is inspection, not mutation, so it is never gated; only
-*placing* needs the toggle and a clean compile.
+turn** runs one **canonical turn** (SIM-016): `Scheduler::step()` over the
+session's scheduler — movement, perception and the knowledge prune in the
+canonical order, then event resolution. Simulation time advances by one
+scheduler step per turn, so movement budgets, belief ages and staleness all
+behave as in the core simulation. The **Orders** section of the Perception
+panel issues player orders (SIM-015) to the selected agent — **Move to room**
+(`MoveToRoom`, routed at issue time; the plan is consumed across turns) and
+**Stay put** (`StayPut`, cancelling any in-flight plan) — through
+`SimSession::issueOrder`, which maps the placement index and surfaces the
+`OrderResult` in the status bar; `OrderRejected` reaches the turn log through
+the bus at the next resolution, no special channel. Both actions are gated on
+a **clean compile** (`compiled && !bufferDirty`), so agents, orders and
+observations always sit against the environment being drawn. For a moving
+agent the section breaks the committed plan down — the room chain, the
+current leg/crossing and its remaining metres, and a **Plan details** tree
+in execution order (per-leg lengths, per-crossing doors with their
+`t`/width, the arrival point), with entries coloured by progress —
+complete (green), current (white), pending (light grey) — and a **Show
+plan in viewport** checkbox that draws the plan as a route overlay
+(`plannedRoutePoints`). The time-less
+`stepPerception` probe remains in the library (perception without advancing
+the clock) but the UI offers one time model: the turn. Clicking an agent
+**selects** it (highlighting its range circle) in **any** mode — selection is
+inspection, not mutation, so it is never gated; only *placing* and *stepping*
+need a clean compile.
 
 ### Rendering
 
-Agents draw as labelled dots in **both** views (world-space overlays); the
-selected agent shows a translucent `kPerceptionRange` circle (the constant is
-public, so the radius is honest), and each observation of the current step
-draws a sight-line from observer to observed. A dockable **Perception** panel
-lists the agents (select/delete), the selected agent's knowledge, and the
-current step's observations. Only detections that *were* generated draw a
-line — a blocked or out-of-range pair draws nothing, which is the point.
+Agents draw as labelled dots in **both** views (world-space overlays), at
+their **live** positions — turns move the dots through doors and rooms. The
+selected agent shows a translucent `kPerceptionRange` circle centred on its
+live position (the constant is public, so the radius is honest), and each
+observation of the latest turn draws a sight-line from observer to observed.
+With the Orders section's toggle on, the selected agent's committed plan
+draws as a magenta route overlay — every leg, bridged through the doors,
+ending at an arrival-point dot (`plannedRoutePoints`; a hue distinct from
+the path tool's cyan inspection routes). A dockable **Perception** panel lists the agents (select/delete, with a
+spec-vs-live and movement-status readout), the selected agent's orders (room
+picker, Move/Stay, the committed plan), its knowledge, the latest turn's
+observations, and the latest turn's **turn log** — arrivals, interruptions,
+room entries and order rejections, formatted from the typed payloads the
+`TurnEventCollector` stores by value (capped at sixteen entries for
+readability). Only detections that *were* generated draw a line — a blocked
+or out-of-range pair draws nothing, which is the point.
 
 ### Knowledge (selected agent)
 
-The Perception panel's third section shows the selected agent's
+The Perception panel's knowledge section shows the selected agent's
 `KnowledgeBase` — SIM-014's belief layer, read live through `findKnowledge`:
 what the agent knows (per entity: label, last-known position and room, age,
 confidence, and a staleness tag), the rooms it has ever known, and its
@@ -293,10 +330,10 @@ cumulative observation log (newest first, capped at eight entries for
 readability). The session installs the real `installKnowledge` subscriber at
 apply time, so the panel shows exactly what the system produces — the same
 records the `[editor]` suite asserts — not an editor-side re-implementation.
-Simulation time is frozen in the session (perception consumes none), so ages
-read 0 s and entries stay fresh until the session grows a clock. Removing an
-observed agent clears other agents' beliefs about it on the *next* step —
-D1's event-driven invalidation, observable right in the panel.
+Turns advance simulation time, so ages and staleness are the honest ones — a
+belief ages exactly as fast as the sim. Removing an observed agent clears
+other agents' beliefs about it on the *next* turn — D1's event-driven
+invalidation, observable right in the panel.
 
 ## Usage
 
@@ -315,8 +352,8 @@ filename is an error, not a silent fallthrough.
 One window, five dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
-**Perception** (agent list + observation log), **Status** (counts, dirty
-flags, last message).
+**Perception** (agent list + orders + observation and turn logs +
+knowledge), **Status** (counts, dirty flags, last message).
 
 ### Menu bar
 
@@ -360,8 +397,9 @@ otherwise leave a vertex following the mouse with no button held.
 ### Toolbar
 
 **Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
-**Place agent** (toggle the click-to-place tool) · **Step perception** (run
-one perception step). Both observation actions are gated on a clean compile
+**Place agent** (toggle the click-to-place tool) · **Step turn** (run one
+canonical turn: movement → perception → knowledge, resolved). Both
+observation actions are gated on a clean compile
 (`compiled && !bufferDirty`). (New / Open / Save live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
@@ -434,6 +472,17 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   room becomes invalid or is skipped), and perception stepping against
   SIM-013's own geometry (same-room detection, the room and range gates,
   concave occlusion, determinism). Links `editor_lib` only — no imgui, no GL.
+- `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's
+  library logic (proposal
+  `blueprint-editor-turns-and-orders.md` §7): canonical turns moving an
+  agent through a door while perception feeds belief, every reachable
+  `OrderResult` from `issueOrder` (including rejections reaching the turn
+  log through the bus) plus the unspawned-placement refusal,
+  `plannedRoutePoints` assembly for the viewport's route overlay, the
+  spec-vs-live placement lifecycle across recompiles, editor-side
+  determinism (two identical sessions turn identically, compared per
+  turn), and the no-world guards. Links `editor_lib` only — no imgui, no
+  GL.
 - `tests/test_editor_fixtures.cpp` (tag `[editor]`) — each fixture in
   `tests/fixtures/blueprints/` loaded, rebuilt, compiled, and asserted
   against the invariants that matter: wall counts after merging, T-junction
@@ -445,10 +494,12 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
 
 ## Known v1 limits
 
-Per the proposal's non-goals: no undo/redo, no connectivity editing or
+Per the proposals' non-goals: no undo/redo, no connectivity editing or
 display, no door/room deletion semantics beyond the buffer-side rebuild
-rule, no simulation playback, no agent persistence (placed agents are
-transient session state — the observation view is a step-only slice with no
-movement), no multi-viewport, no importers beyond the editor's own JSON. The
-imgui shell itself (input handling, docking behaviour) is deliberately
-untested — the logic under it is where the invariants live.
+rule, no simulation auto-play (turns advance only on a manual Step turn), no
+agent persistence (placed agents, orders and turns are transient session
+state — the file format is untouched), no path-tool execution (paths stay
+inspection-only; the walk-a-route workflow is place + order), no
+multi-viewport, no importers beyond the editor's own JSON. The imgui shell
+itself (input handling, docking behaviour) is deliberately untested — the
+logic under it is where the invariants live.
