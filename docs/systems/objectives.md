@@ -2,7 +2,10 @@
 
 SIM-017 (M2 — Objectives and decision-making) adds the objective layer's
 type vocabulary: the reusable types of goals agents pursue (see
-[CONTEXT.md](../../CONTEXT.md) for the Objective term). Navigation answers
+[CONTEXT.md](../../CONTEXT.md) for the Objective term). SIM-018 adds the
+runtime half: objective **instances** — one agent's live pursual of one
+goal — with an explicit lifecycle, live-world validity rules and the
+events that make objective state observable. Navigation answers
 *which rooms can be reached* ([navigation.md](navigation.md)); movement
 answers *how an agent gets there* ([movement.md](movement.md)); orders
 answer *what the player wants* ([orders.md](orders.md)); objectives answer
@@ -132,44 +135,225 @@ these fields).
   no longer valid.
 
 Neither enum carries a `kCount` sentinel: sentinels exist to make indexed
-side tables compile-checked, and one without a table is noise.
+side tables compile-checked, and one without a table is noise. SIM-018
+records the source on instances (below) and refined neither value: the
+*differential* persistence semantics need a plan-failure signal that
+exists only from SIM-026/027.
+
+## Instances and lifecycle
+
+`include/barricade/world/objective_instance.hpp` (+ its implementation
+TU). An **instance** is one agent's live pursual of one goal — the
+definition held **by value**, plus the concrete target, lifecycle
+status, progress and runtime context:
+
+```cpp
+struct ObjectiveInstance {
+  ObjectiveId id;                 // supplied by the holder (SIM-019 mints)
+  CharacterId owner;              // whose goal this is
+  ObjectiveDefinition definition; // the type, by value
+  ObjectiveTarget target;         // the concrete target (the variant)
+  ObjectiveStatus status;         // lifecycle position
+  float progress = 0.0f;          // [0,1]; consumer-written
+  ObjectiveSource source;         // kPlayer / kInternal — SIM-017 D1
+  SimTimePoint startedAt{};       // when startObjective activated it
+};
+```
+
+A pure, trivially-copyable aggregate (asserted): holders store instances
+**by value**, and copies are independent. The tracked runtime context is
+deliberately minimal — `owner`, `source`, `startedAt` — and every
+omitted piece (suspension history, a validity cache, an abandonment
+reason field) waits for its first consumer.
+
+### The creation contract
+
+`startObjective` is the **only** way an instance comes into existence.
+It validates, in a fixed order — owner (a live character, the
+`interpretOrder` precedent) → id (not the invalid sentinel; the holder
+mints, this function checks) → target kind (the variant holds exactly
+the payload the definition's type requires — the runtime face of the
+triangle above) → target semantics (the live-world validity rules
+below) — and then populates the instance **active** and publishes
+`ObjectiveStarted`. Any rejection leaves the out-parameter untouched
+and publishes nothing; rejections are caller-side result values, never
+silent.
+
+The contract is *enforced*, not just documented: the four transitions
+check `instance.id.valid()` **before** the status guard, because
+`kActive` is the status enum's zero value — a default-constructed
+(garbage) instance must never read as active. It is rejected by every
+transition with `kInvalidInstance`.
+
+### The lifecycle
+
+```cpp
+enum class ObjectiveStatus { kActive, kSuspended, kCompleted, kAbandoned };
+```
+
+Four values, exactly the ticket's list; `kActive`/`kSuspended` are
+non-terminal, `kCompleted`/`kAbandoned` are terminal and absorb every
+further transition. There is deliberately **no invalid status**:
+invalidity is a *query* result, and an invalid objective is ended
+through the normal abandon path — one terminal abandon path, not two.
+The complete transition relation is the spec:
+
+| Operation                | From             | To          | Published event      |
+|--------------------------|------------------|-------------|----------------------|
+| `startObjective`         | — (creates)      | `kActive`   | `ObjectiveStarted`   |
+| `suspendObjective`       | `kActive`        | `kSuspended`| `ObjectiveSuspended` |
+| `resumeObjective`        | `kSuspended`     | `kActive`   | `ObjectiveResumed`   |
+| `completeObjective`      | `kActive`        | `kCompleted`| `ObjectiveCompleted` |
+| `abandonObjective(reason)` | `kActive`, `kSuspended` | `kAbandoned` | `ObjectiveAbandoned` |
+
+The semantic edges, each pinned by a test:
+
+- **Suspension preserves everything** — every tracked field survives
+  intact; a suspended objective is set aside, not diminished (the
+  ticket's "temporary interruption does not automatically destroy an
+  objective"). Resume does not reset progress.
+- **Complete is defined only from `kActive`**: completion is the
+  outcome of *pursuit*, and a suspended objective is not being pursued
+  (abandon it instead — abandon is defined from both non-terminals).
+- **Terminals absorb**: every transition from a terminal status is
+  `kWrongStatus`, silently — no state change, no event.
+- **Progress reaching 1.0 auto-completes nothing**: *what counts as
+  done* is a planner/executor judgement (SIM-027's); `completeObjective`
+  is its explicit report.
+
+### Validity: identification, separate from ending
+
+`checkObjectiveValidity` is a **const query against the live world** —
+never knowledge, never cached on the instance. The per-kind rules:
+
+| Type               | Valid iff                                                          |
+|--------------------|--------------------------------------------------------------------|
+| `kMoveToLocation`  | the room exists in the **blueprint** (the durable authority; matches the M1 order path) |
+| `kFollow`          | `findAgent` resolves the entity as a live **agent** (SIM-017 D4's delegation — world objects are entities and are no one's follow target) |
+| `kStay`            | always                                                             |
+| `kInvestigate`     | the point is finite (both coordinates)                             |
+| `kAvoidArea`       | centre finite ∧ radius finite ∧ radius > 0                         |
+
+The rules answer the ticket's "target destruction, target movement or
+changed conditions" explicitly:
+
+- **Target destruction invalidates** — a destroyed follow target is the
+  one runtime invalidation case (rooms are never destroyed in M1/M2;
+  blueprints only grow, so room-loss is creation-time only).
+- **Target movement never invalidates** — an entity that moved is
+  still the entity the goal is about; where it is now is *knowledge*
+  (SIM-021's territory), not identity. Points and areas are values and
+  cannot move. This is load-bearing for SIM-025: replanning, not
+  invalidation.
+- **Knowledge staleness is not world-validity** — the query reads no
+  `KnowledgeBase`: an objective cannot be invalidated by what the agent
+  merely *stopped believing*; it dies only when the world stopped having
+  it. Belief filtering is SIM-021's half of candidate invalidation.
+
+Invalidity is **identified** by the query and **ended** separately: the
+holder composes `checkObjectiveValidity` →
+`abandonObjective(kTargetInvalid)`. Nothing auto-terminates — resume in
+particular never re-checks validity and never destroys — so an
+interruption cycle (suspend → resume) is never a hidden destruction
+path. The rules are consumed fail-closed via `std::visit`: a new target
+alternative without a registered rule fails the build, at the add site.
+
+### Persistence at this layer
+
+The definition's persistence policy rides along on every instance, read
+by nobody here. What SIM-018 fixes: **suspension never ends an
+objective under either policy**, and **invalidity ends it under either
+policy** (via the composed path above). The differential semantics — a
+`kTransient` objective ending when its *plan* fails, a `kPersistent` one
+surviving replanning — arrive with SIM-026/027, where the
+plan-failure signal exists.
+
+### Events
+
+Five payloads join the [event catalog](event-system.md) (the
+three-place change: payload + trait + `AnyEvent`):
+`ObjectiveStarted`, `ObjectiveSuspended`, `ObjectiveResumed`,
+`ObjectiveCompleted`, `ObjectiveAbandoned` — each carrying
+`{objective, owner}` (the `ActionStarted{action, actor}` shape, so
+handlers route per-agent without a lookup), and the abandoned one
+carrying its closed `ObjectiveAbandonReason` (`kExplicit`,
+`kTargetInvalid`; SIM-019's replacement and plan failure append values
+as first consumers demand). The reason rides on the event and is stored
+nowhere else: the instance is live state, the event is the record
+channel. Invalidation is deliberately **not** a separate event — it is
+not a transition, and what the world needs recorded is the ending. The
+`ObjectiveId` in a payload is data: no registry stands behind objective
+ids yet, and no consumer may assume one "resolves".
+
+### Independence from plans and actions
+
+The ticket's fourth acceptance criterion holds twice over:
+
+- **Structurally**: `objective_instance.hpp` includes only `ids.hpp`,
+  `time.hpp`, `objective.hpp` and two standard headers — no movement,
+  order, plan or action header. The instance struct cannot hold an
+  action or a plan, and no movement, order or event *type* is nameable
+  from the header (`ActionId` alone stays nameable via `ids.hpp`, which
+  defines every id domain in one place — nothing in this layer
+  references it). The dependency on the event
+  catalog runs one way only (the catalog includes the instance header
+  for the abandon reason; never the reverse), so the graph stays
+  acyclic.
+- **Behaviourally**: a character with movement executing whose
+  objective is suspended keeps moving — the movement runs to completion
+  and the objective is untouched. The objective layer neither sees nor
+  steers the movement system (pinned by a test).
 
 ## What is deliberately absent
 
-No instances, no lifecycle, no manager, no generation, no scoring, no
-selection, no actions, no planner, no execution, no events, no
-`WorldState` interaction — all later M2 tickets (SIM-018–029). The header's
-include list (`ids.hpp`, `vec2.hpp`, `<variant>`, `<cstddef>`,
-`<type_traits>`, `<utility>`, `<iterator>`) makes the absence structural.
-SIM-028 will rewire `interpretOrder`'s body to create instances of these
-definitions without touching its signature (SIM-015 §5.1).
+From this layer even after SIM-018: no instance **storage**, no id
+**minting**, no manager (primary/secondary slots, insertion and
+replacement rules), no per-tick update or validity sweep, no generation,
+no scoring, no selection, no actions, no planner, no execution — all
+later M2 tickets (SIM-019–029). Instances exist, transition and can be
+inspected; *who holds them, mints their ids and when they sweep* are
+SIM-019/021's questions. The vocabulary header's include list still
+makes SIM-017's absence structural, and SIM-028 will rewire
+`interpretOrder`'s body to call `startObjective` without touching its
+signature (SIM-015 §5.1).
 
 ## Determinism
 
 Every table is `inline constexpr` and every value type value-initialisable:
 no randomness, no iteration order, no allocation, no world access. The
-vocabulary is bit-identical across runs by construction; the real
-determinism questions (instance creation order, manager iteration) arrive
-with SIM-018/019.
+vocabulary is bit-identical across runs by construction. SIM-018 extends
+the guarantee from tables to state: transitions are pure functions of
+`(instance, world)` — same status in → same status out, same event or same
+rejection — and `startObjective`'s validation order is fixed, so the same
+invalid input always reports the same result. The remaining determinism
+questions (id issuance order, manager iteration) arrive with SIM-019.
 
 ## Boundaries
 
 - **Definitions vs instances**: definitions are immutable reusable types;
-  instances (SIM-018) hold one by value plus target and lifecycle state.
+  instances hold one by value plus target and lifecycle state.
 - **Requirements vs targets**: the type's required target *kind* is
-  vocabulary here; whether a supplied target is *valid* (a live agent, a
-  sane radius, a known room) is instance-creation validation, because only
-  there does a `WorldState` exist to validate against.
+  vocabulary; whether a supplied target is *valid* (a live agent, a
+  sane radius, a known room) is instance-side — validated at creation by
+  `startObjective` and re-queried on demand by `checkObjectiveValidity`,
+  because only there does a `WorldState` exist to validate against.
 - **Source vs definition**: source is instance metadata (SIM-018 records
   it), never a definition field — a source-tagged definition could not serve
   both origins.
-- **Policy vs behaviour**: this layer decides *what exists and what must
-  agree*; every *what-happens-next* question belongs to SIM-018 onward.
+- **Identification vs ending**: validity is a const query; ending is a
+  transition. The holder composes them — nothing auto-terminates.
+- **World vs knowledge**: instance validity reads the world only; belief
+  staleness and assumption filtering are SIM-021's half.
+- **Policy vs behaviour**: the vocabulary decides *what exists and what
+  must agree*; the lifecycle decides *when an objective ends*; every
+  *what-happens-next* question (planning, execution, recovery) belongs
+  to SIM-025 onward.
 
 ## References
 
-- Proposal: [sim-017-objective-definitions.md](../proposals/sim-017-objective-definitions.md)
-- Ticket: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17)
+- Proposal (SIM-017): [sim-017-objective-definitions.md](../proposals/sim-017-objective-definitions.md)
+- Proposal (SIM-018): [sim-018-objective-instances.md](../proposals/sim-018-objective-instances.md)
+- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Header: `include/barricade/world/objective.hpp`
-- Tests: `tests/test_objective_definitions.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`

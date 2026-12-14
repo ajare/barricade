@@ -39,6 +39,7 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/objective_instance.hpp"
 #include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
 
@@ -141,6 +142,56 @@ struct OrderRejected {
   OrderResult reason;    ///< Which failure (orders.hpp).
 };
 
+/// \brief An objective started (SIM-018).
+///
+/// Published by \c startObjective after the instance is fully
+/// populated, so a delivered event always describes a made instance.
+/// The \c ObjectiveId is the instance's id **as data**: no registry
+/// stands behind objective ids yet, so "resolves" is not a meaningful
+/// word for it and no consumer may assume one. \c owner rides on every
+/// objective payload so handlers can route per-agent without a lookup
+/// (the \c ActionStarted{action, actor} shape).
+struct ObjectiveStarted {
+  ObjectiveId objective; ///< The objective that started.
+  CharacterId owner;     ///< Whose objective it is.
+};
+
+/// \brief An objective was suspended (SIM-018).
+///
+/// The interruption half of the lifecycle: every tracked field of the
+/// instance survives suspension intact — this event records that it
+/// was set aside, never that it was diminished.
+struct ObjectiveSuspended {
+  ObjectiveId objective; ///< The objective that was suspended.
+  CharacterId owner;     ///< Whose objective it is.
+};
+
+/// \brief An objective was resumed (SIM-018).
+struct ObjectiveResumed {
+  ObjectiveId objective; ///< The objective that was resumed.
+  CharacterId owner;     ///< Whose objective it is.
+};
+
+/// \brief An objective was completed (SIM-018).
+struct ObjectiveCompleted {
+  ObjectiveId objective; ///< The objective that was completed.
+  CharacterId owner;     ///< Whose objective it is.
+};
+
+/// \brief An objective was abandoned (SIM-018).
+///
+/// The one terminal event type for every non-achievement ending:
+/// explicit cancellation, invalidation (the composed
+/// checkObjectiveValidity → abandon path) and — once SIM-019/026 append
+/// their reason values — replacement and plan failure. Invalidation is
+/// deliberately **not** a separate event: it is not a transition, and
+/// what the world needs recorded is the ending.
+struct ObjectiveAbandoned {
+  ObjectiveId objective;         ///< The objective that was abandoned.
+  CharacterId owner;             ///< Whose objective it is.
+  ObjectiveAbandonReason reason; ///< Why (objective_instance.hpp).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -161,6 +212,11 @@ template <> inline constexpr bool kIsAnyEventAlternative<MovementInterrupted> = 
 template <> inline constexpr bool kIsAnyEventAlternative<MovementReplanned> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ObservationMade> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<OrderRejected> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveStarted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveSuspended> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveResumed> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveCompleted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveAbandoned> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -171,6 +227,8 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               ActionCompleted, ThreatDetected,
                               MovementCompleted, MovementInterrupted,
                               MovementReplanned, ObservationMade,
-                              OrderRejected>;
+                              OrderRejected, ObjectiveStarted,
+                              ObjectiveSuspended, ObjectiveResumed,
+                              ObjectiveCompleted, ObjectiveAbandoned>;
 
 } // namespace barricade
