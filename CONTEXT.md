@@ -61,6 +61,15 @@ authorised simulation operation; the movement system executes it and
 never chooses an agent's goal.
 _Avoid_: travel, transit
 
+### Orders
+
+**Order**:
+A player-intent instruction issued to a character: a request for a
+state of affairs — reaching a room, holding position. An order is
+translated into movement intentions (an explicit route for the movement
+system to execute) and never prescribes low-level path steps.
+_Avoid_: command, directive
+
 ### Perception
 
 **Observation**:

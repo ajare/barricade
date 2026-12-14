@@ -39,6 +39,7 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
 
 #include <variant>
@@ -126,6 +127,20 @@ struct ObservationMade {
   Observation observation; ///< The detection record (perception.hpp).
 };
 
+/// \brief A player order was rejected (SIM-015).
+///
+/// The report channel for \c interpretOrder's failures (the ticket's
+/// "report unreachable destinations"): the same \c OrderResult value the
+/// interpreter returned travels in the payload, so report and return
+/// value can never disagree. Fired for \c kInvalidTarget, \c
+/// kUnreachable and \c kRouteRejected only — never for \c
+/// kInvalidCharacter (the issuing caller holds the invalid token anyway)
+/// and never for the successes.
+struct OrderRejected {
+  CharacterId character; ///< Who was ordered.
+  OrderResult reason;    ///< Which failure (orders.hpp).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -145,6 +160,7 @@ template <> inline constexpr bool kIsAnyEventAlternative<MovementCompleted> = tr
 template <> inline constexpr bool kIsAnyEventAlternative<MovementInterrupted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<MovementReplanned> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ObservationMade> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<OrderRejected> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -154,6 +170,7 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               CharacterEnteredRoom, ActionStarted,
                               ActionCompleted, ThreatDetected,
                               MovementCompleted, MovementInterrupted,
-                              MovementReplanned, ObservationMade>;
+                              MovementReplanned, ObservationMade,
+                              OrderRejected>;
 
 } // namespace barricade
