@@ -29,6 +29,7 @@ add_executable(barricade_tests
   test_movement.cpp
   test_navigation.cpp
   test_orders.cpp
+  test_objective_definitions.cpp
   test_perception.cpp
   test_knowledge.cpp
   test_simulation.cpp

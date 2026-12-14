@@ -70,6 +70,17 @@ translated into movement intentions (an explicit route for the movement
 system to execute) and never prescribes low-level path steps.
 _Avoid_: command, directive
 
+### Objectives
+
+**Objective**:
+An agent's intended state of affairs — reaching a room, holding
+position, following, investigating, avoiding. An objective is the
+agent's durable *why*: it is independent of any plan or action pursuing
+it, survives their interruption, and ends only when completed,
+abandoned, or invalidated. Objectives originate from player orders or
+from the agent's own generation.
+_Avoid_: intent, mission, task
+
 ### Perception
 
 **Observation**:
