@@ -1,0 +1,545 @@
+#pragma once
+
+/// \file
+/// \brief Objective utility scoring: the evaluation layer (SIM-022).
+///
+/// \par What this is
+/// The decision pipeline's third stage (generate SIM-020 → collect
+/// SIM-021 → **score** → select SIM-023 → plan → execute). SIM-021
+/// assembled the evaluation set — eligible holdings plus live proposals,
+/// filters applied — and left it deliberately unscored (the set carries no
+/// score field; its header cannot name a scoring type). This layer turns
+/// that set into **scores with breakdowns**: one number per candidate, in
+/// [0, 1], plus a per-factor accounting of *why* that number. It is the
+/// issue's \c UtilityEvaluator — kept as the documented concept name, as
+/// SIM-021 did with \c ObjectiveCandidateGenerator — shipped in the
+/// stateless layer's house shape: free functions over value types,
+/// configured by one terms aggregate. See
+/// docs/proposals/sim-022-objective-utility-evaluation.md.
+///
+/// \par The six factors
+/// The ticket names them: **priority**, **urgency**, **expected benefit**,
+/// **risk**, **time/effort** and **existing commitment**. Each produces one
+/// normalised raw value in [0, 1] per candidate (proposal §3.2):
+/// - priority — the candidate's **explicit** priority (committed for held
+///   entries, the rule table's for generated ones), clamped to [0, 1].
+///   This ticket establishes that scale (SIM-020 D11's billing: *"the
+///   scale is established when SIM-022/028 land"*). \c
+///   ObjectiveDefinition::priorityDefault is deliberately **not** read:
+///   the explicit channel is authoritative, and reading the seed too
+///   would double-count (proposal §5).
+/// - urgency — the definition's \c urgencyDefault seed, clamped. The seed
+///   is zero in every authored table today, so the factor honestly
+///   contributes zero until a table authors values; the factor *slot*
+///   exists so authoring urgency later changes numbers, not code.
+/// - benefit / risk / effort — per-type priors from the terms table,
+///   indexed by \c ObjectiveType (the policy key \c objectives.md already
+///   bills for scoring weights). M2 has no attributes, no threat facts and
+///   no plans, so these are authored expectations — replaceable when
+///   SIM-030/031/040/041 land — not measurements.
+/// - commitment — standing, not duration: held-primary > held-secondary >
+///   unheld, from the terms table. A scoring-side bias; SIM-023's
+///   hysteresis (switching policy) is a separate, selector-side mechanism.
+///
+/// The total is the **weighted sum** of the six raws — each raw × its
+/// factor's weight, summed in enum order. Every raw and every weight
+/// passes through \c kUnitClamp, so both are effectively in [0, 1];
+/// with the weights summing to 1.0 (compile-checked for the default
+/// table, tolerance for binary representation) the total is a convex
+/// combination of [0, 1] values: a score between 0 and 1. The sum
+/// premise is what makes it convex — in-range weights alone bound the
+/// total only by their sum (six weights of 1.0 would allow 6.0).
+///
+/// \par The breakdown is the explanation
+/// \c UtilityScore carries, per factor, the raw that entered, the weight
+/// that scaled it, and the contribution it made. *"Why did this score
+/// 0.62?"* answers as arithmetic, not narrative: the six contributions
+/// sum — bit-exactly, in enum order — to the total. The pre-normalisation
+/// values are recoverable from the candidate plus the terms (the scorer
+/// is a pure function of both), so the breakdown loses nothing.
+///
+/// \par The decision context — non-omniscience by signature
+/// No scoring function takes a \c WorldState, a \c CharacterId, a clock or
+/// any world-layer handle: the include list cannot even name them. The
+/// decision context **is** the evaluation set plus the caller-supplied
+/// terms (SIM-021 §5.1: the set is *"self-contained (no re-querying
+/// needed to score)"*), and AC4 (*"the evaluator does not inspect
+/// information outside the decision context"*) is structural — there is
+/// no convention to uphold, only a signature to violate. The set's
+/// filters are not re-litigated either: collection already applied
+/// eligibility, validity and premise; scoring trusts its input.
+/// Consequences recorded, not overlooked: elapsed-time factors would need
+/// a clock the set deliberately does not carry; distance-based effort
+/// would need the agent's position; knowledge reads belong to collection.
+///
+/// \par Terms: centralised and configurable
+/// Every authored number lives in one \c EvaluationTerms aggregate; the
+/// single tuning point is \c kDefaultEvaluationTerms, an \c inline
+/// constexpr table (*"tuning is a table edit"* — SIM-020 §5.1's billing,
+/// the \c kGenerationRules precedent). The scorers take terms as a
+/// parameter defaulting to it, so future callers (per-character
+/// personalities, an editor inspector) can pass custom terms per call.
+/// Compile-time guards on the default: completeness, range/finiteness,
+/// and the weight sum.
+///
+/// \par What scoring is not
+/// Not a ranking (the scored output mirrors the set's order verbatim;
+/// ordering, tie-breaks and hysteresis are SIM-023's selection policy —
+/// proposal D3), not a decision (the selector is the sole switching
+/// authority), not stored anywhere (the set stores no scores — SIM-021
+/// §5.1 — the manager stores none — SIM-019 §3.10 — and a score is a
+/// returned value), and not an event publisher (scoring changes nothing,
+/// so it publishes nothing). Priority and score vocabularies never mix:
+/// the committed priority is an *input* here, never an output, and no
+/// score is ever written back as a priority (SIM-019 D3).
+///
+/// \par Determinism
+/// A pure function of value inputs: no randomness, no clock, no
+/// iteration-order dependence, no hidden state. Enum order is the
+/// summation order and every product is a single IEEE-754 multiply, so
+/// the same candidate scored with the same terms produces a
+/// bit-identical \c UtilityScore, always (pinned by the suite's
+/// repeat-scoring and world-mutation tests).
+///
+/// \par Fail-safe posture
+/// Non-finite raw inputs (NaN/±inf — possible on the unvalidated
+/// definition seeds and runtime-supplied terms) contribute zero to their
+/// factor and poison nothing; out-of-range finite values clamp to the
+/// bound; a garbage type enumerator scores its per-type factors zero
+/// (fail-closed index guard); nothing throws (the per-candidate scorers
+/// are \c noexcept; the set-level one is vector-returning, the
+/// codebase-wide posture). An empty set scores to an empty scored set.
+
+#include "barricade/world/objective_candidates.hpp"
+
+#include <cstddef>
+#include <iterator>
+#include <limits>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace barricade {
+
+// ---------------------------------------------------------------------------
+// The factor vocabulary
+// ---------------------------------------------------------------------------
+
+/// \brief One of the six scored considerations (the ticket's factor list).
+///
+/// Closed enum, appended to only — the \c ObjectiveType / \c GenerationRuleId
+/// pattern, and the policy key of the terms table's weight array: the enum
+/// is a policy key, the side table is indexed by it, completeness is a
+/// compile-checked fact. **Declaration order is load-bearing**: index \c i
+/// is the weight of factor \c i in \c EvaluationTerms::weights and the
+/// \c i-th breakdown entry in \c UtilityScore::factors, and enum order is
+/// the score's summation order (a documented determinism fact — float
+/// addition is not associative, so fixing the order fixes the result
+/// bit-for-bit).
+enum class UtilityFactor {
+  kPriority,         ///< The candidate's explicit priority, clamped.
+  kUrgency,          ///< The definition's urgency seed, clamped.
+  kExpectedBenefit,  ///< The type's benefit prior.
+  kRisk,             ///< The type's risk prior — semantic, never a
+                     ///< probability (proposal §3.9).
+  kTimeEffort,       ///< The type's effort prior.
+  kCommitment,       ///< Standing: primary > secondary > unheld.
+  kCount,            ///< Sentinel: never a real factor; keeps the
+                     ///< completeness static_asserts compile-checked.
+};
+
+/// \brief Every utility factor, in enum declaration order.
+inline constexpr UtilityFactor kAllUtilityFactors[] = {
+    UtilityFactor::kPriority,     UtilityFactor::kUrgency,
+    UtilityFactor::kExpectedBenefit, UtilityFactor::kRisk,
+    UtilityFactor::kTimeEffort,   UtilityFactor::kCommitment};
+
+/// \brief The number of utility factors (\c kCount as \c std::size_t).
+inline constexpr std::size_t kUtilityFactorCount =
+    static_cast<std::size_t>(UtilityFactor::kCount);
+
+static_assert(
+    std::size(kAllUtilityFactors) == kUtilityFactorCount,
+    "every UtilityFactor must appear in kAllUtilityFactors, in enum "
+    "declaration order");
+
+/// Generative membership/order check: index \c i holds exactly the \c i-th
+/// declared factor (the \c kObjectiveTypesInOrder precedent — a size-only
+/// assert cannot catch a duplicate replacing a missing one; this can).
+template <std::size_t... Is>
+constexpr bool kUtilityFactorsInOrder(std::index_sequence<Is...>) {
+  return ((kAllUtilityFactors[Is] == static_cast<UtilityFactor>(Is)) && ...);
+}
+
+static_assert(
+    kUtilityFactorsInOrder(std::make_index_sequence<kUtilityFactorCount>{}),
+    "kAllUtilityFactors must hold every UtilityFactor exactly once, in "
+    "enum declaration order");
+
+// ---------------------------------------------------------------------------
+// The terms — the centralised, configurable surface
+// ---------------------------------------------------------------------------
+
+/// \brief One objective type's prior values: the three per-type factors.
+///
+/// The row the benefit/risk/effort factors read, indexed by \c
+/// ObjectiveType (the policy key — \c objectives.md bills \c
+/// "scoring weights (SIM-022)" against it). M2 priors: authored
+/// expectations, not measurements — there are no attributes, threat facts
+/// or plans to measure with, and the decision context (the set) carries
+/// no position or danger. Replaceable when the input tickets land
+/// (SIM-030/031 attributes/personality, SIM-040/041 threat knowledge) —
+/// the factor slots and the breakdown survive the swap.
+struct PerTypeTerms {
+  float benefit; ///< Expected-benefit raw for the type, [0, 1].
+  float risk;    ///< Risk raw for the type, [0, 1].
+  float effort;  ///< Time/effort raw for the type, [0, 1].
+};
+
+static_assert(std::is_trivially_copyable_v<PerTypeTerms>,
+              "PerTypeTerms must be a plain value: the terms table is "
+              "data and rows must be copyable by value");
+
+static_assert(std::is_aggregate_v<PerTypeTerms>,
+              "PerTypeTerms must be a pure aggregate: every field is data, "
+              "authored in the table");
+
+/// \brief Every authored number the scorer knows: weights, per-type
+/// priors, commitment values.
+///
+/// One aggregate carries the whole configuration — *"keep evaluation terms
+/// centralised and configurable"* — and the single tuning point is \c
+/// kDefaultEvaluationTerms: tuning is a table edit (SIM-020 §5.1's
+/// billing, the \c kGenerationRules precedent). The scorers take terms as
+/// a parameter defaulting to it, so a caller with a different model (a
+/// personality, an inspector experiment) passes its own; runtime-supplied
+/// terms bypass the compile-time guards by their nature, and the
+/// normaliser (\c kUnitClamp) is their fail-closed net — every raw and
+/// every weight passes through it at the arithmetic site.
+///
+/// The guards on the default are compile-checked, not conventional:
+/// every value finite and within [0, 1] (the range check subsumes
+/// finiteness — NaN fails \c v >= 0.0f), one row per \c ObjectiveType,
+/// and the weights summing to 1.0 within a documented tolerance (decimal
+/// weights are not exact binary floats; the tolerance — 1e-5 — is the
+/// determinism-relevant fact, and the suite pins the default's actual
+/// sum).
+struct EvaluationTerms {
+  /// Per-factor weights, indexed by \c UtilityFactor — declaration-order
+  /// aligned (the enum is the policy key). Sums to 1.0 within tolerance,
+  /// every entry strictly positive (the fold below): a weight omitted from
+  /// \c kDefaultEvaluationTerms' aggregate init would value-initialise to
+  /// 0.0f — in-range and sum-neutral, hence silently invisible — so the
+  /// positivity fold makes the omission a build-breaking act (SIM-022 §7,
+  /// review MAJOR-1). Zeroing a factor's weight is therefore a deliberate,
+  /// build-forced decision, not an oversight.
+  float weights[kUtilityFactorCount];
+  /// One prior row per objective type, indexed by \c ObjectiveType
+  /// (the \c kObjectiveTargetKinds pattern: enum is the policy key, the
+  /// side table is indexed by it).
+  PerTypeTerms byType[kObjectiveTypeCount];
+  /// Commitment raw for a held entry in the primary slot.
+  float commitmentPrimary;
+  /// Commitment raw for a held entry in a secondary slot.
+  float commitmentSecondary;
+  /// Commitment raw for a generated (unaccepted) candidate.
+  float commitmentUnheld;
+};
+
+static_assert(std::is_trivially_copyable_v<EvaluationTerms>,
+              "EvaluationTerms must be a plain value: the default table is "
+              "constexpr data and terms must be copyable by value");
+
+static_assert(std::is_aggregate_v<EvaluationTerms>,
+              "EvaluationTerms must be a pure aggregate: every field is "
+              "data, authored in the table");
+
+/// \brief The default terms: the single tuning point (SIM-022 §3.3).
+///
+/// Weights: priority leads (0.30 — the channel the manager and SIM-028
+/// already author); benefit (0.20) and urgency (0.15) share the middle
+/// (what a goal is worth vs. how pressing it is); risk (0.15) and effort
+/// (0.10) guard against reckless or expensive pursuit; commitment (0.10)
+/// is the smallest — a bias, not a veto (SIM-023's hysteresis is the real
+/// stickiness mechanism). Per-type priors and commitment values are M2
+/// placeholders in the same spirit as SIM-020's rule-table priorities:
+/// sensible, centralised, one-number-editable (proposal §3.2's table).
+inline constexpr EvaluationTerms kDefaultEvaluationTerms = {
+    {0.30f, 0.15f, 0.20f, 0.15f, 0.10f, 0.10f},
+    // Weights, in kAllUtilityFactors order: priority, urgency, benefit,
+    // risk, effort, commitment. Σ = 1.0 within the guard's tolerance.
+    // Per-type priors {benefit, risk, effort}, in kAllObjectiveTypes
+    // order — M2 placeholders (proposal §3.2's table):
+    {{0.5f, 0.3f, 0.5f}, // kMoveToLocation — baseline travel goal
+     {0.7f, 0.4f, 0.4f},   // kFollow — staying with the group is the
+                           //   surviving generation rule's business
+     {0.3f, 0.1f, 0.1f},   // kStay — safe and cheap, low upside
+     {0.6f, 0.6f, 0.7f},   // kInvestigate — walking toward the unknown:
+                           //   valuable, risky, expensive
+     {0.4f, 0.2f, 0.2f}},  // kAvoidArea — the goal *is* safety, but
+                           //   proximity to the feared area costs
+    1.0f, // commitmentPrimary — full standing bias.
+    0.5f, // commitmentSecondary — partial.
+    0.0f  // commitmentUnheld — none; the bias is "what's in hand".
+};
+
+/// \brief True iff every authored value in \c terms is finite and within
+/// [0, 1] — the compile-time guard for the default table (the
+/// \c kGenerationPrioritiesFinite precedent; the range check subsumes
+/// finiteness: NaN fails \c v >= 0.0f, so a non-finite value fails the
+/// guard). Runtime-supplied terms are the caller's responsibility; the
+/// scorer's normaliser is their fail-closed net (every raw and every
+/// weight passes through it at the arithmetic site).
+constexpr bool kEvaluationTermsValuesValid(const EvaluationTerms &terms) noexcept {
+  for (float weight : terms.weights) {
+    if (!(weight >= 0.0f && weight <= 1.0f)) {
+      return false;
+    }
+  }
+  for (const PerTypeTerms &row : terms.byType) {
+    if (!(row.benefit >= 0.0f && row.benefit <= 1.0f) ||
+        !(row.risk >= 0.0f && row.risk <= 1.0f) ||
+        !(row.effort >= 0.0f && row.effort <= 1.0f)) {
+      return false;
+    }
+  }
+  return terms.commitmentPrimary >= 0.0f && terms.commitmentPrimary <= 1.0f &&
+         terms.commitmentSecondary >= 0.0f &&
+         terms.commitmentSecondary <= 1.0f && terms.commitmentUnheld >= 0.0f &&
+         terms.commitmentUnheld <= 1.0f;
+}
+
+static_assert(kEvaluationTermsValuesValid(kDefaultEvaluationTerms),
+              "every value in kDefaultEvaluationTerms must be finite and "
+              "within [0, 1] (SIM-022 D6's compile-time half)");
+
+static_assert(std::size(kDefaultEvaluationTerms.byType) == kObjectiveTypeCount,
+              "kDefaultEvaluationTerms must carry one prior row per "
+              "ObjectiveType — the enum is the policy key");
+
+/// \brief The weights' sum — the guard's arithmetic, exposed because the
+/// suite pins the default's actual sum (a pinned evaluated value beats a
+/// pinned ideal when decimal weights meet binary floats).
+inline constexpr float kTermsWeightSum(const EvaluationTerms &terms) noexcept {
+  float sum = 0.0f;
+  for (float weight : terms.weights) {
+    sum += weight;
+  }
+  return sum;
+}
+
+/// The weight-sum guard: 1.0 within tolerance. Exact equality is not the
+/// right contract — 0.30f/0.15f/... are not exact binary floats and their
+/// constexpr sum need not be bit-1.0; the tolerance is the
+/// determinism-relevant fact, and the default's actual sum is pinned in
+/// the test suite (proposal §5).
+static_assert(kTermsWeightSum(kDefaultEvaluationTerms) >= 1.0f - 1e-5f &&
+                  kTermsWeightSum(kDefaultEvaluationTerms) <= 1.0f + 1e-5f,
+              "kDefaultEvaluationTerms weights must sum to 1.0 within "
+              "tolerance — a score is a convex combination of [0, 1] raws");
+
+/// \brief True iff every weight is strictly positive (and non-NaN —
+/// \c !(w > 0.0f) fails for NaN too). The third guard, and the one that
+/// closes the aggregate-init omission gap: a missing weight entry in
+/// \c kDefaultEvaluationTerms value-initialises to 0.0f, which the range
+/// guard (0.0f is in [0, 1]) and the sum guard (1.0 + 0.0 = 1.0) would
+/// both wave through silently; requiring strict positivity makes the
+/// omission fail the build at the default table — the
+/// \c kGenerationRules size-assert precedent's intent (SIM-022 §7, review
+/// MAJOR-1). A zero default weight is thus a deliberate, build-forced
+/// act: remove the factor or raise the guard on purpose.
+constexpr bool kUtilityWeightsPositive(const EvaluationTerms &terms) noexcept {
+  for (float weight : terms.weights) {
+    if (!(weight > 0.0f)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static_assert(kUtilityWeightsPositive(kDefaultEvaluationTerms),
+              "every weight in kDefaultEvaluationTerms must be strictly "
+              "positive — an omitted aggregate-init weight would otherwise "
+              "value-initialise to 0.0f and pass the range and sum guards "
+              "silently (SIM-022 review MAJOR-1)");
+
+/// \brief Clamp \c value into [0, 1], fail-closed on non-finite input.
+///
+/// The normaliser every raw input passes before entering the arithmetic
+/// (proposal §3.7, D6): finite values in [0, 1] pass through unchanged;
+/// finite values outside clamp to the bound (a priority of 1.7 reads as
+/// 1.0 — "maximally important" survives; the exact magnitude was
+/// out-of-scale anyway); **non-finite values (NaN, ±inf) return 0.0f** —
+/// the NaN self-equality test is the \c kGenerationPriorityIsFinite
+/// precedent, and a non-finite raw contributes nothing to its factor and
+/// poisons nothing (\c UtilityScore::total stays finite because every
+/// addend is). The normaliser is where SIM-017 D8's first-consumer fork
+/// is exercised — *"demand finite values at the scoring boundary"* —
+/// instead of validated \c ObjectiveDefinition construction (which would
+/// ripple through every by-value holder copy).
+constexpr float kUnitClamp(float value) noexcept {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  if (value != value) {
+    return 0.0f; // NaN: fail closed.
+  }
+  if (value == kInf) {
+    return 0.0f; // +infinity: broken, not "maximally important" — fail
+                 // closed (the fail-safe posture, not a fail-optimistic
+                 // one).
+  }
+  if (value < 0.0f) {
+    return 0.0f; // -infinity included: fail closed.
+  }
+  return value > 1.0f ? 1.0f : value;
+}
+
+// ---------------------------------------------------------------------------
+// The score and the breakdown
+// ---------------------------------------------------------------------------
+
+/// \brief One factor's accounted contribution: what entered, what scaled
+/// it, what it made.
+///
+/// The breakdown's atom — the explanation unit (AC1). \c raw is the
+/// factor's normalised input in [0, 1] (after \c kUnitClamp); \c weight
+/// is the terms' weight for the factor; \c weighted is \c raw × \c weight
+/// — a single IEEE-754 multiply, no fused or reassociated forms. The
+/// pre-normalisation value (an unclamped priority, a NaN seed) is
+/// recoverable from the candidate plus the terms — the scorer is a pure
+/// function of both — so the breakdown loses nothing the caller cannot
+/// recompute.
+struct FactorTerm {
+  float raw;      ///< The normalised input, [0, 1].
+  float weight;   ///< The factor's weight from the terms.
+  float weighted; ///< raw * weight — the contribution to the total.
+};
+
+static_assert(std::is_trivially_copyable_v<FactorTerm>,
+              "FactorTerm must be a plain value: scores are copied and "
+              "compared by value, and the determinism tests compare bits");
+
+static_assert(std::is_aggregate_v<FactorTerm>,
+              "FactorTerm must be a pure aggregate: every field is data, "
+              "computed by the scorer");
+
+/// \brief One candidate's utility score: the total plus the breakdown.
+///
+/// \c total is the sum of the six \c weighted contributions **in enum
+/// order** — a documented determinism fact (float addition is not
+/// associative; fixing the order fixes the result bit-for-bit), and it
+/// makes the explainability pin exact: Σ \c factors[i].weighted ==
+/// \c total, bit-identically. With the terms' guards holding, the total
+/// is a convex combination of [0, 1] values: a score in [0, 1], always.
+///
+/// A score is a **returned value**: stored nowhere — not in the set
+/// (SIM-021 §5.1), not in the manager (SIM-019 §3.10), not in the world —
+/// and it never becomes a priority (SIM-019 D3: the two vocabularies
+/// never mix). Ranking is not here either: the total is a number to
+/// compare, not an ordering — tie-breaks, hysteresis and the switching
+/// decision are SIM-023's selection policy (proposal D3).
+struct UtilityScore {
+  float total; ///< Σ weighted, enum order; [0, 1] under the terms guards.
+  FactorTerm factors[kUtilityFactorCount]; ///< Per-factor accounting,
+                                           ///< indexed by \c UtilityFactor.
+};
+
+static_assert(std::is_trivially_copyable_v<UtilityScore>,
+              "UtilityScore must be a plain value: scores are copied, "
+              "compared and digested by value");
+
+static_assert(std::is_aggregate_v<UtilityScore>,
+              "UtilityScore must be a pure aggregate: every field is data, "
+              "computed by the scorer");
+
+/// \brief A scored evaluation set: per-factor scores mirroring the set.
+///
+/// \c held[i] is the score of \c set.held[i] and \c generated[i] of \c
+/// set.generated[i] — **index-aligned with the input set, set order
+/// preserved verbatim** (slot order for held, production order for
+/// generated; the mirror contract, proposal §3.5). The vector *is* the
+/// origin: no origin field, no payload copies (no duplication of the
+/// candidates, no drift between what was scored and what the set holds)
+/// — SIM-021 D6's rationale extended to the output side.
+///
+/// A mirror, not a ranking: nothing here sorts or compares entries —
+/// ordering for selection is SIM-023's call (its ACs are tie-break and
+/// hysteresis policy), and a shipped tie-break would pre-empt the
+/// selector's one genuinely open design question. An empty set scores to
+/// an empty scored set: "nothing to score" is the mirror of the set's
+/// "no candidates" state — a value, not an absence.
+struct ObjectiveScoreSet {
+  std::vector<UtilityScore> held;      ///< Index-aligned with \c
+                                       ///< ObjectiveCandidateSet::held.
+  std::vector<UtilityScore> generated; ///< Index-aligned with \c
+                                       ///< ObjectiveCandidateSet::generated.
+};
+
+static_assert(std::is_aggregate_v<ObjectiveScoreSet>,
+              "ObjectiveScoreSet must be a pure aggregate: both vectors are "
+              "data, supplied by scoring — no constructor, no behaviour, no "
+              "ranking (SIM-022 D3)");
+
+// ---------------------------------------------------------------------------
+// The entry points
+// ---------------------------------------------------------------------------
+
+/// \brief Score one held candidate.
+///
+/// Reads exactly three things from the entry — the definition's \c type
+/// (the per-type prior key) and \c urgencyDefault (the urgency seed), the
+/// committed \c priority, and the \c slot (the commitment standing) — and
+/// nothing else: \c progress, \c source, \c startedAt and \c
+/// priorityDefault are deliberately not inputs (proposal §3.2/§5 — the
+/// explicit priority channel is authoritative; no factor is billed for
+/// progress or source; elapsed time would need a clock the set does not
+/// carry). The set's filters are not re-litigated: an entry here is
+/// already eligible and world-valid (collection is the gate), so no
+/// validity, status or liveness check exists to perform.
+///
+/// Pure and \c noexcept: no world, no clock, no allocation, no throwing.
+/// Same entry + same terms → bit-identical score (§3.8's determinism
+/// facts: enum-order summation, single multiplies).
+///
+/// \param entry the held candidate (an \c ObjectiveCandidateSet entry, or
+///   any value-constructed equivalent — scoring reads no world state)
+/// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
+UtilityScore scoreObjective(const ObjectiveEntry &entry,
+                            const EvaluationTerms &terms = kDefaultEvaluationTerms) noexcept;
+
+/// \brief Score one generated candidate.
+///
+/// Reads the definition's \c type and \c urgencyDefault, the candidate's
+/// explicit (rule-table) \c priority, and the terms' unheld commitment
+/// value — the generated half of the commitment factor, with no slot to
+/// read. The same three non-inputs as the held overload (\c rule provenance
+/// is diagnostics' handle, not a scored input — SIM-020's candidate docs).
+///
+/// Pure and \c noexcept; same guarantees as the held overload. The two
+/// overloads share one arithmetic path internally, so a candidate scored
+/// through either sees identical per-factor behaviour (AC2's independence
+/// is a property of the factors, not of the origin).
+///
+/// \param candidate the generated candidate (an \c
+///   ObjectiveCandidateSet entry, or any value-constructed equivalent)
+/// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
+UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
+                            const EvaluationTerms &terms = kDefaultEvaluationTerms) noexcept;
+
+/// \brief Score a whole evaluation set — the mirror.
+///
+/// Loops the set's two vectors through the matching overload; nothing
+/// else. The output is index-aligned with the input (\c scored.held[i] ↔
+/// \c set.held[i], likewise generated), set order preserved verbatim, no
+/// sorting, no comparison across entries, no storage (the scored set is a
+/// returned value). An empty set scores to an empty scored set.
+///
+/// Not \c noexcept: it allocates (the vectors), the codebase-wide
+/// vector-returning posture (\c collectObjectiveCandidates' shape) —
+/// \c bad_alloc excepted, nothing else throws.
+///
+/// \param set the evaluation set (SIM-021's output) — read-only
+/// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
+ObjectiveScoreSet scoreObjectiveSet(const ObjectiveCandidateSet &set,
+                                    const EvaluationTerms &terms = kDefaultEvaluationTerms);
+
+} // namespace barricade

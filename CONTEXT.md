@@ -83,13 +83,25 @@ generation rules that reads only what the agent itself believes and
 holds, proposing wants it can justify from its own knowledge (SIM-020);
 the ones eligible for evaluation — active holdings plus live proposals
 whose premises still hold — are assembled by collection into an
-evaluation set that carries no scores and decides nothing (SIM-021).
+evaluation set that carries no scores and decides nothing (SIM-021);
+the set's candidates are then weighed into explainable utility scores —
+weighted factors from one central terms table, computed from the set
+alone, stored nowhere (SIM-022).
 An agent holds up to three at once —
 one primary and two secondary — each with an explicit priority, held by
 the objective manager (SIM-019), which stores them and enforces the
 insertion/replacement/suspension/removal rules while scoring and
 selection stay elsewhere.
 _Avoid_: intent, mission, task
+
+**Utility score**:
+One candidate objective's worth as evaluated: a number between 0 and 1
+plus a per-factor breakdown — priority, urgency, expected benefit, risk,
+time/effort and existing commitment, weighted by one central terms table
+(SIM-022). A score is explainable arithmetic, never a probability: it
+weighs a candidate, it neither ranks nor decides (selection is SIM-023's),
+and it is stored nowhere — scores live only as returned values.
+_Avoid_: rating, value, importance
 
 ### Perception
 

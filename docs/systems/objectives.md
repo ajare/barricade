@@ -634,19 +634,163 @@ a turn today, so the sweep is provably a no-op inside simulation runs.
 The decision chain — collect → score → select — wires at SIM-023, the
 set's first consumer.
 
+## Scoring: the utility evaluation
+
+SIM-022 adds the pipeline's third stage — **score**. It turns an
+evaluation set into *scores with breakdowns*: one number per candidate,
+between 0 and 1, plus a per-factor accounting of why that number. It is
+the issue's `UtilityEvaluator` — kept as the documented concept name —
+shipped in the stateless layer's house shape: free functions
+(`scoreObjective` overloads, `scoreObjectiveSet`) over value types,
+configured by one terms aggregate.
+
+### The six factors and where they come from
+
+The ticket names six factors; each produces one normalised raw in [0, 1]
+per candidate. The honest constraint shaping every choice: M2 has no
+attributes (`CharacterProperties` is empty), no threat facts (knowledge
+is `kPosition`/`kRoom` only), no actions or plans — and the decision
+context is the set alone. So the world-dynamic versions of benefit/risk/
+effort cannot be computed, and what ships are **type-level priors**:
+authored expectations, centralised in the terms table, replaceable when
+the input tickets land.
+
+| Factor | Raw input (M2) | Source |
+|---|---|---|
+| Priority | the candidate's explicit priority, clamped | held: the committed priority; generated: the rule table's |
+| Urgency | `definition.urgencyDefault`, clamped | the definition seed — zero in every authored table today, honestly |
+| Expected benefit | the type's benefit prior | `EvaluationTerms::byType`, keyed by `ObjectiveType` |
+| Risk | the type's risk prior | same — semantic, never a probability |
+| Time/effort | the type's effort prior | same |
+| Existing commitment | the standing: primary > secondary > unheld | `ObjectiveEntry::slot`, or unheld for generated |
+
+Two inputs are deliberately **not** read: `priorityDefault` (the
+explicit priority is the authoritative channel; reading the seed too
+would double-count) and `progress`/`source` (no factor is billed for
+them; the executor writes progress, and player intent enters through the
+explicit priority channel SIM-028 controls). The scoring API takes no
+`WorldState`, no agent, no clock — non-omniscience is structural: the
+include list cannot even name them. Consequences recorded: elapsed-time
+factors would need a clock the set deliberately does not carry;
+distance-based effort would need the agent's position; knowledge reads
+belong to collection, whose output scoring trusts unfiltered.
+
+### The terms: one table, the whole configuration
+
+Every authored number lives in one `EvaluationTerms` aggregate — six
+factor weights (summing to 1.0, compile-checked within tolerance), one
+`PerTypeTerms` row per `ObjectiveType` (the policy-key billing:
+`objectives.md` always said scoring weights are looked up by type), and
+the three commitment values. The single tuning point is
+`kDefaultEvaluationTerms`, an `inline constexpr` table — *tuning is a
+table edit*, the `kGenerationRules` precedent. The scorers take terms as
+a parameter defaulting to it, so future callers (per-character
+personalities, an editor inspector) can pass custom terms per call;
+runtime-supplied terms bypass the compile-time guards by their nature,
+and the normaliser is their fail-closed net — every raw *and* every
+weight passes through it at the arithmetic site, so no hand-built terms
+value can poison a total.
+
+This ticket also establishes **the [0, 1] scale** SIM-020's D11 note
+anticipated ("the scale is established when SIM-022/028 land"): the
+rule table's 0.5f placeholder sits mid-scale untouched, and player-order
+priorities (SIM-028) have a documented range to author into. Out-of-range
+finite values clamp to the bound; non-finite values (NaN, ±inf)
+contribute zero to their factor and poison nothing — the fail-closed
+posture, exercised as SIM-017's first-consumer fork ("demand finite
+values at the scoring boundary") without touching `ObjectiveDefinition`.
+
+### Appending a factor
+
+The enum-growth recipe, mirroring the generation rule table's (the
+guards below are what make each step build-visible — proposal §5.1):
+
+1. Add the factor value to `UtilityFactor`, **last**, before `kCount`
+   (enum order *is* the summation order — inserting mid-list would change
+   every bit-exact total; appending keeps them stable).
+2. Add it to `kAllUtilityFactors` in the same position (the generative
+   order static_assert fails the build on any mismatch).
+3. Add its weight to `kDefaultEvaluationTerms.weights` — strictly
+   positive; an omitted entry value-initialises to 0.0f and the
+   positive-weight fold fails the build (the silent-omission class the
+   review found is closed here).
+4. If the factor is per-type, add its column to `PerTypeTerms` and a
+   value to every `byType` row (the row-count static_assert catches
+   missing rows; the value guard catches out-of-range entries).
+5. Add its raw to `scoreFromFactors`' `raws` initialiser list — the
+   deduced-size array's size static_assert fails the build on a missing
+   entry (the same silent-omission class, closed at the arithmetic site).
+6. Update the test pins: case 1's golden table, case 2's independence
+   probe, case 9's explainability matrix.
+
+### The breakdown is the explanation
+
+`UtilityScore` carries the total plus, per factor, the raw that entered,
+the weight that scaled it, and the contribution it made. *"Why did this
+score 0.62?"* answers as arithmetic, not narrative: the six contributions
+sum — bit-exactly, in enum order — to the total. The total is the sum of
+`raw × weight` in `UtilityFactor` declaration order (float addition is
+not associative; fixing the order fixes the result bit-for-bit), and
+with the terms' guards holding it is a convex combination of [0, 1]
+values: a score between 0 and 1, always. The same inputs always produce
+the same score, bit-identically — a pure function of (candidate, terms),
+pinned by repeat-scoring and by a world-mutation test (score a collected
+set, destroy targets and advance time underneath it, re-score the frozen
+set: identical bits).
+
+### What scoring is not
+
+Not a **ranking**: the scored output (`ObjectiveScoreSet`) mirrors the
+input set index-for-index, set order preserved verbatim — ordering,
+tie-breaks and hysteresis are SIM-023's selection policy (SIM-022 D3;
+the earlier "ranking is SIM-022's" wordings were amended when it landed).
+Not a **decision** — the selector is the sole switching authority. Not
+**stored** anywhere: the set stores no scores (SIM-021 §5.1), the manager
+stores none (SIM-019 §3.10), and a score is a returned value; the
+committed priority is an *input* here, never an output, and no score ever
+becomes a priority (SIM-019 D3). Not an **event publisher**: scoring
+changes nothing, so it publishes nothing. The commitment factor is
+*standing, not duration* — a scoring-side bias ("what's in hand scores
+higher, all else equal"), deliberately distinct from SIM-023's
+selector-side hysteresis (switching thresholds).
+
+### The attribute posture
+
+Factors are **semantic quantities, not probabilities**: a risk raw of
+0.6 means "pursuing this type is fairly risky", never "60% chance of
+failure" — no expectation arithmetic reads them as likelihoods. The terms
+seam is the recorded landing zone for the ticket's fifth detail: when
+attributes (SIM-030) and personality (SIM-031) exist, they influence the
+relevant factors' raws — whether by per-character `EvaluationTerms` or a
+modifier step inside the scorers — without the factor enum, the breakdown
+or SIM-023's consumption ever changing. M2 builds no attribute plumbing:
+there is none to plumb, and the decision context forbids inventing reads.
+
+### Wiring status
+
+Under the wiring ruling SIM-021 inherited (proposal D7), scoring is a
+library: `scoreObjectiveSet` is callable on demand (diagnostics, the
+future selector), nothing wires it into a turn, and the decision chain —
+sweep → collect → score → select → commit/replace — lands at SIM-023,
+the chain's first consumer.
+
 ## What is deliberately absent
 
-From this layer even after SIM-021: no **scoring** (SIM-022), no
-**selection** — every *switching* decision
-belongs to SIM-023, and no explicit promote/demote API exists yet (no
-consumer; SIM-023 is the anticipated first one). The validity **sweep**
-exists (SIM-021) as a callable composition path; what is absent is its
-per-tick run — the decision chain wires at SIM-023. Also absent: plan or
-action types (SIM-024 onward) and differential persistence semantics
-(SIM-026/027). The manager stores and rules; it does not decide *what an
-agent should want* — that is the generation/scoring/selection pipeline's
-job, and the separation is structural (the header cannot name a scoring
-type), not a convention.
+From this layer even after SIM-022: no **selection** — every *switching*
+decision belongs to SIM-023, along with ranking, tie-breaks and
+hysteresis (SIM-022 ships scores, not order), and no explicit
+promote/demote API exists yet (no consumer; SIM-023 is the anticipated
+first one). The validity **sweep** still exists (SIM-021) as a callable
+composition path, and **scoring** (SIM-022) as callable free functions
+over the set; what is absent is their per-tick run — the decision chain
+wires at SIM-023. Also absent: attribute modifiers (SIM-030/031), threat-aware
+risk (SIM-040/041), distance-based effort, progress-aware scoring, plan
+or action types (SIM-024 onward) and differential persistence semantics
+(SIM-026/027). The manager stores and rules; scoring weighs but does not
+decide; selection decides *what an agent pursues* — the pipeline's job
+as a whole, and the separations are structural (the candidates header
+cannot name a scoring type; scoring takes no world handle), not a
+convention.
 
 ## Determinism
 
@@ -677,7 +821,12 @@ time — slot order for held entries, production order for generated ones,
 no randomness, no timestamps; the sweep's two passes are slot-ordered and
 its endings are the wrappers' (deterministic by SIM-019's total order).
 Two identical worlds produce bit-identical sets and sweep effects (pinned
-by a two-world test).
+by a two-world test). SIM-022 extends it to scoring: the scorers are pure
+functions of (candidate, terms) — no world, no clock, no randomness, no
+hidden state — enum order is the summation order and every product is a
+single IEEE-754 multiply, so the same inputs produce a bit-identical
+score (pinned by repeat scoring and by a world-mutation test that varies
+the world underneath a frozen set and re-scores it to identical bits).
 
 ## Boundaries
 
@@ -699,8 +848,15 @@ by a two-world test).
   staleness never invalidates what is *held*; it only retires unaccepted
   proposals.
 - **Storage vs scoring**: the manager holds accepted objectives and their
-  committed importance; scoring weighs candidates (held or not) with
-  factor breakdowns. Neither reads the other's numbers.
+  committed importance; scoring reads that number as one input among six
+  but never writes one back — no score is stored in the set or the
+  manager, and a score never becomes a priority (SIM-019 D3: neither
+  reads the other's numbers; SIM-022 makes the asymmetry concrete).
+- **Scoring vs selection**: scoring weighs candidates with factor
+  breakdowns and ships scores, not order — the scored set mirrors the
+  evaluation set's order verbatim; ranking, tie-breaks, hysteresis and
+  every switching decision belong to SIM-023's selection policy (SIM-022
+  D3).
 - **Holdings vs decisions**: the manager maintains the invariant
   (committed-to-something-when-possible) and rejects; every *choice* —
   which candidate to pursue, when to switch, when to drop — belongs to
@@ -718,9 +874,12 @@ by a two-world test).
   not shared storage.
 - **Candidates vs scoring**: the evaluation set is data — eligible
   holdings and live proposals, filters applied, no score field, no
-  ranking; scoring weighs candidates with factor breakdowns and stores
-  nothing in the set. Neither reads the other's numbers, and the header
-  cannot name a scoring type.
+  ranking; scoring (SIM-022) weighs candidates with factor breakdowns as
+  pure functions of the set and the terms table, re-filters nothing
+  (collection's output is trusted input) and stores nothing in the set.
+  The separation is structural in both directions: the candidates header
+  cannot name a scoring type, and the scoring header takes no world
+  handle.
 - **Collection vs sweep**: collection is the const half — it assembles
   and reports, never mutates and never publishes; the sweep is the
   ticket's only mutator, ending invalid holdings through the manager's
@@ -739,7 +898,8 @@ by a two-world test).
 - Proposal (SIM-019): [sim-019-objective-manager.md](../proposals/sim-019-objective-manager.md)
 - Proposal (SIM-020): [sim-020-personal-objective-generation.md](../proposals/sim-020-personal-objective-generation.md)
 - Proposal (SIM-021): [sim-021-objective-candidate-generation.md](../proposals/sim-021-objective-candidate-generation.md)
-- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21)
+- Proposal (SIM-022): [sim-022-objective-utility-evaluation.md](../proposals/sim-022-objective-utility-evaluation.md)
+- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21), [SIM-022 — #22](https://github.com/ajare/barricade/issues/22)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`

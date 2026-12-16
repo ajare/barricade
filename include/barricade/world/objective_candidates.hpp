@@ -103,7 +103,8 @@ class WorldState; ///< Free functions below take it by reference only.
 /// next generation run unchanged and never aliases pool storage.
 ///
 /// **What the set is not.** Not a ranking (order is slot/production order —
-/// ranking is SIM-022's), not a score sheet (no score field exists; scoring
+/// ranking and selection are SIM-023's, per SIM-022 D3: scoring ships
+/// scores, not order), not a score sheet (no score field exists; scoring
 /// stores nothing here — the manager's "storage separate from scoring"
 /// posture extends), not a decision (the selector is SIM-023's sole
 /// authority — SIM-020 §5.1). No owner field (the caller knows the agent)

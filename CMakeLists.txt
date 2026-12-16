@@ -57,6 +57,7 @@ add_library(barricade_core STATIC
   src/world/objective_manager.cpp
   src/world/objective_generation.cpp
   src/world/objective_candidates.cpp
+  src/world/objective_scoring.cpp
   src/world/orders.cpp
   src/world/perception.cpp
   src/world/room.cpp

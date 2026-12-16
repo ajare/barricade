@@ -1,0 +1,124 @@
+// SIM-022: Objective utility scoring — the evaluation layer. See
+// objective_scoring.hpp for the public surface and the design decisions
+// (D1-D7), docs/proposals/sim-022-objective-utility-evaluation.md for the
+// rationale, and docs/systems/objectives.md for the high-level concept doc.
+
+#include "barricade/world/objective_scoring.hpp"
+
+#include <cstddef>
+#include <vector>
+
+namespace barricade {
+
+namespace {
+
+/// The per-type prior row for \c type — fail-closed on a garbage type
+/// enumerator: an out-of-range index (hand-built definition, corrupted
+/// value) scores the three per-type factors zero instead of reading out
+/// of bounds (the \c generationRuleFor sentinel posture; the authored
+/// tables are compile-checked in range, so the guard is defense in
+/// depth).
+PerTypeTerms perTypeTermsFor(ObjectiveType type,
+                             const EvaluationTerms &terms) noexcept {
+  const std::size_t index = static_cast<std::size_t>(type);
+  return index < kObjectiveTypeCount ? terms.byType[index]
+                                     : PerTypeTerms{0.0f, 0.0f, 0.0f};
+}
+
+/// The one arithmetic path both overloads share: assemble the six raws
+/// (normalised, enum order), pair each with its weight, and sum in enum
+/// order — the determinism facts (single multiplies; fixed summation
+/// order) live here, once (proposal §3.8).
+///
+/// \c type keys the per-type row; \c priority, \c urgency and \c
+/// commitment arrive already resolved by the caller (each origin knows
+/// where its own numbers live — the committed priority, the definition's
+/// seed, the slot's standing), so the two overloads stay thin and the
+/// per-factor behaviour is identical across origins by construction.
+UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
+                              float commitment,
+                              const EvaluationTerms &terms) noexcept {
+  const PerTypeTerms row = perTypeTermsFor(type, terms);
+  // Deduced-size array + size assert (the kGenerationRules precedent,
+  // applied locally): a new factor whose raw entry is forgotten here would
+  // otherwise value-initialise to 0.0f — silently invisible, the same
+  // aggregate-init omission class the header's positive-weight fold
+  // closes (SIM-022 §7, review MAJOR-1). The assert makes the omission a
+  // build-breaking act at this site.
+  const float raws[] = {
+      kUnitClamp(priority),     // kPriority
+      kUnitClamp(urgency),      // kUrgency
+      kUnitClamp(row.benefit),  // kExpectedBenefit
+      kUnitClamp(row.risk),     // kRisk
+      kUnitClamp(row.effort),   // kTimeEffort
+      kUnitClamp(commitment)};  // kCommitment
+  static_assert(std::size(raws) == kUtilityFactorCount,
+                "scoreFromFactors must supply one raw per UtilityFactor, in "
+                "kAllUtilityFactors order — a missing entry would "
+                "value-initialise to 0.0f and pass silently (SIM-022 review "
+                "MAJOR-1)");
+
+  UtilityScore score{};
+  for (std::size_t factor = 0; factor < kUtilityFactorCount; ++factor) {
+    // The weight passes through the same normaliser as the raws: runtime
+    // terms bypass the compile-time guards by their nature, and a NaN
+    // weight would otherwise poison the total (0.0 × inf = NaN) — the
+    // fail-closed net must cover both channels (SIM-022 bug-hunt round,
+    // REAL BUG 1). The default weights are all in (0, 1] and pass through
+    // bit-exactly; an out-of-range finite weight clamps ("matters a lot"
+    // survives); a non-finite weight contributes zero. The breakdown
+    // reports the effective weight, so the explainability arithmetic
+    // (raw × weight == weighted) stays exact.
+    const float weight = kUnitClamp(terms.weights[factor]);
+    score.factors[factor].raw = raws[factor];
+    score.factors[factor].weight = weight;
+    score.factors[factor].weighted = raws[factor] * weight;
+    score.total += score.factors[factor].weighted;
+  }
+  return score;
+}
+
+} // namespace
+
+UtilityScore scoreObjective(const ObjectiveEntry &entry,
+                            const EvaluationTerms &terms) noexcept {
+  // The commitment factor is standing, not duration: the slot is the
+  // input (proposal §3.2). Anything but the primary slot reads the
+  // secondary value — the enum has two values and no sentinel, and a
+  // garbage slot fails toward the smaller bias (fail-closed posture).
+  const float commitment =
+      entry.slot == ObjectiveSlot::kPrimary ? terms.commitmentPrimary
+                                            : terms.commitmentSecondary;
+  return scoreFromFactors(entry.instance.definition.type, entry.priority,
+                          entry.instance.definition.urgencyDefault, commitment,
+                          terms);
+}
+
+UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
+                            const EvaluationTerms &terms) noexcept {
+  // The generated half: the rule-table priority, the definition's seed,
+  // and the unheld commitment value — no slot to read (SIM-021 D6: the
+  // origin is carried by the type, and so it is here).
+  return scoreFromFactors(candidate.definition.type, candidate.priority,
+                          candidate.definition.urgencyDefault,
+                          terms.commitmentUnheld, terms);
+}
+
+ObjectiveScoreSet scoreObjectiveSet(const ObjectiveCandidateSet &set,
+                                    const EvaluationTerms &terms) {
+  // The mirror: index-aligned with the input, set order preserved
+  // verbatim, no sorting and no comparison across entries (proposal
+  // D3 — ordering for selection is SIM-023's call).
+  ObjectiveScoreSet scored;
+  scored.held.reserve(set.held.size());
+  scored.generated.reserve(set.generated.size());
+  for (const ObjectiveEntry &entry : set.held) {
+    scored.held.push_back(scoreObjective(entry, terms));
+  }
+  for (const ObjectiveCandidate &candidate : set.generated) {
+    scored.generated.push_back(scoreObjective(candidate, terms));
+  }
+  return scored;
+}
+
+} // namespace barricade
