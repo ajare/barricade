@@ -35,6 +35,14 @@ const ObjectiveManager &WorldState::objectives() const noexcept {
   return objectives_;
 }
 
+ObjectiveCandidatePool &WorldState::candidatePool() noexcept {
+  return candidatePool_;
+}
+
+const ObjectiveCandidatePool &WorldState::candidatePool() const noexcept {
+  return candidatePool_;
+}
+
 Environment &WorldState::environment() noexcept { return environment_; }
 
 const Environment &WorldState::environment() const noexcept {

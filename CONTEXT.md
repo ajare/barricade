@@ -78,7 +78,10 @@ position, following, investigating, avoiding. An objective is the
 agent's durable *why*: it is independent of any plan or action pursuing
 it, survives their interruption, and ends only when completed,
 abandoned, or invalidated. Objectives originate from player orders or
-from the agent's own generation. An agent holds up to three at once —
+from the agent's own generation — a per-turn pass over a table of
+generation rules that reads only what the agent itself believes and
+holds, proposing wants it can justify from its own knowledge (SIM-020).
+An agent holds up to three at once —
 one primary and two secondary — each with an explicit priority, held by
 the objective manager (SIM-019), which stores them and enforces the
 insertion/replacement/suspension/removal rules while scoring and

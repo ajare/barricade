@@ -25,6 +25,16 @@
 ///    post-movement world and publishes \c ObservationMade events.
 /// 3. \c updateKnowledge (SIM-014) — fully-stale belief entries are
 ///    pruned.
+/// 4. \c generatePersonalObjectives (SIM-020) — the first producer: every
+///    live character proposes, dedups and commits (or pools) its
+///    self-generated objectives. Fairness follows the same rules — each
+///    agent's generation reads its own state, own fresh beliefs and own
+///    holdings only, writes only to that agent's set and the world's
+///    candidate pool, and agents are processed in ascending token order;
+///    no agent's generation can observe or influence another's. It runs
+///    after the belief prune and inherits the documented one-turn belief
+///    lag (this turn's perceptions install in phase 5, after generation
+///    has run).
 /// Belief *installation* is not a system: it is the \c installKnowledge
 /// bus handler, delivered in phase 5 (event resolution) — after every
 /// perception run of the turn has finished. Phase 1 (snapshot
@@ -81,11 +91,11 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all three
+/// Nothing new is introduced: the canonical order is fixed, all four
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield
-/// bit-identical positions, beliefs and event streams.
+/// bit-identical positions, beliefs, holdings and event streams.
 ///
 /// \par Scope boundaries
 /// Install once per scheduler: double-installing duplicates systems (the
@@ -103,13 +113,15 @@ class Scheduler; ///< The installer below takes it by reference only.
 
 /// \brief Register the canonical simulation systems, in canonical order.
 ///
-/// Calls \c Scheduler::addSystem for \c updateMovement, \c updatePerception
-/// and \c updateKnowledge, in that order — which, by SIM-004's
-/// registration-order semantics, *is* the canonical order: movement
-/// completes before any observation is sampled, perception samples the
-/// final world, and the knowledge prune runs before the turn's events
-/// resolve (phase 5), where \c installKnowledge's handler installs fresh
-/// beliefs. See the file-level documentation for the fairness argument.
+/// Calls \c Scheduler::addSystem for \c updateMovement, \c
+/// updatePerception, \c updateKnowledge and \c generatePersonalObjectives,
+/// in that order — which, by SIM-004's registration-order semantics, *is*
+/// the canonical order: movement completes before any observation is
+/// sampled, perception samples the final world, the knowledge prune runs,
+/// generation reads last turn's resolution and commits, and the turn's
+/// events resolve (phase 5), where \c installKnowledge's handler installs
+/// fresh beliefs. See the file-level documentation for the fairness
+/// argument.
 ///
 /// The function registers systems and nothing else: it does not call \c
 /// installKnowledge (a world-level concern with its own precondition),

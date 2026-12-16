@@ -463,10 +463,97 @@ diff queries/events rather than needing an `ObjectivePromoted` payload.
 Adding events for it would multiply the catalog for a concept the ticket
 never asks to be observable.
 
+## Generation: where self-wants come from
+
+SIM-020 adds the pipeline's **first producer**. The decision pipeline
+runs in seven stages — generate → collect → score → select → plan →
+execute, one ticket each (SIM-020–028, with SIM-021/022 splitting the
+middle) — and generation is stage 1: the only stage shipped so far. Its
+whole job is to turn *available knowledge and state* into candidate
+objectives and hand them to the manager under the same contract every
+other producer uses: commit when there's room, never overwrite.
+
+### The rule table
+
+`generatePersonalObjectives(WorldState&)` is a phase-4 simulation system
+(canonical order #4, after the belief prune). Each turn it walks live
+characters in ascending token order and, for each, consults a
+constexpr table of **generation rules** — `kGenerationRules[]`, one row
+per `GenerationRuleId`. Each row is a complete decision: the definition
+to propose, the priority to commit with, and the rule id that produced
+it (provenance rides on every `ObjectiveCandidate`). The table is the
+seam the decision model will be tuned through: changing *what agents
+want* is a table edit plus a rule body, never a scheduler or manager
+change.
+
+Exactly **one rule is live** today — `kRemainWithGroup`: *if I freshly
+believe a live character is in my room, I want to remain with them*
+(the lowest-token such character, as the total order). Its output is a
+`kFollow` objective at the row's explicit priority. The four further
+rules the design anticipates — safe location, avoid danger, investigate
+disturbance, personal needs — are **deliberately absent**: each waits on
+an input ticket (threat perception, disturbance events, need
+simulation), and the codebase carries no dormant enum values, stubs or
+flags for them. Appending one later is a four-step recipe (enum value,
+table row, rule body, dispatch line) documented in the proposal; the
+structural invariants (finite priorities, table covers every id,
+generative id order) are `static_assert`ed so the append cannot quietly
+break the framework.
+
+### The commit/reject contract
+
+A proposed candidate is deduped against the agent's holdings — one
+held objective per *type*, any slot, any status (a suspended follow
+still occupies its type) — and then handed to
+`ObjectiveManager::insertObjective` with the rule row's priority and
+`ObjectiveSource::kInternal`. The manager's answer routes the outcome:
+
+- **inserted** — the objective is held; the instance layer publishes its
+  `ObjectiveStarted` like every other start. Generation publishes no
+  events of its own.
+- **`kSlotsFull`** — the candidate goes to the **candidate pool**
+  (`WorldState::candidatePool()`), a per-turn hand-off, *not* a cache:
+  every run clears it first. The pool is SIM-021's second candidate
+  source (the first is held-but-unfinished objectives), and `findGeneratedCandidates`
+  answers queries for it with a liveness filter — dead owners are
+  invisible at once and erased at the next run.
+- **any other rejection** — dropped. Those paths are unreachable from
+  generation (the owner is live, the priority is a finite table value,
+  the target kind matches the definition); dropping is the fail-safe,
+  not a policy.
+
+Generation never replaces, suspends, evicts or rewrites a holding: a
+full set simply yields nothing and pools. Coexistence is the common
+case — a player's `kStay` in primary and a generated `kFollow` in a
+free secondary sit side by side, distinguishable by `source`.
+
+### What generation may not know
+
+A rule reads **only** the generating agent's own state: its `AgentState`
+(own room), its own freshness-gated `KnowledgeBase` (a belief counts
+only while its room fact is within the staleness window), and its own
+holdings (the dedup gate). It never reads another agent's beliefs, the
+authoritative truth about a target's current room, or anything the agent
+has not perceived. An entity that exists but was never observed
+generates nothing; a target that has since moved is still followed while
+the belief is fresh — belief beats truth, by design. The one-turn belief
+lag is inherited, not fixed here: perception installs in phase 5, after
+generation has run, so a turn acts on last turn's resolution.
+
+### Deliberately absent from generation
+
+No **acting on** objectives (that is planning/execution, SIM-024
+onward), no **switching** between held objectives (SIM-023's sole
+authority — generation only proposes), no **scoring** (SIM-022), no
+randomness (the walk is token-ordered, the table is constexpr — two
+identical worlds produce bit-identical holdings, pool and event stream),
+and no deferred rule bodies. A generation run is a pure function of
+(agent states, beliefs, holdings) at call time.
+
 ## What is deliberately absent
 
-From this layer even after SIM-019: no **scoring** or candidate
-generation (SIM-020–022), no **selection** — every *switching* decision
+From this layer even after SIM-020: no **scoring** (SIM-022), no
+**selection** — every *switching* decision
 belongs to SIM-023, and no explicit promote/demote API exists yet (no
 consumer; SIM-023 is the anticipated first one), no per-tick update or
 validity **sweep** (SIM-021), no plan or action types (SIM-024 onward),
@@ -493,7 +580,11 @@ priorities × unique ids), so the cascade's winner never depends on
 iteration or allocation order; secondaries are in insertion order. Every
 operation is a pure function of (manager state, world state at call
 time, arguments) — same inputs, bit-identical state and the same event
-stream (pinned by a two-world determinism test).
+stream (pinned by a two-world determinism test). SIM-020 extends the
+guarantee to generation: the rule walk is ascending-token, the rule
+table is `constexpr`, candidates carry no timestamps or randomness, and
+the pool is rebuilt (never appended to) each run — two identical worlds
+produce bit-identical holdings, pool and event digest.
 
 ## Boundaries
 
@@ -524,13 +615,24 @@ stream (pinned by a two-world determinism test).
   must agree*; the lifecycle decides *when an objective ends*; the
   manager decides *what an agent may hold*; every *what-happens-next*
   question (planning, execution, recovery) belongs to SIM-025 onward.
+- **Generation vs manager**: generation proposes under the manager's
+  contract (commit when there's room, never overwrite) and may read only
+  the generating agent's own knowledge and state; the manager decides
+  acceptance. The pool between them is a hand-off (cleared every run),
+  not shared storage.
+- **Belief vs truth**: generation acts on what the agent *believes*
+  (freshly), never on what *is* — an unobserved entity generates
+  nothing, a moved target is still followed while its belief is fresh.
+  Authoritative-state readers belong to validity (SIM-021), not to
+  wanting.
 
 ## References
 
 - Proposal (SIM-017): [sim-017-objective-definitions.md](../proposals/sim-017-objective-definitions.md)
 - Proposal (SIM-018): [sim-018-objective-instances.md](../proposals/sim-018-objective-instances.md)
 - Proposal (SIM-019): [sim-019-objective-manager.md](../proposals/sim-019-objective-manager.md)
-- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19)
+- Proposal (SIM-020): [sim-020-personal-objective-generation.md](../proposals/sim-020-personal-objective-generation.md)
+- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`

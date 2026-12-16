@@ -8,6 +8,7 @@
 
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/objective_generation.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/scheduler.hpp"
 
@@ -15,9 +16,8 @@ namespace barricade {
 
 void installSimulationSystems(Scheduler &scheduler) {
   // The canonical order, in one place (D1). Registration order is
-  // execution order (SIM-004): these three addSystem calls *are* the
-  // canonical turn sequence — no priority mechanism, no scheduler
-  // change (D4).
+  // execution order (SIM-004): these addSystem calls *are* the canonical
+  // turn sequence — no priority mechanism, no scheduler change (D4).
   //
   // 1. Movement first: every position write, door crossing and arrival
   //    of the turn is final before any observation is sampled, so every
@@ -33,6 +33,14 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    run of the turn has finished: no agent's beliefs can feed
   //    another agent's perception within a turn (fairness point 3).
   scheduler.addSystem(updateKnowledge);
+  // 4. Generation fourth (SIM-020): the first producer — self-generated
+  //    objectives. Reads each agent's own state, own fresh beliefs and own
+  //    holdings only; writes only to the generating agent's set and the
+  //    world's candidate pool; ascending token order. Runs after the belief
+  //    prune, so it acts on last turn's resolution (the documented
+  //    one-turn belief lag); its commits' ObjectiveStarted events deliver
+  //    in phase 5, like every other event.
+  scheduler.addSystem(generatePersonalObjectives);
 }
 
 } // namespace barricade

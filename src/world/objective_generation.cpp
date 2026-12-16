@@ -1,0 +1,262 @@
+// SIM-020: Personal objective generation — where self-generated wants come
+// from. See objective_generation.hpp for the public surface and the design
+// decisions (D1-D11), docs/proposals/sim-020-personal-objective-generation.md
+// for the rationale, and docs/systems/objectives.md for the high-level
+// concept doc.
+
+#include "barricade/world/objective_generation.hpp"
+
+#include "barricade/core/entity_registry.hpp"
+#include "barricade/world/character.hpp"
+#include "barricade/world/knowledge.hpp"
+#include "barricade/world/objective_manager.hpp"
+#include "barricade/world/world_state.hpp"
+
+#include <entt/entity/registry.hpp>
+
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <vector>
+
+namespace barricade {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Enumeration (the knowledgeHolders / movement precedent)
+// ---------------------------------------------------------------------------
+
+/// Every live character as an entity token, in ascending order.
+///
+/// The SIM-012 determinism rule: entt's iteration order depends on the
+/// create/destroy history, so every walk that could ever become observable
+/// sorts explicitly. \c CharacterState is the character-ness marker — every
+/// character carries it (spawn-attached, the Senses/KnowledgeBase
+/// precedent); future non-character entities will not, so this walk cannot
+/// silently widen.
+std::vector<EntityId> characterTokens(const WorldState &world) {
+  const auto &registry = world.entities().enttRegistry();
+  std::vector<EntityId> out;
+  auto view = registry.view<CharacterState>();
+  for (const entt::entity entity : view) {
+    out.push_back(EntityRegistry::tokenFromEntt(entity));
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Dedup (D2): same-type suppression
+// ---------------------------------------------------------------------------
+
+/// True iff \c owner holds an objective of \c type — any slot, any status.
+///
+/// "Held means held": a suspended objective still occupies its slot and its
+/// type, so it still suppresses (a suspended follow is not a free follow).
+/// The manager permits multiple same-type holdings; generation's policy is
+/// deliberately stricter (proposal §3.6) — predictable beats permissive.
+bool holdsType(const WorldState &world, CharacterId owner,
+               ObjectiveType type) {
+  const ObjectiveSet *set = world.objectives().findSet(world, owner);
+  if (set == nullptr) {
+    return false; // Erase-on-empty: no entry means holds nothing.
+  }
+  const std::optional<ObjectiveEntry> *slots[3] = {
+      &set->primary, &set->secondaries[0], &set->secondaries[1]};
+  for (const std::optional<ObjectiveEntry> *slot : slots) {
+    if (slot->has_value() &&
+        (*slot)->instance.definition.type == type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// The live rule (D9): remain with group
+// ---------------------------------------------------------------------------
+
+/// Remain with the group, naively: if the agent freshly believes another
+/// live character is in its current room, propose following that agent.
+///
+/// Emits **zero or one** candidate — "remain with group", not "follow
+/// everyone". The belief scan iterates \c KnowledgeBase::known in ascending
+/// token order, so the first qualifying match is the lowest-token agent:
+/// the total-order tie-break, no randomness (D3).
+///
+/// The rule reads exactly the three things a rule may read (D5): its own \c
+/// AgentState, its own \c KnowledgeBase (freshness-gated), nothing of
+/// another agent's. The liveness check on the believed token is a
+/// domain/liveness check on the target (the manager's owner-validation
+/// posture — it answers "is this token a live character", never "where is
+/// it"), which keeps the rule's semantics honest for the future: follow
+/// means following *agents*, and when SIM-039/040 make threats observable,
+/// a threat belief will not silently become a follow target. It also keeps \c
+/// kTargetInvalid unreachable from live rules (proposal §3.4).
+void remainWithGroup(const WorldState &world, CharacterId owner,
+                     std::vector<ObjectiveCandidate> &out) {
+  // Own state — the one authoritative read, and only about the agent itself
+  // (the ticket: "the agent's current state and knowledge").
+  const AgentState *self = findAgent(world, owner);
+  if (self == nullptr) {
+    return; // Dead or garbage: contributes nothing, changes nothing.
+  }
+  const KnowledgeBase *kb = findKnowledge(world, owner);
+  if (kb == nullptr) {
+    return; // No component: contributes nothing, changes nothing.
+  }
+
+  const GenerationRule rule =
+      generationRuleFor(GenerationRuleId::kRemainWithGroup);
+  const EntityId selfToken = owner; // CharacterId -> EntityId upcast.
+  for (const auto &[token, entry] : kb->known) {
+    if (token == selfToken) {
+      // Self-belief slots never arise from perception (the perception rules
+      // never name the observer), but records are data — the skip is one
+      // comparison and the rule never follows itself.
+      continue;
+    }
+    if (factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+      continue; // The freshness gate: act on fresh belief only (D5).
+    }
+    if (entry.lastKnownRoom != self->room) {
+      continue; // Believed elsewhere — not "here".
+    }
+    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+      continue; // Not a live character (dead, destroyed, never existed).
+    }
+    out.push_back(ObjectiveCandidate{
+        rule.definition, EntityTarget{token}, rule.priority,
+        GenerationRuleId::kRemainWithGroup});
+    return; // Zero or one: the lowest-token qualifying agent.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch (D4): fixed table order
+// ---------------------------------------------------------------------------
+
+/// Consult the rule table over one agent's state and beliefs; append every
+/// produced candidate.
+///
+/// Fixed order, one body per live rule — the append pattern (proposal
+/// §5.1): a new rule adds its \c GenerationRuleId value, table row, and a
+/// dispatch line here; the completeness static_asserts in the header fail
+/// the build at the add site if the table steps are missed.
+void generateCandidates(const WorldState &world, CharacterId owner,
+                        std::vector<ObjectiveCandidate> &out) {
+  remainWithGroup(world, owner, out);
+}
+
+// ---------------------------------------------------------------------------
+// Per-agent processing: dedup, then commit or pool (D1, D2)
+// ---------------------------------------------------------------------------
+
+/// One agent's generation run: produce, dedup, commit-or-pool.
+///
+/// Dedup is one pass, first-wins: a candidate whose type was already
+/// produced this run, or is already held, is suppressed (D2). Survivors
+/// commit through \c insertObjective with \c ObjectiveSource::kInternal and
+/// the rule row's priority — \c kInserted is done (the instance layer
+/// published \c ObjectiveStarted; generation publishes nothing of its own,
+/// D6), \c kSlotsFull lands the candidate in the pool (SIM-019 §5.1: a full
+/// set rejecting generation is correct behaviour, not a failure), and any
+/// other rejection is dropped — unreachable from live rules by construction
+/// (owner from a live walk; target liveness-checked in the rule; priority
+/// compile-checked finite; id exhaustion is the manager's
+/// practically-unreachable guard) and pinned as such in the tests. A future
+/// rule that can produce a legitimate rejection reopens the drop line
+/// deliberately.
+void processAgent(WorldState &world, CharacterId owner) {
+  std::vector<ObjectiveCandidate> candidates;
+  generateCandidates(world, owner, candidates);
+
+  // Within-run collapse: at most one candidate per type per agent per run
+  // (fixed array indexed by type — the table pattern; generative bounds
+  // come from kObjectiveTypeCount, so a new ObjectiveType extends it for
+  // free).
+  std::array<bool, kObjectiveTypeCount> produced{};
+  for (const ObjectiveCandidate &candidate : candidates) {
+    const std::size_t typeIndex =
+        static_cast<std::size_t>(candidate.definition.type);
+    if (typeIndex >= kObjectiveTypeCount) {
+      continue; // Fail-closed: an out-of-range enumerator (unreachable —
+                // the table's definitions are vocabulary-checked) is
+                // dropped like any other rejected candidate (D1).
+    }
+    if (produced[typeIndex]) {
+      continue; // Already produced this run.
+    }
+    if (holdsType(world, owner, candidate.definition.type)) {
+      continue; // Already held (any slot, any status).
+    }
+    produced[typeIndex] = true;
+
+    ObjectiveId id;
+    const ObjectiveInsertResult result =
+        world.objectives().insertObjective(world, owner, candidate.definition,
+                                           candidate.target,
+                                           ObjectiveSource::kInternal,
+                                           candidate.priority, id);
+    if (result == ObjectiveInsertResult::kSlotsFull) {
+      world.candidatePool().add(owner, candidate);
+    }
+    // kInserted: done. Any other result: dropped (unreachable from live
+    // rules — see the function doc).
+  }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// ObjectiveCandidatePool (D8)
+// ---------------------------------------------------------------------------
+
+void ObjectiveCandidatePool::clear() noexcept { pools_.clear(); }
+
+void ObjectiveCandidatePool::add(CharacterId owner,
+                                 const ObjectiveCandidate &candidate) {
+  pools_[owner].push_back(candidate);
+}
+
+const std::vector<ObjectiveCandidate> *ObjectiveCandidatePool::find(
+    CharacterId owner) const noexcept {
+  const auto it = pools_.find(owner);
+  return it == pools_.end() ? nullptr : &it->second;
+}
+
+bool ObjectiveCandidatePool::empty() const noexcept { return pools_.empty(); }
+
+// ---------------------------------------------------------------------------
+// The systems
+// ---------------------------------------------------------------------------
+
+void generatePersonalObjectives(WorldState &world) {
+  // Rebuild the pool each run (D3): candidates are a per-turn hand-off,
+  // not a cache — clearing at run start is what makes that true, and it
+  // erases dead owners' entries as a side effect (no separate purge path).
+  world.candidatePool().clear();
+
+  // Ascending token order (the SIM-012 rule) — the one processing order.
+  for (const EntityId token : characterTokens(world)) {
+    // The domain conversion is the established pattern (movement.cpp's
+    // character walk): the view guarantees character-ness, the raw token
+    // becomes the CharacterId the manager's APIs take.
+    processAgent(world, CharacterId(token.raw()));
+  }
+}
+
+const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
+    const WorldState &world, CharacterId owner) noexcept {
+  // The liveness boundary (the SIM-019 D12 pattern): a dead owner's
+  // candidates are invisible, never actionable. Fail-safe: null for
+  // invalid, dead or foreign tokens; null for a live owner with no
+  // unaccepted candidates.
+  if (findCharacter(world, owner) == nullptr) {
+    return nullptr;
+  }
+  return world.candidatePool().find(owner);
+}
+
+} // namespace barricade

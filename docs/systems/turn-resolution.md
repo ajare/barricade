@@ -19,7 +19,7 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the three
+Phase 4 of the step lifecycle (the system update) runs the four
 installed systems in the canonical order:
 
 | Phase | What runs | Fairness role |
@@ -27,7 +27,7 @@ installed systems in the canonical order:
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
 | 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed plan is visible to this turn's movement |
-| 4. System update | **`updateMovement` → `updatePerception` → `updateKnowledge`** | see below |
+| 4. System update | **`updateMovement` → `updatePerception` → `updateKnowledge` → `generatePersonalObjectives`** | see below |
 | 5. Event resolution | `EventBus::resolve()` — `ObservationMade` reaches the `installKnowledge` handler | beliefs update *after* every perception run finished |
 
 Two timeline properties:
@@ -118,7 +118,7 @@ the character's current position — no residual per-turn work survives.
 ## The installer and the setup recipe
 
 `installSimulationSystems(Scheduler&)` makes the canonical order
-executable rather than conventional: three `addSystem` calls in the
+executable rather than conventional: four `addSystem` calls in the
 documented sequence — which, by SIM-004's registration-order semantics,
 *are* the order. It registers systems and nothing else: no
 `installKnowledge` (a world-level bus subscription with its own
@@ -142,13 +142,17 @@ scheduler.step(world);               // the canonical turn
   next-step rules already host it. Phase 1 stays the no-op extension
   point SIM-065 reserved — no snapshot machinery is added: the ordering
   plus the phase-5 deferral *is* the consistency guarantee in M1.
-- **M2 decision systems** (SIM-021+) will join the list; the natural
-  insertion point is beside perception, before movement. Because belief
-  installation lives in phase 5, decisions taken in phase 4 would see
-  beliefs one turn old — the one-turn belief lag is an open question for
+- **M2 decision systems** will join the list as their tickets land:
+  generation (`generatePersonalObjectives`, SIM-020) joined after the
+  belief prune — it reads each agent's own state, own *fresh* beliefs and
+  own holdings only, writes only to that agent's set and the world's
+  candidate pool, and walks agents in ascending token order. Because
+  belief installation lives in phase 5, generation sees beliefs one turn
+  old — the one-turn belief lag it inherits is an open question for
   SIM-028 (accept it, or extend the scheduler with a deliberate
-  mid-step resolution point). Recorded in the proposal §5.1, not decided
-  here.
+  mid-step resolution point). Scoring, selection and the rest of the
+  decision pipeline (SIM-021 onward) join in the same way. Recorded in
+  the proposals §5.1, not decided here.
 - **No new events, types or constants.** The ticket's surface is a
   function and a documented order.
 - **Editor:** `SimSession` keeps its perception-only stepping; adopting

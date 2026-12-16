@@ -32,6 +32,7 @@ add_executable(barricade_tests
   test_objective_definitions.cpp
   test_objective_instances.cpp
   test_objective_manager.cpp
+  test_objective_generation.cpp
   test_perception.cpp
   test_knowledge.cpp
   test_simulation.cpp

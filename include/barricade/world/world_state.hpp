@@ -24,6 +24,9 @@
 ///   blueprint — definitions are data, never entities);
 /// - per-agent objective holdings and \c ObjectiveId issuance ->
 ///   \c ObjectiveManager (SIM-019; storage and rules, not scoring);
+/// - generated-but-uncommitted objective candidates -> \c
+///   ObjectiveCandidatePool (SIM-020; the generator's hand-off to SIM-021,
+///   never the manager's — it holds accepted objectives only);
 /// - environment runtime (walls, room and door runtime forms, the
 ///   navigation graph)
 ///   -> \c Environment, rebuilt from the blueprint by \c
@@ -60,6 +63,7 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
+#include "barricade/world/objective_generation.hpp"
 #include "barricade/world/objective_manager.hpp"
 #include "barricade/world/random_service.hpp"
 
@@ -122,6 +126,14 @@ public:
   /// and docs/systems/objectives.md).
   ObjectiveManager &objectives() noexcept;
   const ObjectiveManager &objectives() const noexcept;
+
+  /// \brief The world's generated-but-uncommitted candidate pool (SIM-020).
+  ///
+  /// The generator's per-turn hand-off: candidates a full set rejected,
+  /// awaiting SIM-021's candidate set. Rebuilt every generation run — a
+  /// hand-off, not a cache (see objective_generation.hpp).
+  ObjectiveCandidatePool &candidatePool() noexcept;
+  const ObjectiveCandidatePool &candidatePool() const noexcept;
 
   /// \brief The world's environment runtime (walls, room/door runtime
   /// forms, the navigation graph).
@@ -193,6 +205,8 @@ private:
   AgentCatalog catalog_;  ///< Authored agent definitions (SIM-010).
   ObjectiveManager
       objectives_; ///< Per-agent objective holdings + id issuance (SIM-019).
+  ObjectiveCandidatePool
+      candidatePool_; ///< Generated-but-uncommitted candidates (SIM-020).
   Environment environment_; ///< Runtime environment; compiled from blueprint_.
   EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
   RandomService random_; ///< Master seed + random streams (SIM-006).
