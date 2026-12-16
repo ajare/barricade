@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace barricade {
@@ -257,6 +258,56 @@ const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
     return nullptr;
   }
   return world.candidatePool().find(owner);
+}
+
+bool rulePremiseHolds(const WorldState &world, CharacterId agent,
+                      const ObjectiveCandidate &candidate) noexcept {
+  // Per-rule dispatch (SIM-021 §3.5, D4): the rule layer owns its rules'
+  // trigger knowledge; the candidate layer composes the answer, never
+  // re-derives it. Fail-closed on the sentinel (the staleDurationFor
+  // posture) — unreachable for produced candidates: the pool never holds a
+  // kCount-rule entry.
+  switch (candidate.rule) {
+    case GenerationRuleId::kRemainWithGroup: {
+      // The candidate must carry the kind the rule produces — a
+      // hand-mismatched candidate fails closed.
+      const EntityTarget *entity =
+          std::get_if<EntityTarget>(&candidate.target);
+      if (entity == nullptr) {
+        return false;
+      }
+      // A degenerate self-target fails closed too: the rule's own
+      // semantics exclude it (the rule body never follows itself), so a
+      // candidate carrying one is malformed, not merely stale — the
+      // kind-check's same posture. Unreachable for produced candidates:
+      // the rule body's self-skip keeps self-targets out of the pool.
+      if (entity->entity == EntityId(agent)) {
+        return false;
+      }
+      // World half: the target still resolves as a live agent — the
+      // validity authority for kFollow (SIM-017 D4), the same one
+      // checkObjectiveValidity uses.
+      if (findAgent(world, entity->entity) == nullptr) {
+        return false;
+      }
+      // Knowledge half: the agent still has a fresh belief record for the
+      // target — checked against kRoom, the trigger fact the rule gated on
+      // (M2's uniform staleness window makes the fact choice moot; a future
+      // per-fact window divergence is a revisit point, SIM-021 §3.5).
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return false;
+      }
+      const auto belief = kb->known.find(entity->entity);
+      if (belief == kb->known.end()) {
+        return false; // No record: no handle on the target.
+      }
+      return !factIsStale(belief->second, KnowledgeFact::kRoom, world.now());
+    }
+    case GenerationRuleId::kCount:
+    default:
+      return false;
+  }
 }
 
 } // namespace barricade

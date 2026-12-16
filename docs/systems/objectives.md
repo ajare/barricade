@@ -468,7 +468,9 @@ never asks to be observable.
 SIM-020 adds the pipeline's **first producer**. The decision pipeline
 runs in seven stages — generate → collect → score → select → plan →
 execute, one ticket each (SIM-020–028, with SIM-021/022 splitting the
-middle) — and generation is stage 1: the only stage shipped so far. Its
+middle) — and generation is stage 1, the only stage that *runs in a turn*
+today (SIM-021 adds stage 2 — collect — as a callable library; see
+Candidates below; the decision chain wires at SIM-023). Its
 whole job is to turn *available knowledge and state* into candidate
 objectives and hand them to the manager under the same contract every
 other producer uses: commit when there's room, never overwrite.
@@ -494,8 +496,12 @@ rules the design anticipates — safe location, avoid danger, investigate
 disturbance, personal needs — are **deliberately absent**: each waits on
 an input ticket (threat perception, disturbance events, need
 simulation), and the codebase carries no dormant enum values, stubs or
-flags for them. Appending one later is a four-step recipe (enum value,
-table row, rule body, dispatch line) documented in the proposal; the
+flags for them. Appending one later is a six-step recipe — one
+`GenerationRuleId` value, one `kAllGenerationRules` entry, one
+`kGenerationRules` row, one rule body, **one `rulePremiseHolds` premise
+case** (SIM-021: a missed case silently excludes the rule's candidates —
+the fail-closed default makes the step load-bearing), and the count pin
+in the generation test — documented in the SIM-021 proposal (§5.1); the
 structural invariants (finite priorities, table covers every id,
 generative id order) are `static_assert`ed so the append cannot quietly
 break the framework.
@@ -550,17 +556,97 @@ identical worlds produce bit-identical holdings, pool and event stream),
 and no deferred rule bodies. A generation run is a pure function of
 (agent states, beliefs, holdings) at call time.
 
+## Candidates: the evaluation set
+
+SIM-021 adds the pipeline's second stage: **collect**. Generation produces
+wants; the manager accepts some of them; and the objectives an agent may
+actually *evaluate* are scattered across two places — the holdings it
+committed to and the pool generation rejected into. Collection is the
+meeting point: `collectObjectiveCandidates` assembles SIM-019 §5.1's pair
+into one **evaluation set** — an `ObjectiveCandidateSet`, two typed
+vectors: `held` (eligible holdings) and `generated` (live proposals).
+
+### The three filters
+
+Each source is filtered before it enters the set:
+
+- **Eligibility** (held): only `kActive` holdings are candidates — SIM-019
+  D9's one comparison, deliberately inline rather than behind a named
+  predicate. A suspended objective is set aside, not evaluated; the
+  holding itself is untouched.
+- **World validity** (held): `checkObjectiveValidity` (SIM-018) — an
+  objective whose target is no longer valid (a dead followed agent) is
+  excluded from the set and *ended* by the sweep, below. Exclusion, not
+  marking (D3): the set is data, and the sweep's `ObjectiveAbandoned`
+  events are the record channel.
+- **Premise** (generated): `rulePremiseHolds` — the generating rule's
+  trigger facts must still stand in the agent's knowledge (for
+  `kRemainWithGroup`: a fresh room belief for the target) and the target
+  must still be live in the world. The query lives in the generation
+  layer — the rule layer owns its rules' trigger knowledge and exports the
+  answer; the candidate layer composes, never re-derives (D4).
+
+### The held/generated asymmetry
+
+The two halves are filtered differently on purpose. A **committed want
+outlives its triggering belief**: SIM-018's doctrine — belief staleness
+never invalidates what is held; whether an agent can still *plan* without
+fresh knowledge is SIM-025's no-plan, not the candidate layer's business.
+An **unaccepted want dies with its premise**: nothing was committed, the
+pool is a per-turn hand-off, and a stale-proposal candidate is invisible
+next turn anyway — its exclusion is silent by design. The same aging world
+therefore empties `generated` while `held` stands; a test pair pins both
+directions.
+
+### The sweep: the sanctioned ending composition
+
+`sweepInvalidObjectives` is the ticket's only mutator. It walks the
+agent's non-terminal holdings (active *and* suspended — SIM-018 defines
+abandon from both, D2), collects the invalid ids in slot order
+(deterministic), and ends each through
+`ObjectiveManager::abandonObjective`'s `kTargetInvalid` path — the
+instance transition, the event, the erase-on-empty and the auto-promotion
+cascade all come from the manager's wrappers. This is SIM-019 §5.1's "as
+planned" composition and SIM-018's holder-side validity policy made
+callable: **nothing auto-terminates**. Collect-then-end (two passes)
+makes the sweep cascade-immune; it is idempotent; per-agent entry only —
+the world-wide sorted walk lands with the wiring.
+
+### What the set is not
+
+Not a ranking (order is slot/production order), not a score sheet (no
+score field exists — scoring is SIM-022's, and the separation is
+structural: this header cannot name a scoring type, and collection
+computes no utility of its own, only copying priorities that already
+exist), not a decision (selection is SIM-023's sole authority), and not
+live storage — it is a **value snapshot**: held entries and pool
+candidates are copied, so the set outlives the next generation run (which
+clears the pool) and never aliases pool storage. "No candidates" is one
+of its states, not an absence-of-entry fact.
+
+### Wiring status
+
+Under the ticket's wiring ruling (proposal D1, option A) neither function
+is a turn system: `collectObjectiveCandidates` is callable on demand
+(diagnostics, the future selector), and the sweep's no-op-in-runs status
+is a pinned property, not dormant machinery — no destruction path runs in
+a turn today, so the sweep is provably a no-op inside simulation runs.
+The decision chain — collect → score → select — wires at SIM-023, the
+set's first consumer.
+
 ## What is deliberately absent
 
-From this layer even after SIM-020: no **scoring** (SIM-022), no
+From this layer even after SIM-021: no **scoring** (SIM-022), no
 **selection** — every *switching* decision
 belongs to SIM-023, and no explicit promote/demote API exists yet (no
-consumer; SIM-023 is the anticipated first one), no per-tick update or
-validity **sweep** (SIM-021), no plan or action types (SIM-024 onward),
-no differential persistence semantics (SIM-026/027). The manager stores
-and rules; it does not decide *what an agent should want* — that is the
-generation/scoring/selection pipeline's job, and the separation is
-structural (the header cannot name a scoring type), not a convention.
+consumer; SIM-023 is the anticipated first one). The validity **sweep**
+exists (SIM-021) as a callable composition path; what is absent is its
+per-tick run — the decision chain wires at SIM-023. Also absent: plan or
+action types (SIM-024 onward) and differential persistence semantics
+(SIM-026/027). The manager stores and rules; it does not decide *what an
+agent should want* — that is the generation/scoring/selection pipeline's
+job, and the separation is structural (the header cannot name a scoring
+type), not a convention.
 
 ## Determinism
 
@@ -584,7 +670,14 @@ stream (pinned by a two-world determinism test). SIM-020 extends the
 guarantee to generation: the rule walk is ascending-token, the rule
 table is `constexpr`, candidates carry no timestamps or randomness, and
 the pool is rebuilt (never appended to) each run — two identical worlds
-produce bit-identical holdings, pool and event digest.
+produce bit-identical holdings, pool and event digest. SIM-021 extends it
+to the candidate layer: collection is a pure function of (the agent's
+holdings, pool entry, knowledge and the world's target validity) at call
+time — slot order for held entries, production order for generated ones,
+no randomness, no timestamps; the sweep's two passes are slot-ordered and
+its endings are the wrappers' (deterministic by SIM-019's total order).
+Two identical worlds produce bit-identical sets and sweep effects (pinned
+by a two-world test).
 
 ## Boundaries
 
@@ -600,8 +693,11 @@ produce bit-identical holdings, pool and event digest.
   both origins.
 - **Identification vs ending**: validity is a const query; ending is a
   transition. The holder composes them — nothing auto-terminates.
-- **World vs knowledge**: instance validity reads the world only; belief
-  staleness and assumption filtering are SIM-021's half.
+- **World vs knowledge**: instance validity reads the world only; the
+  premise filter (SIM-021) reads the agent's knowledge for the trigger
+  facts — and the world only to confirm the target is still live. Belief
+  staleness never invalidates what is *held*; it only retires unaccepted
+  proposals.
 - **Storage vs scoring**: the manager holds accepted objectives and their
   committed importance; scoring weighs candidates (held or not) with
   factor breakdowns. Neither reads the other's numbers.
@@ -620,6 +716,16 @@ produce bit-identical holdings, pool and event digest.
   the generating agent's own knowledge and state; the manager decides
   acceptance. The pool between them is a hand-off (cleared every run),
   not shared storage.
+- **Candidates vs scoring**: the evaluation set is data — eligible
+  holdings and live proposals, filters applied, no score field, no
+  ranking; scoring weighs candidates with factor breakdowns and stores
+  nothing in the set. Neither reads the other's numbers, and the header
+  cannot name a scoring type.
+- **Collection vs sweep**: collection is the const half — it assembles
+  and reports, never mutates and never publishes; the sweep is the
+  ticket's only mutator, ending invalid holdings through the manager's
+  wrappers. Exclude (the set) vs end (the sweep) is the ticket's recorded
+  split (D3).
 - **Belief vs truth**: generation acts on what the agent *believes*
   (freshly), never on what *is* — an unobserved entity generates
   nothing, a moved target is still followed while its belief is fresh.
@@ -632,7 +738,8 @@ produce bit-identical holdings, pool and event digest.
 - Proposal (SIM-018): [sim-018-objective-instances.md](../proposals/sim-018-objective-instances.md)
 - Proposal (SIM-019): [sim-019-objective-manager.md](../proposals/sim-019-objective-manager.md)
 - Proposal (SIM-020): [sim-020-personal-objective-generation.md](../proposals/sim-020-personal-objective-generation.md)
-- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20)
+- Proposal (SIM-021): [sim-021-objective-candidate-generation.md](../proposals/sim-021-objective-candidate-generation.md)
+- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`

@@ -80,7 +80,10 @@ it, survives their interruption, and ends only when completed,
 abandoned, or invalidated. Objectives originate from player orders or
 from the agent's own generation — a per-turn pass over a table of
 generation rules that reads only what the agent itself believes and
-holds, proposing wants it can justify from its own knowledge (SIM-020).
+holds, proposing wants it can justify from its own knowledge (SIM-020);
+the ones eligible for evaluation — active holdings plus live proposals
+whose premises still hold — are assembled by collection into an
+evaluation set that carries no scores and decides nothing (SIM-021).
 An agent holds up to three at once —
 one primary and two secondary — each with an explicit priority, held by
 the objective manager (SIM-019), which stores them and enforces the

@@ -1,0 +1,137 @@
+// SIM-021: Objective candidate generation — the evaluation set. See
+// objective_candidates.hpp for the public surface and the design decisions
+// (D1-D6), docs/proposals/sim-021-objective-candidate-generation.md for the
+// rationale, and docs/systems/objectives.md for the high-level concept doc.
+
+#include "barricade/world/objective_candidates.hpp"
+
+#include "barricade/world/objective_instance.hpp"
+#include "barricade/world/world_state.hpp"
+
+#include <optional>
+#include <vector>
+
+namespace barricade {
+
+namespace {
+
+/// One slot's entry, filtered and copied into \c out's held vector — the
+/// collection's per-slot step.
+///
+/// The two filters, in the documented order (proposal §3.3): eligibility is
+/// the one comparison SIM-019 D9 named ("a named predicate would hide it"),
+/// then world validity (SIM-018's query — invalid entries are excluded here
+/// and ended by the sweep, D3). Terminal instances cannot be held at all
+/// (the holding invariant), so the status check is exactly the eligibility
+/// rule; it is written as the positive test rather than a negative one for
+/// the same reason.
+void considerHeldSlot(const WorldState &world,
+                      const std::optional<ObjectiveEntry> &slotEntry,
+                      ObjectiveCandidateSet &out) {
+  if (!slotEntry.has_value()) {
+    return;
+  }
+  const ObjectiveEntry &entry = *slotEntry;
+  if (entry.instance.status != ObjectiveStatus::kActive) {
+    return; // Not eligible (SIM-019 D9): suspended is set aside, not a candidate.
+  }
+  if (checkObjectiveValidity(world, entry.instance) !=
+      ObjectiveValidity::kValid) {
+    return; // Invalid target: excluded here, ended by the sweep (D3).
+  }
+  out.held.push_back(entry); // A copy — the set is a snapshot (§3.2).
+}
+
+/// One slot's entry, validity-checked and its id collected if invalid — the
+/// sweep's pass-1 step.
+///
+/// Scope (D2): every non-terminal status. The holding invariant means
+/// terminal instances are never held, so the status test is belt-and-braces
+/// — it documents the scope and fails closed if the invariant ever changes.
+void considerSweepSlot(const WorldState &world,
+                       const std::optional<ObjectiveEntry> &slotEntry,
+                       std::vector<ObjectiveId> &invalid) {
+  if (!slotEntry.has_value()) {
+    return;
+  }
+  const ObjectiveEntry &entry = *slotEntry;
+  if (entry.instance.status != ObjectiveStatus::kActive &&
+      entry.instance.status != ObjectiveStatus::kSuspended) {
+    return; // Unreachable under the holding invariant — fail closed anyway.
+  }
+  if (checkObjectiveValidity(world, entry.instance) !=
+      ObjectiveValidity::kValid) {
+    invalid.push_back(entry.instance.id);
+  }
+}
+
+} // namespace
+
+ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
+                                                 CharacterId agent) {
+  ObjectiveCandidateSet set;
+
+  // The held half: eligible ∧ world-valid, slot order (primary, then the
+  // secondaries in insertion order — the manager's documented determinism
+  // facts). findSet is owner-liveness filtered (SIM-019 D12): null for
+  // invalid, dead or unknown agents, and for a live agent holding nothing —
+  // all three answer with the empty set, never an error.
+  const ObjectiveSet *heldSet = world.objectives().findSet(world, agent);
+  if (heldSet != nullptr) {
+    considerHeldSlot(world, heldSet->primary, set);
+    for (const std::optional<ObjectiveEntry> &secondary :
+         heldSet->secondaries) {
+      considerHeldSlot(world, secondary, set);
+    }
+  }
+
+  // The generated half: premise holds, pool production order. The pool
+  // query is liveness filtered too (SIM-020 D8); the entries are copies
+  // taken inside the documented read window — the set never aliases pool
+  // storage and outlives the next generation run unchanged (§3.2).
+  // No re-dedup: same-type suppression is generation's contract (SIM-020
+  // D2), not this layer's (proposal §5).
+  const std::vector<ObjectiveCandidate> *pool =
+      findGeneratedCandidates(world, agent);
+  if (pool != nullptr) {
+    for (const ObjectiveCandidate &candidate : *pool) {
+      if (rulePremiseHolds(world, agent, candidate)) {
+        set.generated.push_back(candidate);
+      }
+    }
+  }
+
+  return set;
+}
+
+void sweepInvalidObjectives(WorldState &world, CharacterId agent) {
+  // Pass 1: collect the invalid ids, slot order (deterministic). findSet is
+  // owner-liveness filtered: null for invalid, dead or foreign agents, and
+  // for a live agent holding nothing — all no-ops here.
+  std::vector<ObjectiveId> invalid;
+  const ObjectiveSet *heldSet = world.objectives().findSet(world, agent);
+  if (heldSet == nullptr) {
+    return;
+  }
+  considerSweepSlot(world, heldSet->primary, invalid);
+  for (const std::optional<ObjectiveEntry> &secondary :
+       heldSet->secondaries) {
+    considerSweepSlot(world, secondary, invalid);
+  }
+
+  // Pass 2: end each through the manager's wrappers — the instance
+  // transition, the ObjectiveAbandoned event, the erase-on-empty and the
+  // auto-promotion cascade all come from the manager (SIM-019 §5.1's
+  // composition). Collect-then-end (proposal §3.6): the cascade re-slots
+  // entries when a primary empties, so a live mutating walk could skip or
+  // re-process; the id list makes the pass cascade-immune. Wrapper
+  // rejections here are unreachable — the ids were read from this set
+  // moments ago, nothing mutated in between (single-threaded), and the
+  // fail-safe posture leaves them unhandled by design.
+  for (const ObjectiveId id : invalid) {
+    world.objectives().abandonObjective(
+        world, id, ObjectiveAbandonReason::kTargetInvalid);
+  }
+}
+
+} // namespace barricade

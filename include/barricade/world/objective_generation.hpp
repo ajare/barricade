@@ -425,4 +425,64 @@ void generatePersonalObjectives(WorldState &world);
 const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
     const WorldState &world, CharacterId owner) noexcept;
 
+/// \brief Whether the candidate's generating premise still holds — the
+/// knowledge/world support the rule's trigger rested on.
+///
+/// SIM-021's premise filter (proposal §3.5, D4): an unaccepted candidate is
+/// a proposal, and proposals die with their premise — the query answers
+/// "is this candidate still worth considering?" for \c agent's knowledge and
+/// the live world. The rule layer owns its rules' trigger knowledge and
+/// exports the answer here; the candidate layer composes it and never
+/// re-derives rule internals (the same discipline as SIM-021's sweep
+/// composing \c checkObjectiveValidity). This export is SIM-021's — its
+/// first consumer (the first-consumer rule).
+///
+/// Per-rule dispatch on \c candidate.rule, fail-closed on \c kCount (the
+/// \c staleDurationFor posture — unreachable for produced candidates: the
+/// pool never holds a \c kCount-rule entry). The \c kRemainWithGroup case
+/// asks two things:
+///
+/// - **World half** — the candidate's target must be an \c EntityTarget
+///   (a hand-mismatched candidate fails closed) resolving via \c findAgent
+///   as a live agent: the validity authority for \c kFollow (SIM-017 D4),
+///   the same one \c checkObjectiveValidity uses.
+///
+/// Two boundary notes: a **self-target** fails closed too — the rule's own
+/// semantics exclude it (the rule body never follows itself), so such a
+/// candidate is malformed, not merely stale; unreachable for produced
+/// candidates (the rule body's self-skip keeps self-targets out of the
+/// pool). And the premise checks the target's *kind* — what it must read
+/// to answer — while a candidate's \c definition.type consistency with the
+/// rule stays the producer's contract (generation always pairs the rule's
+/// definition with the rule's target kind).
+/// - **Knowledge half** — \c agent's \c KnowledgeBase must hold a belief
+///   record for the target that is **fresh** (\c factIsStale against the
+///   record — checked against \c kRoom, the trigger fact the rule gated on;
+///   M2's uniform staleness window makes the fact choice moot, and a future
+///   per-fact window divergence is a revisit point).
+///
+/// The trigger's **same-room condition is deliberately not part of the
+/// premise**: it was the trigger's selection condition, not a pursuability
+/// condition — a followed entity that moved away is still pursuable (SIM-018:
+/// target movement never invalidates; where it is now is knowledge, not
+/// identity). The premise asks only: is the target still live, and does the
+/// agent still have a fresh handle on it?
+///
+/// **The silent-exclude risk, owned** (proposal §3.5): a future rule that
+/// forgets its premise case has its candidates silently excluded (the
+/// fail-closed default). The append recipe's premise step
+/// (SIM-021 §5.1, step six) and review carry the mitigation — C++20 cannot
+/// exhaustiveness-check a switch over an enum without a table of
+/// function-pointers (rejected: it would change the rule row's shape for a
+/// one-rule table).
+///
+/// \param world the world state — read-only
+/// \param agent the agent whose knowledge the premise is checked against
+///   (the generating agent — the pool entry's owner)
+/// \param candidate the proposed candidate to check
+/// \return true iff the premise still holds; false excludes the candidate
+///   from SIM-021's evaluation set
+bool rulePremiseHolds(const WorldState &world, CharacterId agent,
+                      const ObjectiveCandidate &candidate) noexcept;
+
 } // namespace barricade
