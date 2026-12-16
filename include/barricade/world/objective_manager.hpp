@@ -103,11 +103,17 @@
 /// <type_traits>) is the independence argument made structural — no
 /// scoring, candidate, plan or action header is includable. No validity
 /// sweeping (SIM-021 composes \c checkObjectiveValidity around the
-/// wrappers), no per-tick update, no promote/demote API (no consumer
-/// exists yet; SIM-023 owns every *switching* decision), no new events
-/// (slot movement is queryable state, not a lifecycle transition — the
-/// manager publishes nothing itself; every event it causes is published
-/// by the instance layer).
+/// wrappers), no per-tick update. \c promoteObjective landed with SIM-023
+/// (the reservation's anticipated first consumer — the selector's
+/// held-challenger path needs a slot move without abandoning); a
+/// **demote** method still does not exist (the swap inside promotion
+/// covers the only shape selection needs, and the first-consumer rule
+/// exports nothing without a consumer). SIM-023 owns every *switching*
+/// decision. No new events (slot movement is queryable state, not a
+/// lifecycle transition — the manager publishes nothing itself; every
+/// event it causes is published by the instance layer; SIM-023's
+/// decision record is \c ObjectiveSelected, published by the commit
+/// composition above the manager, not here).
 ///
 /// \par Determinism
 /// Issuance is a per-world monotonic counter; check orders are fixed, so
@@ -494,6 +500,57 @@ public:
   ///   which here is this wrapper)
   ObjectiveHoldResult abandonObjective(WorldState &world, ObjectiveId id,
                                        ObjectiveAbandonReason reason);
+
+  // -----------------------------------------------------------------------
+  // Promotion (SIM-023): the slot movement — SIM-019's deferred
+  // promote/demote question, decided. SIM-023 is its first consumer
+  // (the header's scope-boundaries note): the selector's held-
+  // challenger commit path (kPromoteHeld) calls this — a slot move
+  // without abandoning.
+  // -----------------------------------------------------------------------
+
+  /// \brief Promote a held objective to the primary slot — fill or swap.
+  ///
+  /// Check order (the fixed-order discipline): locate → status. Locate
+  /// inherits the dead-owner filtering (a dead owner's holding is
+  /// invisible → \c kUnknownObjective, as every id-addressed operation).
+  /// Status: **\c kActive only** → \c kWrongStatus otherwise — a
+  /// suspended entry is not eligible (D9), and promoting it would commit
+  /// a goal the agent is not pursuing (the selector never offers one —
+  /// the set holds eligible entries only; the guard is the API's
+  /// fail-closed net for direct callers).
+  ///
+  /// Already primary → \c kApplied, **no-op** (the transition "become
+  /// primary" from primary is satisfied; idempotent, and the state is
+  /// not a status error). Otherwise **fill or swap**: if the primary
+  /// slot is empty, the entry moves into it (its vacated secondary slot
+  /// stays empty — the cascade's no-shuffling rule, unchanged); if the
+  /// primary slot is occupied — by an eligible secondary or by a
+  /// **suspended occupant** (the live case) — the two entries exchange
+  /// positions: the winner takes the primary slot, the occupant takes
+  /// the winner's old slot, both \c slot fields update, and **every
+  /// other field of both entries survives** (id, owner, status,
+  /// progress, priority, definition, target, startedAt, source). The
+  /// occupant is not ended, suspended further or re-ordered: promotion
+  /// demotes nothing that abandonment would, and the swap is the
+  /// demote-free shape SIM-019's reservation anticipated.
+  ///
+  /// Publishes **no event** (the slot-movement policy: promotion is
+  /// queryable state change, like insertion placement and
+  /// auto-promotion — SIM-023's decision record is the \c
+  /// ObjectiveSelected event, published by the commit composition above
+  /// the manager, not here). The cascade never fires: the primary slot
+  /// is filled or exchanged, never emptied, so \c runCascade's
+  /// antecedent is unreachable and the invariant "a set with eligible
+  /// holdings and an empty primary slot does not exist" is preserved.
+  /// No demote method exists (the first-consumer rule — the swap is the
+  /// only shape SIM-023's decisions need).
+  ///
+  /// \param world the world state — read for the owner-liveness filter
+  ///   (D12), nothing else
+  /// \param id the held objective to promote (a dead owner's holding is
+  ///   invisible → \c kUnknownObjective)
+  ObjectiveHoldResult promoteObjective(WorldState &world, ObjectiveId id);
 
   /// \brief Reclaim an agent's holdings — abandonment with \c
   /// kExplicit, then erase the agent's entry.

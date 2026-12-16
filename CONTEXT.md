@@ -86,12 +86,14 @@ whose premises still hold — are assembled by collection into an
 evaluation set that carries no scores and decides nothing (SIM-021);
 the set's candidates are then weighed into explainable utility scores —
 weighted factors from one central terms table, computed from the set
-alone, stored nowhere (SIM-022).
+alone, stored nowhere (SIM-022) — and over those scores one candidate is
+*decided on*: a winner under a margin-threshold switching policy, with
+the decision itself recorded (SIM-023).
 An agent holds up to three at once —
 one primary and two secondary — each with an explicit priority, held by
 the objective manager (SIM-019), which stores them and enforces the
-insertion/replacement/suspension/removal rules while scoring and
-selection stay elsewhere.
+insertion/replacement/suspension/promotion/removal rules while scoring
+(SIM-022) and selection (SIM-023) stay outside it.
 _Avoid_: intent, mission, task
 
 **Utility score**:
@@ -102,6 +104,21 @@ time/effort and existing commitment, weighted by one central terms table
 weighs a candidate, it neither ranks nor decides (selection is SIM-023's),
 and it is stored nowhere — scores live only as returned values.
 _Avoid_: rating, value, importance
+
+**Selection decision**:
+The outcome of choosing among eligible objective candidates: which one
+an agent pursues or keeps, and why — one of five recorded reasons,
+carrying the winner, the compared utility totals and the margin they
+were measured under (SIM-023). The decision is self-contained — made
+from a frozen evaluation set and score pair, it explains itself later
+regardless of pool churn — and it is published as an event once made.
+Switching is stickied by a margin threshold (strictly greater wins), so
+similarly attractive candidates do not oscillate; the policy is
+stateless: the margin derives from the terms table, never from stored
+switching history. A decision is not a ranking (the set's order is not
+a decision), not a score (a score weighs, a decision chooses), and not
+stored switching state (none exists).
+_Avoid_: ranking, score, hysteresis
 
 ### Perception
 

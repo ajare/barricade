@@ -399,6 +399,57 @@ ObjectiveHoldResult ObjectiveManager::abandonObjective(
 }
 
 // ---------------------------------------------------------------------------
+// Promotion (SIM-023) — the slot movement
+// ---------------------------------------------------------------------------
+
+ObjectiveHoldResult ObjectiveManager::promoteObjective(WorldState &world,
+                                                       ObjectiveId id) {
+  // 1. Locate — a dead owner's holding is invisible (D12's filtering;
+  // no separate dead-owner rejection exists). Nothing changed.
+  const HoldingRef ref = locateHolding(world, id);
+  if (ref.slot == nullptr) {
+    return ObjectiveHoldResult::kUnknownObjective;
+  }
+  // 2. Status — kActive only (SIM-023 D5): a suspended entry is not
+  // eligible (D9), and promoting it would commit a goal the agent is
+  // not pursuing. The selector never offers one (the set holds eligible
+  // entries only); this is the API's fail-closed net for direct
+  // callers. The holding stays on rejection, as every wrapper's.
+  if ((*ref.slot)->instance.status != ObjectiveStatus::kActive) {
+    return ObjectiveHoldResult::kWrongStatus;
+  }
+  // 3. Already primary — the transition "become primary" from primary
+  // is satisfied: kApplied, nothing changed (idempotent no-op).
+  if (ref.slot == &ref.set->primary) {
+    return ObjectiveHoldResult::kApplied;
+  }
+  // 4. Fill or swap — the entry's copy becomes the winner (slot field
+  // updated; every other field survives by the copy). The primary slot
+  // is FILLED or EXCHANGED, never emptied, so runCascade's antecedent
+  // is unreachable and the cascade does not run (§3.9b's invariant
+  // preserved). No event: slot movement is queryable state (D11); the
+  // decision's record is SIM-023's ObjectiveSelected, published by the
+  // commit composition above the manager.
+  ObjectiveEntry winner = ref.slot->value();
+  winner.slot = ObjectiveSlot::kPrimary;
+  if (!ref.set->primary.has_value()) {
+    // Fill: the vacated secondary slot stays empty — the cascade's
+    // no-shuffling rule (positions are stable facts, §3.12).
+    *ref.slot = std::nullopt;
+    ref.set->primary = winner;
+  } else {
+    // Swap: the occupant (an eligible secondary or a suspended primary
+    // — the live case) exchanges positions; every field of both
+    // entries survives, both slot fields update.
+    ObjectiveEntry occupant = *ref.set->primary;
+    occupant.slot = ObjectiveSlot::kSecondary;
+    ref.set->primary = winner;
+    *ref.slot = occupant;
+  }
+  return ObjectiveHoldResult::kApplied;
+}
+
+// ---------------------------------------------------------------------------
 // Removal (D8c) — agent reclaim
 // ---------------------------------------------------------------------------
 

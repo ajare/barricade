@@ -40,6 +40,7 @@
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/objective_instance.hpp"
+#include "barricade/world/objective_selection.hpp"
 #include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
 
@@ -193,6 +194,30 @@ struct ObjectiveAbandoned {
   ObjectiveAbandonReason reason; ///< Why (objective_instance.hpp).
 };
 
+/// \brief An objective was selected — the decision's record (SIM-023).
+///
+/// Published by \c commitSelection exactly once per decision that
+/// selects an objective — **retains included** (the ticket's "the reason
+/// for switching *or remaining committed*") — after the state change
+/// succeeds; \c kNoCandidates and failed commits publish nothing (the
+/// manager's rejections publish nothing; a decision that did not happen
+/// is not recorded as having happened). This is the *decision-level*
+/// record; the \c ObjectiveAbandoned{displaced, kSuperseded} event of a
+/// replacement stays the *lifecycle* record of the displaced (SIM-019
+/// §5.1's framing, addition rather than amendment).
+///
+/// The \c objective id is the selected objective's: the incumbent's for
+/// a retain, the promoted winner's, or — for a generated commit — the
+/// **newly issued** id (issuance happens inside insert/replace, before
+/// this publishes). As with every catalog payload, the id is data: no
+/// registry stands behind objective ids, and handlers must treat the
+/// payload as a snapshot of the moment of publication.
+struct ObjectiveSelected {
+  ObjectiveId objective;    ///< The selected objective.
+  SelectionReason reason;   ///< Why: the decision's reason
+                            ///< (objective_selection.hpp).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -218,6 +243,7 @@ template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveSuspended> = t
 template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveResumed> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveCompleted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveAbandoned> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveSelected> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -230,6 +256,7 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               MovementReplanned, ObservationMade,
                               OrderRejected, ObjectiveStarted,
                               ObjectiveSuspended, ObjectiveResumed,
-                              ObjectiveCompleted, ObjectiveAbandoned>;
+                              ObjectiveCompleted, ObjectiveAbandoned,
+                              ObjectiveSelected>;
 
 } // namespace barricade

@@ -26,8 +26,9 @@
 /// erase-on-empty and the auto-promotion cascade all come from the
 /// manager's wrappers — SIM-019 §5.1's "as planned" composition). Under
 /// the wiring ruling (proposal D1, option A) neither function is a turn
-/// system yet; the decision chain wires at SIM-023, the set's first
-/// consumer.
+/// system yet; the decision chain composes them in SIM-023's
+/// \c runDecisionSelection — library-only, the set's first consumer
+/// (turn wiring is SIM-028's).
 ///
 /// \par The three filters
 /// Held entries are filtered by **status** (only \c kActive is eligible —
@@ -141,7 +142,10 @@ static_assert(std::is_aggregate_v<ObjectiveCandidateSet>,
 /// is generation's contract at its commit path — a pooled candidate whose
 /// type matches a held type (possible only in the window between a same-type
 /// commit and the next generation run) is reported as-is; the policy at
-/// commit is SIM-023's (proposal §5).
+/// commit is SIM-023's — shipped: selection suppresses same-type
+/// generated challengers against eligible held entries (SIM-023 §3.6,
+/// \c objective_selection.hpp), and the suspended-gap that leaves is
+/// accepted behaviour, not a dedup hole.
 ///
 /// Const and pure: holdings, pool and world are byte-identical afterwards,
 /// and nothing is published (guarantee 1). Fail-safe: an invalid, dead or

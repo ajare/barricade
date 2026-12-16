@@ -406,6 +406,15 @@ The manager does not leave "committed to nothing" while holding pursuable
 intentions: the invariant it maintains is *"if any eligible holding
 exists, the primary slot is occupied"*.
 
+A fifth family arrived with SIM-023 — **promotion**
+(`promoteObjective`): the fill-or-swap slot movement SIM-019 deferred to
+its first consumer. A `kActive` guard (a suspended entry rejects — it is
+not eligible), an idempotent no-op when already primary, no event (slot
+movement is queryable state), and the cascade never fires: promotion
+never empties the primary slot. Selection calls it when a held secondary
+wins; there is no *demote* API (the first-consumer rule — see Selection
+below).
+
 ### Queries: current and eligible
 
 The ticket's fifth detail. **Current** — `findSet(owner)` (the agent's
@@ -470,7 +479,8 @@ runs in seven stages — generate → collect → score → select → plan →
 execute, one ticket each (SIM-020–028, with SIM-021/022 splitting the
 middle) — and generation is stage 1, the only stage that *runs in a turn*
 today (SIM-021 adds stage 2 — collect — as a callable library; see
-Candidates below; the decision chain wires at SIM-023). Its
+Candidates below; the decision chain composes at SIM-023 as a library
+— see Selection below). Its
 whole job is to turn *available knowledge and state* into candidate
 objectives and hand them to the manager under the same contract every
 other producer uses: commit when there's room, never overwrite.
@@ -628,11 +638,12 @@ of its states, not an absence-of-entry fact.
 
 Under the ticket's wiring ruling (proposal D1, option A) neither function
 is a turn system: `collectObjectiveCandidates` is callable on demand
-(diagnostics, the future selector), and the sweep's no-op-in-runs status
-is a pinned property, not dormant machinery — no destruction path runs in
-a turn today, so the sweep is provably a no-op inside simulation runs.
-The decision chain — collect → score → select — wires at SIM-023, the
-set's first consumer.
+(diagnostics, the selector — SIM-023), and the sweep's no-op-in-runs
+status is a pinned property, not dormant machinery — no destruction path
+runs in a turn today, so the sweep is provably a no-op inside simulation
+runs. The decision chain — collect → score → select — composes at
+SIM-023's `runDecisionSelection`, the set's first consumer (library-only;
+the turn wiring is SIM-028's).
 
 ## Scoring: the utility evaluation
 
@@ -770,27 +781,144 @@ there is none to plumb, and the decision context forbids inventing reads.
 
 Under the wiring ruling SIM-021 inherited (proposal D7), scoring is a
 library: `scoreObjectiveSet` is callable on demand (diagnostics, the
-future selector), nothing wires it into a turn, and the decision chain —
-sweep → collect → score → select → commit/replace — lands at SIM-023,
-the chain's first consumer.
+selector — SIM-023), nothing wires it into a turn, and the decision
+chain — sweep → collect → score → select → commit — composes at SIM-023's
+`runDecisionSelection`, the chain's first consumer (library-only; the
+cadence is SIM-028's).
+
+## Selection: the decision
+
+SIM-023 adds the pipeline's fourth stage — **select**. It turns scored
+candidates into a *decision*: which candidate an agent pursues (or
+keeps), under a margin-threshold switching policy, with a
+self-contained record of why. It is the issue's `DecisionSelector` —
+kept as the documented concept name — shipped in the stateless layer's
+house shape: free functions (`selectObjective`, `commitSelection`,
+`runDecisionSelection`) over value types, configured by one terms
+aggregate. Selection is the chain's first *consumer*: it reads the set
+and the scores, and it is the sole switching authority every earlier
+ticket reserved.
+
+### The decision space and the record
+
+The decision is a closed sum of five reasons: `kNoCandidates` (nothing
+decidable), `kRetainPrimary` (the incumbent stands), `kCommitNew` (a
+generated candidate commits — nothing held a primary),
+`kReplacePrimary` (a generated candidate supersedes the incumbent),
+`kPromoteHeld` (a held secondary takes the primary slot). The
+`SelectionDecision` value carries the reason, the winner's id, the
+challenger candidate *copied into the record*, the incumbent's id, the
+two compared totals and the margin — self-contained (D8): a decision
+made at turn N explains itself at turn N+50 regardless of pool churn.
+The decision is published as `ObjectiveSelected { objective; reason; }`
+— the event is the record's published face; the value is what
+diagnostics (SIM-029) consume.
+
+### The policy: incumbent, challenger, margin
+
+The **incumbent** is the held entry whose `slot` field is `kPrimary` —
+keyed by slot, never by position: collection filters suspended entries
+out of the set, so `held[0]` may be a secondary, and positional keying
+would misname it (the suspended-primary case, pinned). No incumbent
+means no stickiness to respect — the challenger wins unconditionally.
+
+The **challenger** is the best candidate that survives same-type
+suppression (below): held secondaries first (in index order), then
+generated candidates (in production order), first *strict* maximum —
+exactly equivalent to (total descending, set index ascending), because
+the scan order *is* the concatenated set order. Ties fall to the
+earlier entry; a held-vs-generated tie falls to the held one.
+
+The **margin** is the hysteresis mechanism: the challenger wins only if
+`challengerTotal > incumbentTotal + margin` — strict `>`, one IEEE-754
+addition, the boundary retaining (the default margin 0.05, pinned
+bit-exactly). The policy is **stateless**: no switching history is
+stored, no per-agent counter exists — stickiness derives from the scores
+themselves plus the incumbent's commitment bias. The recorded
+consequence (AC1): two objectives within the margin of each other can
+never oscillate — the comparison fails in both directions (an iterated
+fixed within-margin pair is pinned).
+
+Two commitment mechanisms stay distinct: SIM-022's `kCommitment` factor
+is a *scoring-side bias* ("what's in hand scores higher, all else
+equal"); SIM-023's margin is *decision-side stickiness* ("switching
+must be worth it"). The issue text conflated them; SIM-022 D3 said not
+to, and the code keeps the separation — neither reads the other's
+numbers.
+
+### Same-type suppression at selection
+
+A generated candidate whose type matches an *eligible held* type never
+wins, however high it scores — SIM-020 D2's one-per-type policy
+extended to the selection boundary (SIM-021's deferred call, answered
+here: suppression scans *all* held entries, the incumbent included).
+The recorded gap: a *suspended* same-type holding is filtered out of
+the set, so it cannot suppress — a generated candidate of that type can
+commit, and once the holding resumes the pair coexists. Accepted
+behaviour, pinned: SIM-020's policy spans generation's own commit path,
+not the manager's holdings.
+
+### Commit: applying a decision
+
+`commitSelection` maps each reason onto the manager's rules:
+`kCommitNew` → `insertObjective`; `kReplacePrimary` →
+`replaceObjective` (make-before-break — the displaced entry's
+`kSuperseded` event *is* the switch's record, SIM-019 D6);
+`kPromoteHeld` → `promoteObjective`; `kRetainPrimary` → publish the
+record only; `kNoCandidates` → nothing. The conversion billing
+(SIM-019 D3) is answered: a committed candidate converts the decision
+into an explicit priority at insertion — the candidate's *own*
+priority, source `kInternal`; no score ever becomes a priority. The
+event order is fixed: `ObjectiveStarted` → (on replacement,
+`ObjectiveAbandoned { kSuperseded }`) → `ObjectiveSelected`. Failures
+fail closed: a full set, a dead or foreign agent, stale ids, a malformed
+record — `kFailed`, no event published (a decision that did not happen
+is not recorded as having happened). Two asymmetries are recorded: the
+retain path consults no manager (a stale retain still publishes — the
+record names ids as data), and promoting an already-primary entry is a
+satisfied no-op that still commits; both are unreachable inside
+`runDecisionSelection` (select and commit are one atomic call), and
+both are SIM-028's hazard if it splits them.
+
+### The event and its cadence consequence
+
+`ObjectiveSelected` is the event catalog's eighteenth entry — the
+three-place change (payload, variant arm, trait specialisation; the
+compile-fail discipline exercised). It publishes once per decision that
+selected something — *including retains* (the ticket's "the reason for
+switching **or remaining committed**"). The recorded consequence: once
+a per-tick cadence exists (SIM-028), every agent publishes at least one
+decision event per run — billed, not optimised.
+
+### Wiring status
+
+Under the wiring ruling (proposal D1): selection is a library.
+`selectObjective`, `commitSelection` and `runDecisionSelection` (the
+chain composition — sweep → collect → score → select → commit) are
+callable on demand; nothing wires them into a turn. The reconsider
+cadence and the world-wide sweep walk are SIM-028's.
 
 ## What is deliberately absent
 
-From this layer even after SIM-022: no **selection** — every *switching*
-decision belongs to SIM-023, along with ranking, tie-breaks and
-hysteresis (SIM-022 ships scores, not order), and no explicit
-promote/demote API exists yet (no consumer; SIM-023 is the anticipated
-first one). The validity **sweep** still exists (SIM-021) as a callable
-composition path, and **scoring** (SIM-022) as callable free functions
-over the set; what is absent is their per-tick run — the decision chain
-wires at SIM-023. Also absent: attribute modifiers (SIM-030/031), threat-aware
-risk (SIM-040/041), distance-based effort, progress-aware scoring, plan
-or action types (SIM-024 onward) and differential persistence semantics
-(SIM-026/027). The manager stores and rules; scoring weighs but does not
-decide; selection decides *what an agent pursues* — the pipeline's job
-as a whole, and the separations are structural (the candidates header
-cannot name a scoring type; scoring takes no world handle), not a
-convention.
+From this layer even after SIM-023: no per-tick **decision chain** —
+selection exists (SIM-023 ships the selector, the commit composition and
+the chain composition `runDecisionSelection`), but nothing wires any of
+them into a turn; the reconsider cadence is SIM-028's, as is the
+world-wide sweep walk (SIM-021's billing). No **temporal hysteresis**:
+the margin is stateless — no switching history is stored, and
+stickiness derives from the scores plus the commitment bias alone. No
+**demote** API: `promoteObjective` landed with SIM-023 because
+selection consumed it; demotion has no consumer yet (the
+first-consumer rule). The validity **sweep** still exists (SIM-021) as a
+callable composition path, and **scoring** (SIM-022) as callable free
+functions over the set. Also absent: attribute modifiers (SIM-030/031/037),
+threat-aware risk (SIM-040/041), distance-based effort, progress-aware
+scoring, plan or action types (SIM-024 onward) and differential
+persistence semantics (SIM-026/027). The manager stores and rules;
+scoring weighs; selection decides *what an agent pursues* and records
+why — the pipeline's job as a whole, and the separations are structural
+(the candidates header cannot name a scoring type; scoring takes no
+world handle; selection takes no world handle either), not a convention.
 
 ## Determinism
 
@@ -827,6 +955,14 @@ hidden state — enum order is the summation order and every product is a
 single IEEE-754 multiply, so the same inputs produce a bit-identical
 score (pinned by repeat scoring and by a world-mutation test that varies
 the world underneath a frozen set and re-scores it to identical bits).
+SIM-023 extends it to selection: `selectObjective` is a pure function of
+(the set pair, the terms) — no world, no clock, no stored state — the
+scan order is the set's own, and the margin comparison is one IEEE-754
+addition and one strict `>`, so the same inputs produce a bit-identical
+decision (pinned by repeat selection and by the same world-mutation
+posture); the commit's event order is fixed (Started → Abandoned →
+Selected), and `runDecisionSelection`'s stages are the pinned ones in
+sequence.
 
 ## Boundaries
 
@@ -856,7 +992,15 @@ the world underneath a frozen set and re-scores it to identical bits).
   breakdowns and ships scores, not order — the scored set mirrors the
   evaluation set's order verbatim; ranking, tie-breaks, hysteresis and
   every switching decision belong to SIM-023's selection policy (SIM-022
-  D3).
+  D3) — shipped: scores weigh, decisions choose, and the margin gates
+  what the commitment bias nudged.
+- **Selection vs the manager**: the selector decides, the manager
+  executes — every state change a decision commits goes through the
+  manager's rules (insert, replace, promote), and the one new rule
+  (`promoteObjective`) is the manager's, not the selector's. The
+  selector holds no state, touches no storage and publishes nothing
+  itself; `commitSelection` is the boundary where a decision becomes
+  state.
 - **Holdings vs decisions**: the manager maintains the invariant
   (committed-to-something-when-possible) and rejects; every *choice* —
   which candidate to pursue, when to switch, when to drop — belongs to
@@ -899,7 +1043,8 @@ the world underneath a frozen set and re-scores it to identical bits).
 - Proposal (SIM-020): [sim-020-personal-objective-generation.md](../proposals/sim-020-personal-objective-generation.md)
 - Proposal (SIM-021): [sim-021-objective-candidate-generation.md](../proposals/sim-021-objective-candidate-generation.md)
 - Proposal (SIM-022): [sim-022-objective-utility-evaluation.md](../proposals/sim-022-objective-utility-evaluation.md)
-- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21), [SIM-022 — #22](https://github.com/ajare/barricade/issues/22)
+- Proposal (SIM-023): [sim-023-decision-selection.md](../proposals/sim-023-decision-selection.md)
+- Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21), [SIM-022 — #22](https://github.com/ajare/barricade/issues/22), [SIM-023 — #23](https://github.com/ajare/barricade/issues/23)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`, `include/barricade/world/objective_selection.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`, `tests/test_objective_selection.cpp`

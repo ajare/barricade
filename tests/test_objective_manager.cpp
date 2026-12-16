@@ -11,7 +11,10 @@
 // and eligible holdings with dead-owner invisibility. Also pins the
 // reserved kSuperseded append (SIM-018 D7), the erase-on-empty storage
 // fact, and the auto-promotion cascade as a postcondition of the whole
-// API (§3.9b). See docs/systems/objectives.md.
+// API (§3.9b). SIM-023 added promoteObjective (§3.9 of
+// docs/proposals/sim-023-decision-selection.md — the reservation's
+// anticipated first consumer); its pins live at the file's end. See
+// docs/systems/objectives.md.
 
 #include "barricade/world/objective_manager.hpp"
 
@@ -210,6 +213,17 @@ std::array<SlotSnap, 3> snapshotSet(const ObjectiveManager &mgr,
     }
   }
   return out;
+}
+
+/// Count the recorder's delivered entries — the "published nothing" pin's
+/// arithmetic (SIM-023's promote pins; the recorder reads delivered
+/// events only, so a post-settle count of zero means nothing arrived).
+std::size_t countEntries(const EventRecorder &recorder) {
+  std::size_t count = 0;
+  for ([[maybe_unused]] const EventRecorder::Entry &entry : recorder.entries()) {
+    ++count;
+  }
+  return count;
 }
 
 /// Bit-identity for floats (the -0.0/0.0 pair and denormals included —
@@ -1463,5 +1477,159 @@ TEST_CASE("Objectives manager: deterministic and plain values",
     fx.settle();
     const ObjectiveId after = fx.insertStay(fx.owner, 4.0f);
     REQUIRE(after == ObjectiveId(4)); // 1-3 are gone forever
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SIM-023: promoteObjective — the slot movement (fill-or-swap, no event,
+// no cascade). The reserve SIM-019 §5.1 left to its first consumer; see
+// docs/proposals/sim-023-decision-selection.md §3.9.
+//
+// Note on the FILL branch: the manager's invariants make an empty
+// primary slot with held entries structurally unreachable through the
+// public API (the cascade's postcondition fills it on every emptying,
+// insertion places into an empty primary) — the fill branch is a
+// defensive total, and the SWAP is the live path. The pins below cover
+// the reachable states.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Objectives manager: promoteObjective moves a held objective to "
+          "the primary slot — fill-or-swap, no event, no cascade",
+          "[objective]") {
+  ManagerWorld fx;
+  WorldState &world = fx.world();
+  ObjectiveManager &mgr = fx.manager();
+
+  SECTION("swap with an eligible secondary occupant — fields survive") {
+    const ObjectiveId primary = fx.insertStay(fx.owner, 1.0f);
+    const ObjectiveId secondary = fx.insertStay(fx.owner, 2.0f);
+    // A consumer-owned write through the mutable find (SIM-018 D8's
+    // sanctioned channel): progress must survive the swap.
+    ObjectiveEntry *primaryEntry = mgr.find(world, primary);
+    REQUIRE(primaryEntry != nullptr);
+    primaryEntry->instance.progress = 0.3f;
+    fx.settle();
+
+    REQUIRE(mgr.promoteObjective(world, secondary) ==
+            ObjectiveHoldResult::kApplied);
+    fx.resolveAll();
+
+    // The swap: winner primary (fields intact), occupant relocated to
+    // the winner's old slot (progress included). Zero events — slot
+    // movement is queryable state (D11); SIM-023's decision record is
+    // published by the commit composition above the manager.
+    REQUIRE(countEntries(fx.recorder()) == 0u);
+    const auto snap = snapshotSet(mgr, world, fx.owner);
+    const std::array<SlotSnap, 3> expected = {
+        SlotSnap{true, secondary, 2.0f, ObjectiveStatus::kActive, 0.0f,
+                 ObjectiveSlot::kPrimary},
+        SlotSnap{true, primary, 1.0f, ObjectiveStatus::kActive, 0.3f,
+                 ObjectiveSlot::kSecondary},
+        SlotSnap{}};
+    requireSnapshotEq(snap, expected);
+  }
+
+  SECTION("swap with a suspended primary occupant — the live case") {
+    const ObjectiveId primary = fx.insertStay(fx.owner, 1.0f);
+    const ObjectiveId secondary = fx.insertStay(fx.owner, 2.0f);
+    REQUIRE(mgr.suspendObjective(world, primary) ==
+            ObjectiveHoldResult::kApplied);
+    fx.settle();
+
+    REQUIRE(mgr.promoteObjective(world, secondary) ==
+            ObjectiveHoldResult::kApplied);
+    fx.resolveAll();
+
+    // The occupant (the suspended primary) exchanges positions and KEEPS
+    // its suspended status — promotion ends, suspends and re-orders
+    // nothing; the swap is the demote-free shape. Zero events.
+    REQUIRE(countEntries(fx.recorder()) == 0u);
+    const auto snap = snapshotSet(mgr, world, fx.owner);
+    const std::array<SlotSnap, 3> expected = {
+        SlotSnap{true, secondary, 2.0f, ObjectiveStatus::kActive, 0.0f,
+                 ObjectiveSlot::kPrimary},
+        SlotSnap{true, primary, 1.0f, ObjectiveStatus::kSuspended, 0.0f,
+                 ObjectiveSlot::kSecondary},
+        SlotSnap{}};
+    requireSnapshotEq(snap, expected);
+  }
+
+  SECTION("already primary: idempotent no-op") {
+    const ObjectiveId primary = fx.insertStay(fx.owner, 1.0f);
+    fx.settle();
+
+    REQUIRE(mgr.promoteObjective(world, primary) ==
+            ObjectiveHoldResult::kApplied);
+    fx.resolveAll();
+
+    // Nothing changed, nothing published (the state is not a status
+    // error — the transition "become primary" from primary is satisfied).
+    REQUIRE(countEntries(fx.recorder()) == 0u);
+    const ObjectiveSet *set = mgr.findSet(world, fx.owner);
+    REQUIRE(set != nullptr);
+    REQUIRE(set->heldCount() == 1u);
+    REQUIRE(set->primary.has_value());
+    REQUIRE(set->primary->instance.id == primary);
+    REQUIRE(set->primary->slot == ObjectiveSlot::kPrimary);
+  }
+
+  SECTION("guards: suspended, unknown and dead-owner ids reject") {
+    // Suspended → kWrongStatus (the holding stays on rejection, as every
+    // wrapper's): a suspended entry is not eligible (D9).
+    const ObjectiveId primary = fx.insertStay(fx.owner, 1.0f);
+    const ObjectiveId secondary = fx.insertStay(fx.owner, 2.0f);
+    REQUIRE(mgr.suspendObjective(world, secondary) ==
+            ObjectiveHoldResult::kApplied);
+    fx.settle();
+
+    REQUIRE(mgr.promoteObjective(world, secondary) ==
+            ObjectiveHoldResult::kWrongStatus);
+    // Unknown id → kUnknownObjective.
+    REQUIRE(mgr.promoteObjective(world, ObjectiveId(9999)) ==
+            ObjectiveHoldResult::kUnknownObjective);
+    // Dead owner's holding → invisible (D12's filtering) →
+    // kUnknownObjective, not a separate rejection.
+    const ObjectiveId otherHolding = fx.insertStay(fx.other, 3.0f);
+    REQUIRE(world.entities().destroy(EntityId(fx.other)) == Status::kOk);
+    fx.settle();
+    REQUIRE(mgr.promoteObjective(world, otherHolding) ==
+            ObjectiveHoldResult::kUnknownObjective);
+    fx.resolveAll();
+
+    // The rejections changed nothing and published nothing (the
+    // EntityDestroyed from the destroy was flushed by settle()).
+    REQUIRE(countEntries(fx.recorder()) == 0u);
+    const ObjectiveSet *set = mgr.findSet(world, fx.owner);
+    REQUIRE(set != nullptr);
+    REQUIRE(set->heldCount() == 2u);
+    REQUIRE(set->primary.has_value());
+    REQUIRE(set->primary->instance.id == primary);
+  }
+
+  SECTION("the cascade never fires — the swapped set lands consistent") {
+    // Suspend the primary, promote the secondary (swap), then resume the
+    // relocated occupant: resume's cascade postcondition finds the
+    // primary OCCUPIED (promotion never empties it) and promotes
+    // nothing — the set is consistent, and the invariant "a set with
+    // eligible holdings and an empty primary slot does not exist" holds
+    // throughout.
+    const ObjectiveId primary = fx.insertStay(fx.owner, 1.0f);
+    const ObjectiveId secondary = fx.insertStay(fx.owner, 2.0f);
+    REQUIRE(mgr.suspendObjective(world, primary) ==
+            ObjectiveHoldResult::kApplied);
+    REQUIRE(mgr.promoteObjective(world, secondary) ==
+            ObjectiveHoldResult::kApplied);
+    REQUIRE(mgr.resumeObjective(world, primary) ==
+            ObjectiveHoldResult::kApplied);
+    fx.resolveAll();
+
+    const auto snap = snapshotSet(mgr, world, fx.owner);
+    const std::array<SlotSnap, 3> expected = {
+        SlotSnap{true, secondary, 2.0f, ObjectiveStatus::kActive, 0.0f,
+                 ObjectiveSlot::kPrimary},
+        SlotSnap{true, primary, 1.0f, ObjectiveStatus::kActive, 0.0f,
+                 ObjectiveSlot::kSecondary},
+        SlotSnap{}};
+    requireSnapshotEq(snap, expected);
   }
 }
