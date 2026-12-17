@@ -11,6 +11,7 @@
 #include <catch.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
@@ -202,4 +203,55 @@ TEST_CASE("WorldState: identical operation sequences yield identical state",
 
   REQUIRE(obs1 == obs2);
   REQUIRE(w1.entities().aliveCount() == w2.entities().aliveCount());
+}
+// ---------------------------------------------------------------------------
+// Action registry (SIM-024)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("WorldState: the action registry carries the builtin six",
+          "[world]") {
+  WorldState world;
+
+  // The constructor installs the engine-builtin vocabulary: exactly six,
+  // ids 1..6 in declaration order (fixed install order -> fixed ids — the
+  // determinism pin at world scale).
+  REQUIRE(world.actions().definitionCount() == 6u);
+  const ActionKind expected[] = {ActionKind::kMove,   ActionKind::kOpenDoor,
+                                 ActionKind::kCloseDoor, ActionKind::kWait,
+                                 ActionKind::kFollow, ActionKind::kStop};
+  for (std::size_t i = 0; i < 6; ++i) {
+    const ActionId id(i + 1);
+    REQUIRE(world.actions().has(id));
+    const ActionDefinition *def = world.actions().get(id);
+    REQUIRE(def != nullptr);
+    REQUIRE(def->kind == expected[i]);
+    REQUIRE(def->estimatedDuration == kActionDurationEstimates[i]);
+    REQUIRE(def->estimatedCost == kActionCostEstimates[i]);
+    REQUIRE(def->interruptionPolicy == kActionInterruptionPolicies[i]);
+  }
+
+  // Id stability across worlds: a second world's registry is identical,
+  // and its instances are distinct (ownership: the registry is world-held
+  // state, like every other category).
+  WorldState other;
+  REQUIRE(other.actions().definitionCount() == 6u);
+  REQUIRE(&world.actions() != &other.actions());
+  REQUIRE(world.actions().get(ActionId{1})->kind ==
+          other.actions().get(ActionId{1})->kind);
+
+  // The registry is the extension surface: registration extends, never
+  // renumbers (the M6 scenario-action path, proposal D9).
+  ActionDefinition custom;
+  custom.kind = ActionKind::kWait;
+  ActionId customId;
+  REQUIRE(world.actions().add(custom, customId) == Status::kOk);
+  REQUIRE(customId.raw() == 7);
+  REQUIRE(world.actions().definitionCount() == 7u);
+  REQUIRE_FALSE(other.actions().has(customId));
+
+  // Const access gives read-only discovery (the ownership contract's
+  // access pattern).
+  const WorldState &constWorld = world;
+  REQUIRE(constWorld.actions().definitionCount() == 7u);
+  REQUIRE(constWorld.actions().get(ActionId{7}) != nullptr);
 }

@@ -13,6 +13,11 @@ WorldState::WorldState(std::uint64_t seed) : random_(seed), bridge_(events_) {
   // EntityDestroyed. Publishing only enqueues, so this is safe even if
   // lifecycle operations happen during event resolution.
   entities_.addObserver(bridge_);
+  // SIM-024: register the engine-builtin action vocabulary (every
+  // ActionKind exactly once, in declaration order — ids 1..6). Fixed
+  // install order -> fixed ids across every world; install-once posture,
+  // documented in action.hpp.
+  installBuiltinActions(actions_);
 }
 
 EntityRegistry &WorldState::entities() noexcept { return entities_; }
@@ -28,6 +33,12 @@ const Blueprint &WorldState::blueprint() const noexcept { return blueprint_; }
 AgentCatalog &WorldState::catalog() noexcept { return catalog_; }
 
 const AgentCatalog &WorldState::catalog() const noexcept { return catalog_; }
+
+ActionRegistry &WorldState::actions() noexcept { return actions_; }
+
+const ActionRegistry &WorldState::actions() const noexcept {
+  return actions_;
+}
 
 ObjectiveManager &WorldState::objectives() noexcept { return objectives_; }
 

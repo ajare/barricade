@@ -22,6 +22,9 @@
 /// - authored agent definitions (character definitions, definition id
 ///   issuance) -> \c AgentCatalog (SIM-010; same scope rule as the
 ///   blueprint — definitions are data, never entities);
+/// - action definitions (the engine-builtin vocabulary) -> \c
+///   ActionRegistry (SIM-024; storage and issuance, not planning or
+///   execution);
 /// - per-agent objective holdings and \c ObjectiveId issuance ->
 ///   \c ObjectiveManager (SIM-019; storage and rules, not scoring);
 /// - generated-but-uncommitted objective candidates -> \c
@@ -59,6 +62,7 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/time.hpp"
 
+#include "barricade/world/action.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
 #include "barricade/world/environment.hpp"
@@ -117,6 +121,16 @@ public:
   /// AgentDefinitionId. See character.hpp.
   AgentCatalog &catalog() noexcept;
   const AgentCatalog &catalog() const noexcept;
+
+  /// \brief The world's action definitions (SIM-024).
+  ///
+  /// The engine-builtin vocabulary, registered at construction by \c
+  /// installBuiltinActions (every \c ActionKind exactly once, in declaration
+  /// order — ids 1..6 today); extensible by registration. Storage and
+  /// issuance only: the planner (SIM-025) and executor (SIM-027) consume
+  /// it; no turn system reads it yet. See action.hpp.
+  ActionRegistry &actions() noexcept;
+  const ActionRegistry &actions() const noexcept;
 
   /// \brief The world's per-agent objective holdings (SIM-019).
   ///
@@ -203,6 +217,9 @@ private:
   EntityRegistry entities_;
   Blueprint blueprint_;   ///< Authored room/door definitions (SIM-009).
   AgentCatalog catalog_;  ///< Authored agent definitions (SIM-010).
+  ActionRegistry
+      actions_; ///< Action definitions (SIM-024): the engine-builtin
+                ///< vocabulary + \c ActionId issuance.
   ObjectiveManager
       objectives_; ///< Per-agent objective holdings + id issuance (SIM-019).
   ObjectiveCandidatePool

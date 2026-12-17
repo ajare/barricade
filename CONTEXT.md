@@ -120,6 +120,40 @@ a decision), not a score (a score weighs, a decision chooses), and not
 stored switching state (none exists).
 _Avoid_: ranking, score, hysteresis
 
+### Actions
+
+**Action**:
+A concrete operation an agent performs in the built environment: move,
+open door, close door, wait, follow, stop. The triad's third member —
+the objective is the durable *why*, the plan proposes the sequence, the
+action is the operation executed. An action is defined once, as
+immutable data, and its execution is runtime behaviour; a definition
+never executes anything.
+_Avoid_: task, maneuver, execution
+
+**Action definition**:
+The immutable, reusable description of one action kind: its kind, the
+parameter it grounds against (room, door, entity, none), its duration
+and cost estimates and its interruption policy — and, by kind, its
+preconditions and effects over the predicate vocabulary. Stored in the
+action registry and referenced by ActionId; never runtime state.
+_Avoid_: action type
+
+**Action registry**:
+The world's store of action definitions. Issues ActionIds and is the
+planner's discovery surface: what actions exist, what each needs as a
+parameter, what each establishes and removes. Ships with the
+engine-builtin six; extensible by registration.
+_Avoid_: library
+
+**Predicate**:
+A proposition over the simulation that goals, preconditions and effects
+are stated in — an agent is in a room, a door is passable, an agent is
+known. Predicates are vocabulary, not truth: which lens evaluates one
+(authoritative world state, an agent's knowledge, the agent's own
+state) is the planner's decision, never the vocabulary's.
+_Avoid_: fact (the knowledge domain owns that term), signal
+
 ### Perception
 
 **Observation**:

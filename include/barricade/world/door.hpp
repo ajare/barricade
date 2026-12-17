@@ -9,7 +9,7 @@
 /// *Door*). Doors are **not entities** (SIM-002 scope rule) and have **no id
 /// domain**: a door is addressed by its authoring coordinates — the room it
 /// was authored against, the edge index of that room's vertex ring, and the
-/// position along that edge.
+/// position along that edge (\c DoorRef names that address, SIM-024).
 ///
 /// \par Edit / runtime split
 /// - \c DoorDefinition is the **edit form**: authored once via
@@ -52,6 +52,26 @@ inline bool statusAllowsPassage(DoorStatus status) noexcept {
   return status == DoorStatus::kOpen || status == DoorStatus::kBroken ||
          status == DoorStatus::kDestroyed;
 }
+
+/// \brief The door's authoring-coordinate address (SIM-024).
+///
+/// The named form of the file-level declaration above: a door has no id
+/// domain (SIM-009) — it is addressed by its authoring coordinates, which
+/// are stable across recompiles. \c DoorRef gives that address a name so
+/// consumers outside the environment (the action predicate payloads, the
+/// SIM-025 planner, the SIM-027 executor) can carry "which door" as a
+/// value type.
+///
+/// Not an identity: no registry issues, stores or validates it, and it is
+/// not embedded in \c DoorDefinition or \c DoorRuntime (those carry the
+/// same three fields plus their own content — the duplication keeps the
+/// shipped forms untouched). \c Environment::findDoor resolves a ref
+/// against the compiled environment.
+struct DoorRef {
+  RoomId room;           ///< The room the door was authored against.
+  std::size_t edgeIndex; ///< Edge index in that room's vertex ring.
+  float t;               ///< Position along that edge, in [0, 1].
+};
 
 /// \brief Immutable definition of a door: where it is authored, how wide.
 ///

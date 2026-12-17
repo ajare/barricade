@@ -1,0 +1,203 @@
+# Actions
+
+SIM-024 (M2 — Objectives and decision-making) adds the action layer's
+type vocabulary and its store: the concrete operations agents perform in
+the built environment (see [CONTEXT.md](../../CONTEXT.md) for the Action,
+Action definition, Action registry and Predicate terms). Navigation
+answers *which rooms can be reached* ([navigation.md](navigation.md));
+movement answers *how an agent gets there* ([movement.md](movement.md));
+objectives answer *what an agent wants, durably*
+([objectives.md](objectives.md)); actions answer *what an agent can do*.
+
+## The idea
+
+The plan's principle 6 states the triad this layer is the third member of:
+
+> an objective describes **what** an agent wants to achieve, a plan
+> describes a **proposed sequence**, and actions are **concrete
+> operations**.
+
+M2's decision chain now ends at selection: SIM-023's `commitSelection`
+changes what an agent *holds*, and between a selected objective and the
+world there was nothing. This ticket mints the layer the plan and the
+executor build on: what actions exist, what each needs as a ground
+parameter, what each establishes and removes, what each costs, how each
+may be interrupted — the discoverable capability set the GOAP planner
+(SIM-025) searches over and the action executor (SIM-027) dispatches on.
+
+What ships is an immutable, data-driven **vocabulary** plus one **store**:
+no behaviour, no planner, no execution, no events. The definition/runtime
+discipline applies verbatim: a definition is the reusable *type* of an
+operation; running one over simulation time is the executor's business
+(SIM-027), and nothing here can even express it.
+
+The codebase anticipated the ticket in three places before it landed:
+`movement.hpp` R5 names SIM-024's move action as the future caller
+responsible for *initial route selection*; `orders.hpp` R2 deferred
+follow to re-enter "as an objective type and an action" (the type half
+shipped with SIM-017); `events.hpp` pre-declared `ActionStarted` /
+`ActionCompleted` from SIM-005 — still declared-but-unpublished, waiting
+on the executor.
+
+## The vocabulary
+
+`include/barricade/world/action.hpp`, header-only.
+
+| Action kind | Parameter | Preconditions | Effects | Policy |
+|---|---|---|---|---|
+| `kMove` | room | — | `+kMoving`, `+kInRoom(room)` | interruptible |
+| `kOpenDoor` | door | `kAtDoor`, `kDoorBlocked` | `+kDoorPassable`, `−kDoorBlocked` | uninterruptible |
+| `kCloseDoor` | door | `kAtDoor`, `kDoorPassable` | `+kDoorBlocked`, `−kDoorPassable` | uninterruptible |
+| `kWait` | none | — | — | interruptible |
+| `kFollow` | entity | `kKnowsAgent` | `+kMoving` | interruptible |
+| `kStop` | none | `kMoving` | `−kMoving` | interruptible |
+
+The six kinds are the ticket's list. `ActionKind` is a closed, append-only
+enum and a **policy key** (the `ObjectiveType` pattern): SIM-025 looks up
+parameters, declarations, policies and estimates by kind; SIM-027's
+executor dispatches on it. Estimates and policies are placeholders pending
+review and tuning (proposal D5/D6) — and the move row carries a recorded
+obligation: a nominal move cost makes plan comparisons degenerate, so
+SIM-025 must refine it from `NavigationGraph` path cost.
+
+`kWait` is empty by design: the timing sink whose whole planner-visible
+content is its duration estimate. `kFollow` is provisional: its room-level
+outcome derives from the target's *known* position at grounding; full
+tracking semantics are SIM-027/028's.
+
+## Ground parameters: the triangle
+
+Each kind requires exactly one ground parameter — move → room, open/close
+door → door, follow → entity, wait/stop → none — checked by the SIM-017
+triangle pattern: `kActionParameterKinds` indexed by kind, fail-closed
+`ActionParameterTraits` / `ActionParameterOf`, generative folds that fail
+the build at the add site of a half-wired kind. Kind→payload is
+deliberately **many-to-one** (two door kinds, two no-parameter kinds), so
+the kind-level bijection check of objectives does not apply; the
+parameter-kind↔payload bijection does.
+
+*Grounding* — binding a concrete parameter (an objective target, a
+planner choice) to an action kind — is SIM-025's; the payloads
+(`RoomParameter`, `DoorParameter`, `EntityParameter`, `NoParameter`) are
+pure value data ready for it. The door parameter carries a `DoorRef`
+(door.hpp's authoring-coordinate address — doors have no id domain), which
+SIM-027 resolves via `Environment::findDoor`.
+
+## Predicates
+
+The one representation goals, preconditions and effects are stated in —
+the ticket's "consistent representation" AC:
+
+| Predicate | Payload | Lens (SIM-025 decides) |
+|---|---|---|
+| `kInRoom` | `InRoomPredicate { RoomId room }` | own state (self) / world (others) |
+| `kDoorPassable` | `DoorPassablePredicate { DoorRef door }` | world |
+| `kDoorBlocked` | `DoorBlockedPredicate { DoorRef door }` | world |
+| `kAtDoor` | `AtDoorPredicate { DoorRef door }` | own state (distance evaluation) |
+| `kMoving` | `MovingPredicate {}` | own state |
+| `kKnowsAgent` | `KnowsAgentPredicate { EntityId agent }` | knowledge |
+
+Predicates are **vocabulary, not truth**: which lens evaluates one —
+authoritative world state, an agent's knowledge, the agent's own state —
+is the planner's decision, never encoded here. The name deliberately
+avoids *fact*: the knowledge domain owns that term (`KnowledgeFact`,
+SIM-014).
+
+Two structural rules carry the declarations:
+
+- **`kInRoom` is functional**: an agent is in exactly one room, so
+  `+kInRoom(x)` replaces any other — move's old-room removal needs no
+  declaration.
+- **The door pair is exclusive per door**: `kDoorPassable` /
+  `kDoorBlocked` are **derived from `statusAllowsPassage`** (door.hpp's
+  single passability truth), so the planner and the navigation graph agree
+  on what "blocked" means. Recorded edge case, accepted for M2: a *broken*
+  door is passable, so close-door's precondition holds — but the
+  executor's validated transition rejects closing it.
+
+Missing on purpose: resource/item predicates (SIM-032/052 — the first
+resource consumers; requirements are preconditions, consumption and
+production are `kRemove`/`kAdd` effects — no parallel resource machinery,
+proposal D7), position/visibility predicates (if SIM-025's lens design
+needs them), door-status-precision predicates (the broken-door edge).
+
+## Declarations, grounding and the binding rule
+
+Preconditions and effects ship as **kind-keyed constexpr tables**
+(`kActionPreconditions`, `kActionEffects`), not definition fields — the
+SIM-017 precedent ("target requirements ship as a table, not a field"):
+M2's facts are per-kind constants, and definition-carried lists would be
+two sources of truth. `ActionEffect` carries an `EffectPolarity`
+(`kAdd`/`kRemove`); polarity is non-speculative — `kStop` removes
+`kMoving`, the door actions swap the pair.
+
+Declarations are **ungrounded**. Payloads bind from the kind's single
+parameter at grounding time (SIM-025), by the type-matching rule: the
+kind's parameter fills the payload field of matching type — move's room
+fills `kInRoom`'s `RoomId`, the door parameter fills every `DoorRef`
+field, follow's entity fills `kKnowsAgent`'s `EntityId`. Worked example:
+grounding `kMove` with room `R` yields effects `{+kMoving, +kInRoom{R}}`.
+
+The objective-target → goal-predicate mapping (`kMoveToLocation`'s
+`RoomTarget{room}` → goal `kInRoom{room}`) is deliberately **not** in the
+action vocabulary — it lives planner-side (SIM-025), which may include
+both headers. The dependency stays one-directional, mirroring SIM-017's
+include-level guarantee ("objectives are represented independently of
+actions") from the other side: `action.hpp` cannot even name an
+`ObjectiveType`.
+
+## The definition and the registry
+
+`ActionDefinition` is a plain aggregate (the `ObjectiveDefinition`
+precedent — `is_aggregate` / `is_trivially_copyable` asserted): kind,
+duration/cost estimates, interruption policy. No mutator, no behaviour,
+no `WorldState`; runtime drift is impossible.
+
+`ActionRegistry` is the `AgentCatalog` shape at one definition type:
+ordered map, monotonic `ActionId` issuance **from 1** (0 is never issued),
+exhaustion guard, `add` / `get` / `has` / `definitionCount`, and
+`definitions()` — total, id-ordered iteration, the planner's discovery
+surface. It is world-owned (`WorldState::actions()`) and **not** an entt
+store: action definitions are data, never entities (SIM-002 scope rule).
+
+`installBuiltinActions` registers **every `ActionKind` exactly once, in
+declaration order** — the builtin six today, ids 1..6; a kind added to the
+enum is builtin by being added, and the table completeness asserts
+guarantee its declarations exist. `WorldState`'s constructor installs once:
+fixed install order → fixed ids across every world, no caller precondition.
+Install once per registry: caller discipline, documented, not policed (the
+`installSimulationSystems` posture). Registration extends, never renumbers
+— `add` after install issues the next id (the M6 scenario-action path).
+
+## What is deliberately absent
+
+- **No planner, no search, no predicate evaluation, no grounding, no
+  goal-condition mapping** — SIM-025 (the evaluation lens per predicate
+  and the move-cost refinement are its recorded obligations).
+- **No plans or plan steps** — SIM-026. A plan step is expected to be
+  `(ActionId, parameter binding)`; no action-instance id exists and none
+  is needed unless plans require instance identity.
+- **No executor, no effect application, no new events** — SIM-027. It
+  dispatches on `ActionKind` through the recorded mapping (move →
+  `startMovement` with caller-side route selection per movement.hpp R5;
+  door ops → `Environment`'s validated transitions; stop →
+  `cancelMovement`), keeps the `kMoving` contract and `MovementState` in
+  sync (resolution points: `+kMoving` at movement start, `+kInRoom` at
+  arrival, `−kMoving` at cancel or arrival), and owns the plan §7 deferred
+  question of the action resolution model. `ActionInterrupted` /
+  `ActionFailed`, if needed, follow SIM-005's three-place extension rule.
+- **No order wiring** — SIM-028. `interpretOrder` keeps creating
+  objectives/movement as today.
+- **No resource vocabulary** — predicate extensions arrive with SIM-032/
+  052, the first consumers (D7).
+- **No authored-action serialisation** — the builtins are engine data; the
+  blueprint file format does not grow.
+
+## Determinism
+
+Every table is `inline constexpr`, the registry is an ordered map with
+monotonic issuance, and builtin ids are fixed by install order. No
+randomness, no world access, no unordered iteration: the vocabulary and
+the builtin set are bit-identical across runs and worlds by construction
+(pinned by the `[action]` suite and the world-state suite's id-stability
+pin).
