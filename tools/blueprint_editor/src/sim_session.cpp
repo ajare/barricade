@@ -31,15 +31,26 @@ void ObservationCollector::subscribe(EventBus &bus) {
 // ---------------------------------------------------------------------------
 
 void TurnEventCollector::subscribe(EventBus &bus) {
-  // The four turn-relevant catalogue types (SIM-015/016 integration): the
-  // events that make a turn readable. Same lifetime rule as
+  // The turn-relevant catalogue types (SIM-015/016 integration): the events
+  // that make a turn readable. Same lifetime rule as
   // ObservationCollector::subscribe (handlers capture `this`; the collector
   // outlives the bus by SimSession's declaration order). The payloads are
   // stored by value — the shell formats them with its label maps.
   subscribeTo<MovementCompleted>(bus);
   subscribeTo<MovementInterrupted>(bus);
   subscribeTo<CharacterEnteredRoom>(bus);
-  subscribeTo<OrderRejected>(bus);
+  // The objective lifecycle family (SIM-018–025 integration): the decision
+  // log. Every type a decision-surface call can publish — issuance
+  // (ObjectiveStarted), the decision record (ObjectiveSelected), endings
+  // (sweep, supersede, abandon) — so whatever the editor does, the log says
+  // so. The lifecycle transitions nothing publishes yet are subscribed too:
+  // an absent event reads honestly as an absent entry.
+  subscribeTo<ObjectiveStarted>(bus);
+  subscribeTo<ObjectiveSuspended>(bus);
+  subscribeTo<ObjectiveResumed>(bus);
+  subscribeTo<ObjectiveCompleted>(bus);
+  subscribeTo<ObjectiveAbandoned>(bus);
+  subscribeTo<ObjectiveSelected>(bus);
 }
 
 // ---------------------------------------------------------------------------
@@ -53,7 +64,7 @@ void SimSession::apply(const EditBuffer &buffer) {
 
   // A fresh world per compile: WorldState is non-movable and Blueprint only
   // grows, so the session rebuilds rather than mutates. The default seed is
-  // fine — perception, spawn, movement, knowledge and orders consume no
+  // fine — perception, spawn, movement and knowledge consume no
   // randomness, so runs are deterministic regardless of the seed (the
   // SIM-016 reproducibility criterion holds editor-side).
   world_ = std::make_unique<WorldState>();
@@ -109,6 +120,12 @@ void SimSession::apply(const EditBuffer &buffer) {
   // systems (agents never subscribe individually).
   installKnowledge(*world_);
 
+  // The navigation graph of the fresh world (SIM-011): the planner's
+  // route/cost source. Built from the compiled environment, exactly like
+  // every other world-derived view; rebuilt per apply, never stale.
+  nav_ = std::make_unique<NavigationGraph>(
+      NavigationGraph::build(world_->environment()));
+
   // A fresh scheduler per world, with the canonical systems installed
   // (SIM-016's setup recipe): the scheduler is rebuilt here rather than kept
   // across applies because installSimulationSystems *registers* systems —
@@ -125,6 +142,7 @@ void SimSession::apply(const EditBuffer &buffer) {
 void SimSession::reset() noexcept {
   world_.reset();
   scheduler_.reset();
+  nav_.reset();
   placements_.clear();
   report_ = RebuildReport{};
   observerDef_ = invalidId<AgentDefinitionId>();
@@ -262,46 +280,254 @@ void SimSession::stepTurn() {
   ++turnCount_;
 }
 
-OrderResult SimSession::issueOrder(std::size_t placementIndex,
-                                   const PlayerOrder &order) {
-  if (world_ == nullptr || placementIndex >= placements_.size()) {
-    return OrderResult::kInvalidCharacter;
+// ---------------------------------------------------------------------------
+// The M2 decision surface (SIM-018–025)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// \brief The live character of a placement, or an invalid token.
+///
+/// The one resolution every method below shares: out-of-range, unspawned or
+/// character-less placements answer the invalid token, and every underlying
+/// API (the planner's context validation, the manager's owner check, the
+/// collect's fail-safe query) answers the invalid token honestly. No method
+/// duplicates the check — the core APIs are already fail-safe; the session
+/// only guarantees a character to hand them.
+CharacterId placementCharacter(const std::vector<AgentPlacement> &placements,
+                               std::size_t index) {
+  if (index >= placements.size()) {
+    return invalidId<CharacterId>();
   }
-  const AgentPlacement &placement = placements_[placementIndex];
+  const AgentPlacement &placement = placements[index];
   if (!placement.spawned || !placement.character.valid()) {
-    // The spec has no live character in this world (flagged re-spawn): the
-    // honest closest outcome is the invalid-character rejection, without
-    // world contact.
-    return OrderResult::kInvalidCharacter;
+    return invalidId<CharacterId>();
   }
-  return interpretOrder(*world_, placement.character, order);
+  return placement.character;
+}
+
+} // namespace
+
+const NavigationGraph &SimSession::nav() const noexcept {
+  static const NavigationGraph kEmpty;
+  return nav_ != nullptr ? *nav_ : kEmpty;
+}
+
+PlanResult SimSession::planFor(std::size_t placementIndex, ObjectiveType type,
+                               const ObjectiveTarget &target,
+                               ObjectiveId objectiveId,
+                               PlanningBounds bounds) {
+  if (world_ == nullptr) {
+    return PlanResult{}; // kInvalidContext / kUnknownAgent: the fail-safe.
+  }
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  if (!character.valid()) {
+    return PlanResult{}; // The same answer the planner gives an invalid token.
+  }
+  const PlanningContext context{*world_, *nav_, character, type, target,
+                                objectiveId, bounds};
+  return GOAPPlanner::plan(context);
+}
+
+void SimSession::runGeneration(std::size_t placementIndex) {
+  if (world_ == nullptr) {
+    return;
+  }
+  // Per-agent, like the rest of the pipeline: the core entry point's
+  // fail-safe answers an invalid token honestly (placementCharacter hands
+  // it one for an out-of-range or unspawned placement).
+  generatePersonalObjectives(
+      *world_, placementCharacter(placements_, placementIndex));
+}
+
+std::vector<ObjectiveCandidate> SimSession::generatedCandidates(
+    std::size_t placementIndex) const {
+  std::vector<ObjectiveCandidate> copied;
+  if (world_ == nullptr) {
+    return copied;
+  }
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  if (!character.valid()) {
+    return copied;
+  }
+  // The pool's pointers die with the next generation run; copy within the
+  // window so the shell can hold the result across frames.
+  if (const std::vector<ObjectiveCandidate> *found =
+          findGeneratedCandidates(*world_, character)) {
+    copied = *found;
+  }
+  return copied;
+}
+
+ObjectiveCandidateSet SimSession::collectCandidates(
+    std::size_t placementIndex) const {
+  ObjectiveCandidateSet empty{};
+  if (world_ == nullptr) {
+    return empty;
+  }
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  if (!character.valid()) {
+    return empty;
+  }
+  return collectObjectiveCandidates(*world_, character);
+}
+
+ObjectiveScoreSet SimSession::scoreCandidates(
+    const ObjectiveCandidateSet &set) const {
+  // Pure over the value (SIM-022): no world, no session state.
+  return scoreObjectiveSet(set);
+}
+
+SelectionDecision SimSession::selectCandidates(
+    const ObjectiveCandidateSet &set, const ObjectiveScoreSet &scored) const {
+  // Pure over the values (SIM-023): no world, no session state.
+  return selectObjective(set, scored);
+}
+
+SelectionCommitResult SimSession::commitDecision(
+    std::size_t placementIndex, const SelectionDecision &decision) {
+  if (world_ == nullptr) {
+    return SelectionCommitResult::kFailed;
+  }
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  if (!character.valid()) {
+    return SelectionCommitResult::kFailed;
+  }
+  return commitSelection(*world_, character, decision);
+}
+
+SelectionDecision SimSession::runDecisionChain(
+    std::size_t placementIndex) {
+  if (world_ == nullptr) {
+    return SelectionDecision{};
+  }
+  // The core composition is fail-safe over an invalid agent: it collects to
+  // the empty set and answers kNoCandidates — let it answer.
+  return runDecisionSelection(
+      *world_, placementCharacter(placements_, placementIndex));
+}
+
+ObjectiveInsertResult SimSession::issueObjective(
+    std::size_t placementIndex, const ObjectiveDefinition &definition,
+    const ObjectiveTarget &target, float priority, ObjectiveId &out) {
+  if (world_ == nullptr) {
+    return ObjectiveInsertResult::kInvalidOwner;
+  }
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  // The manager validates the owner (kInvalidOwner for the invalid token),
+  // the kind/target pairing and the target's kind validity; out stays
+  // untouched unless the insert succeeds.
+  return world_->objectives().insertObjective(*world_, character, definition,
+                                              target, ObjectiveSource::kPlayer,
+                                              priority, out);
+}
+
+const ObjectiveSet *SimSession::holdings(std::size_t placementIndex) const {
+  if (world_ == nullptr) {
+    return nullptr;
+  }
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  if (!character.valid()) {
+    return nullptr;
+  }
+  return world_->objectives().findSet(*world_, character);
 }
 
 // ---------------------------------------------------------------------------
-// plannedRoutePoints
+// planRoutePreview
 // ---------------------------------------------------------------------------
 
-std::vector<Vec2> plannedRoutePoints(const MovementState &movement) {
+std::vector<Vec2> planRoutePreview(const WorldState &world,
+                                   const NavigationGraph &nav,
+                                   const Plan &plan, CharacterId agent) {
   std::vector<Vec2> points;
-  if (movement.status != MovementStatus::kMoving || movement.legs.empty()) {
-    return points; // Idle (or nothing committed): nothing to draw.
+  const AgentState *as = findAgent(world, agent);
+  if (as == nullptr) {
+    return points; // Defensive: no location, no route.
   }
-  for (std::size_t i = 0; i < movement.legs.size(); ++i) {
-    const std::vector<Vec2> &waypoints = movement.legs[i].waypoints;
-    if (waypoints.empty()) {
-      continue; // Defensive: legs guarantee ≥ 2 waypoints.
+  const Environment &env = world.environment();
+  const std::vector<WallRuntime> &walls = env.walls();
+
+  RoomId from = as->room;
+  bool moved = false;   ///< Did any move step route?
+  bool routed = true;   ///< Did every move step route (the full chain)?
+  RoomId destination{}; ///< The last routed step's destination room.
+  // The hops' door positions, in travel order. Collected separately: a plan
+  // with no move step (kStay) draws no route at all — not even the agent's
+  // own position.
+  std::vector<Vec2> doorPoints;
+
+  for (const PlannedAction &step : plan.steps) {
+    const ActionDefinition *def = world.actions().get(step.action);
+    if (def == nullptr || def->kind != ActionKind::kMove) {
+      continue; // Not a move step (open/close door, wait, …): no route leg.
     }
-    // Bridge the doorway hop: the crossing carries no waypoints, so the
-    // polyline runs straight from this point to the next leg's start (the
-    // hop is through the door; the bridge is the honest drawing of it).
-    // Consecutive legs never share a point (different rooms), so the first
-    // leg's start is simply the polyline's start.
-    points.insert(points.end(), waypoints.begin(), waypoints.end());
+    const RoomParameter *p = std::get_if<RoomParameter>(&step.parameter);
+    if (p == nullptr) {
+      continue; // Defensive: a move step without a room target.
+    }
+    if (p->room == from) {
+      continue; // Already there: no hop, no door, nothing to draw.
+    }
+    std::vector<RoomId> path;
+    std::vector<NavigationEdge> edges;
+    if (nav.shortestPath(env, from, p->room, path, edges) !=
+        PathResult::kOk) {
+      routed = false;
+      break; // The route ends where navigation gives up.
+    }
+    for (const NavigationEdge &edge : edges) {
+      const DoorRuntime *door = env.doorByIndex(edge.doorIndex);
+      if (door == nullptr || door->wallIndex >= walls.size()) {
+        continue; // Defensive; compile keeps indices in range.
+      }
+      const WallRuntime &wall = walls[door->wallIndex];
+      doorPoints.push_back(
+          wall.start + (wall.end - wall.start) * door->wallT);
+    }
+    from = p->room;
+    destination = from;
+    moved = true;
   }
-  // The final hop: the last crossing lands the character at the arrival
-  // point, strictly inside the destination room.
-  if (points.empty() || points.back() != movement.arrivalPoint) {
-    points.push_back(movement.arrivalPoint);
+
+  // No move route, or the chain broke: draw nothing rather than a partial
+  // polyline with a false arrival — the planner only proposes rooms it
+  // routed at plan time and the result is compile-bound, so this is purely
+  // defensive.
+  if (!moved || !routed) {
+    return points; // Still empty: no route, nothing to draw.
+  }
+
+  // The full route: the agent's live position, then every hop's door in
+  // travel order (the first leg runs from wherever the agent stands to the
+  // first door), then the destination's centre.
+  points.push_back(as->position);
+  points.insert(points.end(), doorPoints.begin(), doorPoints.end());
+
+  // The arrival point: the destination room's centre — the mean of its
+  // authored vertex ring (the blueprint's room; the runtime wall list can
+  // store a wall flipped relative to ring order, so the ring is the honest
+  // source). The preview's honest approximation of where the agent lands;
+  // the movement system's own arrival geometry is execution-time state the
+  // preview cannot see.
+  if (const RoomDefinition *def = world.blueprint().room(destination)) {
+    const std::vector<Vec2> &ring = def->vertices();
+    if (!ring.empty()) {
+      float sx = 0.0f;
+      float sy = 0.0f;
+      for (const Vec2 &v : ring) {
+        sx += v.x;
+        sy += v.y;
+      }
+      const float count = static_cast<float>(ring.size());
+      points.emplace_back(sx / count, sy / count);
+    }
   }
   return points;
 }

@@ -353,6 +353,14 @@ public:
   /// side effect — there is no separate purge path).
   void clear() noexcept;
 
+  /// \brief Erase \c owner's entry — the per-agent run's scoped reset.
+  ///
+  /// \c clear is the world-wide run's whole-pool reset (D3); this is the
+  /// one-owner form the per-agent entry point uses, so a per-agent run
+  /// rebuilds its owner's hand-off and leaves every other owner's entry
+  /// untouched. Erasing an absent owner is a no-op.
+  void remove(CharacterId owner) noexcept;
+
   /// \brief Append one unaccepted candidate to \c owner's entry (creating
   /// the entry if absent).
   ///
@@ -407,6 +415,24 @@ private:
 /// throws.
 void generatePersonalObjectives(WorldState &world);
 
+/// \brief \c owner's generation run — the world-wide system, scoped to one
+/// agent.
+///
+/// The same produce → dedup → commit-or-pool discipline as the world-wide
+/// run (D1, D2, D6), for \c owner alone: \c owner's pool entry is rebuilt
+/// at run start (the D3 hand-off semantics, scoped — every other owner's
+/// pool entry is untouched), and \c owner's rule table runs over \c
+/// owner's own state and beliefs. Deterministic for the same world state.
+/// Fail-safe: an invalid, dead or foreign \c owner contributes nothing and
+/// changes nothing — the pool entry included (the D12 liveness boundary,
+/// the same check \c findGeneratedCandidates makes).
+///
+/// The per-turn system registered on the scheduler remains the world-wide
+/// \c generatePersonalObjectives(WorldState&); this entry point is the
+/// per-agent caller's handle (the editor's Generate button) — pressing it
+/// runs one agent's rules, not everyone's.
+void generatePersonalObjectives(WorldState &world, CharacterId owner);
+
 /// \brief \c owner's generated-but-uncommitted candidates, or \c nullptr.
 ///
 /// The fail-safe query (the \c findKnowledge posture): null for invalid,
@@ -417,11 +443,13 @@ void generatePersonalObjectives(WorldState &world);
 /// unaccepted).
 ///
 /// \warning The answer is a pointer into the pool's storage, valid only
-/// until the next \c generatePersonalObjectives run — that run clears the
-/// pool (D3) and invalidates every pointer it ever handed out. The read
-/// window is "after a run, before the next" (the pool is a hand-off, not a
-/// cache): copy what you need within the window, or re-query after each
-/// run. Never hold the pointer across a generation run.
+/// until the next generation run: the world-wide run clears the whole pool
+/// and the per-agent run rebuilds its owner's entry (D3) — either run
+/// invalidates every pointer it ever handed out for the entries it
+/// cleared. The read window is "after a run, before the next" (the pool is
+/// a hand-off, not a cache): copy what you need within the window, or
+/// re-query after each run. Never hold the pointer across a generation
+/// run.
 const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
     const WorldState &world, CharacterId owner) noexcept;
 

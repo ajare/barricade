@@ -40,7 +40,11 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    prune, so it acts on last turn's resolution (the documented
   //    one-turn belief lag); its commits' ObjectiveStarted events deliver
   //    in phase 5, like every other event.
-  scheduler.addSystem(generatePersonalObjectives);
+  // The per-agent entry point (the editor's Generate button) shares the
+  // name as an overload; a bare function name is ambiguous between the
+  // two, so the registration names the world-wide form explicitly.
+  scheduler.addSystem(
+      [](WorldState &world) { generatePersonalObjectives(world); });
 }
 
 } // namespace barricade

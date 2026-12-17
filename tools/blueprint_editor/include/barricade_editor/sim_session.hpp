@@ -2,7 +2,7 @@
 
 /// \file
 /// \brief The simulation session: the editor's window onto a running world
-/// (observation view — transient agents, canonical turns, movement orders).
+/// (observation view — transient agents, canonical turns).
 ///
 /// \par What this is
 /// The blueprint editor used to own a standalone \c Environment: author a
@@ -15,11 +15,8 @@
 /// Since SIM-015/SIM-016 the session is more than an observation view: it
 /// owns a \c Scheduler and runs **canonical turns** (\c stepTurn — the
 /// movement → perception → knowledge order \c installSimulationSystems
-/// registers, SIM-016), and it issues **movement orders** to placed agents
-/// (\c issueOrder → \c interpretOrder, SIM-015). Placed agents can walk
-/// routes through doors while perception tracks them and knowledge updates —
-/// the observation view became a simulation window. The time-less
-/// \c stepPerception probe remains for library consumers.
+/// registers, SIM-016). The observation view became a simulation window.
+/// The time-less \c stepPerception probe remains for library consumers.
 ///
 /// \par The session lifecycle
 /// One \c Apply & compile builds a **fresh** \c WorldState from the buffer
@@ -66,14 +63,6 @@
 /// observation set and turn log; \c turnCount counts turns since the last
 /// apply.
 ///
-/// \par Orders
-/// \c issueOrder maps a placement index to the live character and calls
-/// \c interpretOrder (SIM-015): the \c OrderResult goes to the caller (the
-/// status bar), and an \c OrderRejected report reaches the \c
-/// TurnEventCollector through the bus at the next resolution — the
-/// session adds no special channel. Unspawned placements and out-of-range
-/// indices answer \c OrderResult::kInvalidCharacter without world contact.
-///
 /// No imgui, no GL: pure logic over \c editor_lib and the core API, so the
 /// \c `[editor]` suite covers it without a display (the thin-shell rule).
 
@@ -87,9 +76,15 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/events.hpp"
+#include "barricade/world/goap_planner.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
-#include "barricade/world/orders.hpp"
+#include "barricade/world/navigation.hpp"
+#include "barricade/world/objective_candidates.hpp"
+#include "barricade/world/objective_generation.hpp"
+#include "barricade/world/objective_manager.hpp"
+#include "barricade/world/objective_scoring.hpp"
+#include "barricade/world/objective_selection.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/scheduler.hpp"
 #include "barricade/world/simulation.hpp"
@@ -153,16 +148,20 @@ class ObservationCollector {
 };
 
 /// \brief Per-turn event sink: collects the events that make a turn
-/// readable (SIM-015/016 integration).
+/// readable (SIM-015/016 integration) and the decision log readable
+/// (SIM-018–025 integration).
 ///
-/// Subscribes handlers for the four turn-relevant catalogue types —
-/// \c MovementCompleted, \c MovementInterrupted, \c CharacterEnteredRoom
-/// and \c OrderRejected — appending each delivered payload by value (the
-/// \c EventRecorder pattern). The session clears it per turn and reads it
-/// for display; the shell formats the entries with its label maps, so the
-/// library never formats UI text. Like \c ObservationCollector the handler
-/// captures \c this: **non-copyable and non-movable**, and it must outlive
-/// the bus it is subscribed to.
+/// Subscribes handlers for the turn-relevant catalogue types —
+/// \c MovementCompleted, \c MovementInterrupted, \c CharacterEnteredRoom,
+/// and the objective lifecycle family (\c ObjectiveStarted,
+/// \c ObjectiveSuspended, \c ObjectiveResumed, \c ObjectiveCompleted,
+/// \c ObjectiveAbandoned, \c ObjectiveSelected) — appending each delivered
+/// payload by value (the \c EventRecorder pattern). The session clears it per
+/// turn and reads it for display; the shell formats the entries with its
+/// label maps, so the library never formats UI text. Like
+/// \c ObservationCollector the handler captures \c this:
+/// **non-copyable and non-movable**, and it must outlive the bus it is
+/// subscribed to.
 class TurnEventCollector {
  public:
   TurnEventCollector() = default;
@@ -177,13 +176,15 @@ class TurnEventCollector {
     AnyEvent event;    ///< Payload snapshot (by value, as the bus stores it).
   };
 
-  /// \brief Subscribe to the four turn-relevant types on \c bus.
+  /// \brief Subscribe to the turn-relevant types on \c bus.
   ///
   /// Call once per world, before the first resolve: from now on, every
   /// delivered \c MovementCompleted, \c MovementInterrupted,
-  /// \c CharacterEnteredRoom or \c OrderRejected is appended to
-  /// \c entries(). Subscribing twice appends twice (the bus does not
-  /// deduplicate), so the session subscribes exactly once per world.
+  /// \c CharacterEnteredRoom or objective lifecycle event
+  /// (\c ObjectiveStarted / \c Suspended / \c Resumed / \c Completed /
+  /// \c Abandoned / \c Selected) is appended to \c entries(). Subscribing
+  /// twice appends twice (the bus does not deduplicate), so the session
+  /// subscribes exactly once per world.
   void subscribe(EventBus &bus);
 
   /// \brief Drop the collected entries (per turn; subscriptions stay).
@@ -203,17 +204,23 @@ class TurnEventCollector {
   std::vector<Entry> entries_;
 };
 
-/// \brief The planned movement route as a drawable polyline.
+/// \brief The GOAP plan's move route as a drawable polyline (preview).
 ///
-/// The viewport's route overlay for a moving agent's committed plan: every
-/// leg's waypoints in order, consecutive legs bridged by a straight segment
-/// (a \c DoorCrossing carries no waypoints of its own — the hop is through
-/// the door, and the bridge is the honest drawing of it), ending at the
-/// arrival point. Pure assembly over public movement state — no geometry is
-/// invented beyond the straight bridges.
+/// The Decision panel's plan overlay route — the path the agent will take
+/// if the plan runs: from the agent's live position, through every hop's
+/// door position (each navigation edge's door resolved by its compile-time
+/// index), ending at the final destination room's centre. The move steps
+/// chain — each step routes from the previous step's destination — the
+/// order execution runs them in.
 ///
-/// Empty when the movement is idle or has no legs (nothing to draw).
-std::vector<Vec2> plannedRoutePoints(const MovementState &movement);
+/// In-room segments are straight (no sub-room routing): the preview's
+/// honest approximation. Empty when the agent has no location, the plan holds no
+/// move step, or any hop cannot be routed (no partial polylines — the
+/// planner only proposes rooms it routed at plan time and the result is
+/// compile-bound, so the unroutable case is purely defensive).
+std::vector<Vec2> planRoutePreview(const WorldState &world,
+                                   const NavigationGraph &nav,
+                                   const Plan &plan, CharacterId agent);
 
 /// \brief The editor's simulation session: a \c WorldState the editor owns.
 ///
@@ -337,7 +344,7 @@ class SimSession {
   ///
   /// The log is cleared at the start of every \c stepTurn, so it holds
   /// exactly the latest turn's deliveries. Events queued between turns (an
-  /// \c OrderRejected at issue time, an \c EntityCreated from placing) are
+  /// \c EntityCreated from placing) are
   /// delivered at the next resolution — which a \c stepPerception probe's
   /// resolve also performs, delivering into this log without clearing it;
   /// the next \c stepTurn then clears it like any other turn's entries.
@@ -345,20 +352,116 @@ class SimSession {
     return turnLog_.entries();
   }
 
-  // --- Orders (SIM-015) ------------------------------------------------------
+  // --- Navigation (SIM-011): the planner's route/cost source ---------------
 
-  /// \brief Issue a player order to a placed agent: \c interpretOrder
-  /// against the live character.
+  /// \brief The navigation graph of the current world, built at apply time.
   ///
-  /// Maps the placement index (the UI's selection currency) to the live
-  /// \c CharacterId; out-of-range indices and unspawned / unspawnable
-  /// placements answer \c OrderResult::kInvalidCharacter without world
-  /// contact. The \c OrderResult of a real order is passed through from
-  /// \c interpretOrder; an \c OrderRejected report reaches the turn log
-  /// through the bus at the next resolution — the session adds no special
-  /// channel.
-  OrderResult issueOrder(std::size_t placementIndex,
-                         const PlayerOrder &order);
+  /// An empty graph when not compiled — the fail-safe answer, the same
+  /// posture as \c AppState::env(). The graph is rebuilt with every world,
+  /// exactly like the environment it is built from.
+  const NavigationGraph &nav() const noexcept;
+
+  // --- The M2 decision surface (SIM-018–025) --------------------------------
+  //
+  // Wants, the decision chain and the planner, driven explicitly by the
+  // editor. Every method resolves a placement index to its character and
+  // fails safe — an uncompiled session or an unspawned placement answers
+  // the invalid/empty outcome of the underlying API, never UB and never a
+  // crash. The simulation runs none of this automatically (that is SIM-028's
+  // integration), so the editor drives the stages explicitly and reads every
+  // intermediate value: that is the point — "what does the agent want, and
+  // how did it come to that decision" is answerable stage by stage.
+
+  /// \brief Plan actions for a placement's objective (SIM-025).
+  ///
+  /// Assembles a \c PlanningContext from the session's own world, nav graph
+  /// and the placement's character, and runs \c GOAPPlanner::plan — a pure
+  /// function, so this writes nothing and fires nothing. An uncompiled
+  /// session or an unspawned/invalid placement answers \c kInvalidContext
+  /// with \c kUnknownAgent (the planner's fail-safe invalid-token outcome).
+  PlanResult planFor(std::size_t placementIndex, ObjectiveType type,
+                     const ObjectiveTarget &target,
+                     ObjectiveId objectiveId = {},
+                     PlanningBounds bounds = {});
+
+  /// \brief Run the personal-objective generator for
+  /// \c placementIndex's agent (the selected agent's rules over its own
+  /// fresh beliefs — per-agent, like the rest of the pipeline).
+  ///
+  /// A no-op without a world or a spawned agent (the core entry point's
+  /// fail-safe). The pool is a per-run hand-off, scoped to this agent: a
+  /// run rebuilds this agent's pool entry and leaves every other agent's
+  /// holdings and pool entry untouched. (The per-turn system — Step turn —
+  /// still generates world-wide; that is SIM-020's design, not this
+  /// button's.)
+  void runGeneration(std::size_t placementIndex);
+
+  /// \brief \c placementIndex's generated-but-uncommitted candidates,
+  /// copied (SIM-020's fail-safe query).
+  ///
+  /// The pool hands out pointers valid only until the next generation run;
+  /// the session copies within the window so the shell can hold the result
+  /// across frames safely. Empty for an unspawned placement or no world.
+  std::vector<ObjectiveCandidate> generatedCandidates(
+      std::size_t placementIndex) const;
+
+  /// \brief \c placementIndex's evaluation set — held + generated, after
+  /// the three filters (SIM-021's const half).
+  ///
+  /// The empty set for an unspawned placement or no world (the collect
+  /// itself is fail-safe); holdings and pool are untouched.
+  ObjectiveCandidateSet collectCandidates(std::size_t placementIndex) const;
+
+  /// \brief Utility scores for a collected set (SIM-022; default terms).
+  ///
+  /// Pure over the value — no world involved, so it works with any set,
+  /// including one collected against an older compile (the panel gates
+  /// staleness; the scorer never needs to).
+  ObjectiveScoreSet scoreCandidates(const ObjectiveCandidateSet &set) const;
+
+  /// \brief A selection decision over a scored set (SIM-023; default
+  /// terms). Pure over the values — no world involved.
+  SelectionDecision selectCandidates(const ObjectiveCandidateSet &set,
+                                     const ObjectiveScoreSet &scored) const;
+
+  /// \brief Commit a decision for a placement through the manager
+  /// (SIM-023's mutating half).
+  ///
+  /// A committed or retained outcome publishes \c ObjectiveSelected (the bus
+  /// delivers it at the next resolve — \c stepTurn or \c stepPerception).
+  /// \c kFailed for an unspawned placement or no world — the same coarse
+  /// outcome the manager's own rejections answer.
+  SelectionCommitResult commitDecision(std::size_t placementIndex,
+                                       const SelectionDecision &decision);
+
+  /// \brief Run the full chain for a placement — sweep → collect → score →
+  /// select → commit (SIM-023's per-agent composition).
+  ///
+  /// Returns the decision the chain landed on (committed, retained or
+  /// \c kNoCandidates). The world-wide sweep walk is not here (SIM-028's
+  /// billing); like the core composition, nothing is wired into a turn.
+  SelectionDecision runDecisionChain(std::size_t placementIndex);
+
+  /// \brief Insert an objective into a placement's holdings (SIM-018/019).
+  ///
+  /// The editor's manual issuance — the source is \c kPlayer (an external
+  /// intent, the category a player order lands in; SIM-028's interpreter is
+  /// the shipped producer of that category). The manager validates owner,
+  /// kind/target pairing and target validity, and publishes
+  /// \c ObjectiveStarted on insertion. An invalid placement answers
+  /// \c kInvalidOwner (its character is the invalid token).
+  ObjectiveInsertResult issueObjective(std::size_t placementIndex,
+                                       const ObjectiveDefinition &definition,
+                                       const ObjectiveTarget &target,
+                                       float priority, ObjectiveId &out);
+
+  /// \brief \c placementIndex's holdings — the manager's set query.
+  ///
+  /// Null for an unspawned placement, no world, a dead owner, or an agent
+  /// holding nothing (erase-on-empty makes the last two the same fact).
+  /// Pointer stability: valid until that agent's holdings change — query
+  /// per frame, never cache across mutations.
+  const ObjectiveSet *holdings(std::size_t placementIndex) const;
 
  private:
   /// \brief Re-spawn every placement spec into the current world (after apply).
@@ -379,6 +482,11 @@ class SimSession {
   /// canonical systems \c installSimulationSystems installs. Null when not
   /// compiled.
   std::unique_ptr<Scheduler> scheduler_;
+
+  /// \brief The navigation graph of the current world (SIM-011), built at
+  /// apply from the compiled environment — the planner's route/cost source.
+  /// Null when not compiled; \c nav() answers an empty graph then.
+  std::unique_ptr<NavigationGraph> nav_;
 
   RebuildReport report_;              ///< Last rebuild (room id mapping).
   std::vector<AgentPlacement> placements_; ///< Transient specs.

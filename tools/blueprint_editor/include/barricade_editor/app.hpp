@@ -119,17 +119,58 @@ struct AppState {
   /// existing agent selects it. See sim_session.hpp.
   bool placeAgentMode = false;
 
-  /// The order panel's destination: a **buffer room index** (-1 = unset),
-  /// mapped through \c report().roomIds when the order is issued — the same
-  /// spec-vs-world discipline as \c AgentPlacement::bufferRoom. UI-transient
-  /// session state; never serialised. See sim_session.hpp (orders).
-  int orderTargetRoom = -1;
+  // --- Decision view (SIM-018–025) ------------------------------------------
+  // The panel's own transient state: what the issue/planner controls are
+  // configured for, the last plan result, and the decision probe's stage
+  // snapshots. Buffer room indices map through \c report().roomIds at action
+  // time; the plan result and the probe snapshots are compile-bound (dropped
+  // by the next Apply & compile); while \c bufferDirty the actions are gated
+  // stale. Never serialised. See sim_session.hpp (the M2 decision surface).
 
-  /// Draw the selected agent's committed movement plan as a route overlay
-  /// in the viewport (the Orders section's "Show plan in viewport" checkbox
-  /// owns this flag). UI-transient session state; never serialised. See
-  /// sim_session.hpp (\c plannedRoutePoints).
-  bool showPlanPath = false;
+  /// The objective type the issue/planner controls are configured for.
+  ObjectiveType decisionObjectiveType = ObjectiveType::kMoveToLocation;
+
+  /// kMoveToLocation's destination: a **buffer room index** (-1 = unset),
+  /// mapped through \c report().roomIds at action time — the same
+  /// spec-vs-world discipline as \c AgentPlacement::bufferRoom.
+  int decisionTargetRoom = -1;
+
+  /// kFollow's target: a **placement index** (-1 = unset) — the followed
+  /// agent. Validated against \c placements() at use time (a removed agent
+  /// re-indexes the list, like the destination's rooms).
+  int decisionFollowAgent = -1;
+
+  /// kInvestigate's point / kAvoidArea's centre, and kAvoidArea's radius.
+  Vec2 decisionPoint{5.0f, 5.0f};
+  float decisionRadius = 2.0f;
+
+  /// The manual issuance's explicit priority (insertObjective's priority).
+  float issuePriority = 0.5f;
+
+  /// The last planner result (the Planner section's Plan button). A
+  /// snapshot of one compile: \c hasPlanResult gates rendering; the next
+  /// Apply & compile drops it (the path result's discipline).
+  bool hasPlanResult = false;
+  PlanResult planResult{};
+
+  /// Draw the planner result's shape in the viewport (goal-room walls,
+  /// door markers). The checkbox owns the flag; the result's presence gates
+  /// the drawing.
+  bool showPlanOverlay = false;
+
+  /// The decision probe's stage snapshots — each stage button stores what it
+  /// produced (a stage invalidates every snapshot downstream of it), so the
+  /// panel can read the chain one step at a time.
+  bool hasProbeGenerated = false;
+  std::vector<ObjectiveCandidate> probeGenerated;
+  bool hasProbeSet = false;
+  ObjectiveCandidateSet probeSet{};
+  bool hasProbeScores = false;
+  ObjectiveScoreSet probeScores{};
+  bool hasProbeDecision = false;
+  SelectionDecision probeDecision{};
+  bool hasProbeCommit = false;
+  SelectionCommitResult probeCommit = SelectionCommitResult::kFailed;
 
   // --- Path tool (test-only path visualisation) ---------------------------
   // A path is generated against the compiled environment and drawn only in

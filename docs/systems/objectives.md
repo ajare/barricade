@@ -498,6 +498,17 @@ seam the decision model will be tuned through: changing *what agents
 want* is a table edit plus a rule body, never a scheduler or manager
 change.
 
+A **per-agent overload** — `generatePersonalObjectives(WorldState&,
+CharacterId)` — runs the same discipline for a single agent: the same
+rule-table consultation over that agent's own state and beliefs, with the
+run-start pool reset (D3) scoped to that agent's entry, so every other
+agent's holdings and pooled candidates are untouched. Invalid, dead or
+foreign owners are no-ops (the D12 liveness boundary). The scheduler
+registers the world-wide form; the per-agent form is the handle
+per-agent callers use — the blueprint editor's Generate button runs one
+agent's rules, not everyone's. Step turn's world-wide generation is
+unaffected.
+
 Exactly **one rule is live** today — `kRemainWithGroup`: *if I freshly
 believe a live character is in my room, I want to remain with them*
 (the lowest-token such character, as the total order). Its output is a

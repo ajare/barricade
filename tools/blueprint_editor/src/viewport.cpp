@@ -71,6 +71,10 @@ constexpr ImU32 kPlanPathColor =
     IM_COL32(225, 130, 210, 220); ///< Selected agent's plan route.
 constexpr ImU32 kPlanArrivalColor =
     IM_COL32(225, 130, 210, 255); ///< Plan's arrival-point marker.
+constexpr ImU32 kPlanGoalColor =
+    IM_COL32(225, 130, 210, 130); ///< Planner move step's goal-room walls.
+constexpr ImU32 kPlanDoorStepColor =
+    IM_COL32(255, 170, 235, 255); ///< Planner open/close door step marker.
 
 /// \brief Door marker colour by runtime status (proposal §5).
 ImU32 doorStatusColor(DoorStatus status) {
@@ -1033,26 +1037,102 @@ void renderViewportPanel(AppState &state) {
       }
     }
 
-    // Selected agent's plan route (the Orders section's "Show plan in
-    // viewport" toggle): the full committed plan as a polyline — every leg,
-    // bridged through the doors, ending at the arrival point. The panel
-    // carries the precise progress; this is the "where does the plan go"
-    // overlay. Drawn in both views, like the agents and sight-lines.
-    if (state.showPlanPath && state.selectedAgent >= 0 &&
-        state.selectedAgent < static_cast<int>(placements.size()) &&
+    // The planner's result shape (the Decision panel's "Show plan in
+    // viewport" toggle): the GOAP plan's geometry — a move step's goal
+    // room reads as its walls drawn thicker in the plan colour, an
+    // open/close door step reads as a marker over the door's position (the
+    // runtime door marker's geometry, in the plan's own colour so the live
+    // status underneath stays readable), and the move steps' route reads
+    // as a polyline — the agent's position through every hop's door to the
+    // destination's centre, the path the agent will take if the plan runs.
+    // A compile-bound snapshot: the result drops on the next Apply &
+    // compile, and any geometry this compile no longer matches simply drops
+    // out of the drawing (the path tool's defensive posture). Drawn in both
+    // views, like the agents.
+    if (state.showPlanOverlay && state.hasPlanResult &&
+        state.planResult.status == PlanStatus::kSuccess &&
+        state.planResult.plan.has_value() &&
         state.session.world() != nullptr) {
-      const AgentPlacement &sel =
-          placements[static_cast<std::size_t>(state.selectedAgent)];
-      if (sel.spawned && sel.character.valid()) {
-        if (const MovementState *ms =
-                findMovement(*state.session.world(), sel.character)) {
-          if (ms->status == MovementStatus::kMoving) {
-            const std::vector<Vec2> route = plannedRoutePoints(*ms);
-            for (std::size_t i = 0; i + 1 < route.size(); ++i) {
-              dl->AddLine(worldToScreen(route[i]), worldToScreen(route[i + 1]),
-                          kPlanPathColor, 2.0f);
+      const Plan &plan = *state.planResult.plan;
+      const auto &walls = state.env().walls();
+      for (const PlannedAction &step : plan.steps) {
+        const ActionDefinition *def =
+            state.session.world()->actions().get(step.action);
+        if (def == nullptr) {
+          continue; // Defensive: the registry always carries the step's id.
+        }
+        if (def->kind == ActionKind::kMove) {
+          if (const RoomParameter *p =
+                  std::get_if<RoomParameter>(&step.parameter)) {
+            const auto room = state.env().roomsRuntime().find(p->room);
+            if (room == state.env().roomsRuntime().end()) {
+              continue; // Defensive: a room this compile no longer has.
             }
-            dl->AddCircleFilled(worldToScreen(ms->arrivalPoint), 4.0f,
+            for (const std::size_t wallIndex : room->second.wallIndices) {
+              if (wallIndex >= walls.size()) {
+                continue; // Defensive; compile keeps indices in range.
+              }
+              const WallRuntime &wall = walls[wallIndex];
+              dl->AddLine(worldToScreen(wall.start), worldToScreen(wall.end),
+                          kPlanGoalColor, 4.5f);
+            }
+          }
+        } else if (def->kind == ActionKind::kOpenDoor ||
+                   def->kind == ActionKind::kCloseDoor) {
+          if (const DoorParameter *p =
+                  std::get_if<DoorParameter>(&step.parameter)) {
+            // findDoor is private; the public route is the scan over the
+            // compiled doors on the authoring triple — the same match the
+            // environment makes internally, epsilon included.
+            const DoorRuntime *door = nullptr;
+            for (const DoorRuntime &candidate :
+                 state.env().doorsRuntime()) {
+              if (candidate.room == p->door.room &&
+                  candidate.edgeIndex == p->door.edgeIndex &&
+                  std::fabs(candidate.t - p->door.t) <= kGeometryEpsilon) {
+                door = &candidate;
+                break;
+              }
+            }
+            if (door == nullptr || door->wallIndex >= walls.size()) {
+              continue; // Defensive: a door this compile no longer has.
+            }
+            const WallRuntime &wall = walls[door->wallIndex];
+            const Vec2 point =
+                wall.start + (wall.end - wall.start) * door->wallT;
+            const Vec2 dirRaw = wall.end - wall.start;
+            const float dirLen = length(dirRaw);
+            const Vec2 dir =
+                dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
+            const Vec2 half = dir * (door->width * 0.5f);
+            dl->AddLine(worldToScreen(point - half),
+                        worldToScreen(point + half), kPlanDoorStepColor, 5.0f);
+            dl->AddCircleFilled(worldToScreen(point), 3.5f,
+                                kPlanDoorStepColor);
+          }
+        }
+      }
+
+      // The route the move steps imply: the agent's live position through
+      // every hop's door position, ending at the destination's centre (the
+      // straight in-room segments are the preview's honest approximation,
+      // like the committed-plan overlay's doorway bridges). The route needs
+      // the plan's owner — the selected agent: without one the shape still
+      // draws, the route does not.
+      if (state.selectedAgent >= 0 &&
+          state.selectedAgent < static_cast<int>(placements.size())) {
+        const AgentPlacement &sel =
+            placements[static_cast<std::size_t>(state.selectedAgent)];
+        if (sel.spawned && sel.character.valid()) {
+          const std::vector<Vec2> route = planRoutePreview(
+              *state.session.world(), state.session.nav(), plan,
+              sel.character);
+          for (std::size_t i = 0; i + 1 < route.size(); ++i) {
+            dl->AddLine(worldToScreen(route[i]), worldToScreen(route[i + 1]),
+                        kPlanPathColor, 2.0f);
+          }
+          if (!route.empty()) {
+            dl->AddCircleFilled(worldToScreen(route.back()), 4.0f,
                                 kPlanArrivalColor);
           }
         }

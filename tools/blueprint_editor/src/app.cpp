@@ -13,7 +13,6 @@
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
-#include "barricade/world/orders.hpp"
 
 #include "imgui.h"
 #include "imgui_internal.h" // DockBuilder* live here on the docking branch.
@@ -66,6 +65,7 @@ constexpr const char *kWindowViewport = "Viewport";
 constexpr const char *kWindowInspector = "Inspector";
 constexpr const char *kWindowPaths = "Paths";
 constexpr const char *kWindowPerception = "Perception";
+constexpr const char *kWindowDecision = "Decision";
 constexpr const char *kWindowStatus = "Status";
 
 /// \brief Join load errors into one status-bar message.
@@ -114,13 +114,30 @@ void resetPathTool(AppState &state) {
 
 /// \brief Reset the order panel's destination pick.
 ///
-/// The same discipline as \c resetPathTool: room removal re-indexes the
-/// later rooms (and load/new replace the document), so a surviving
-/// destination index would silently point at a *different* room — the
-/// order would go to a room the user never picked. The pick survives agent
-/// switches and buffer edits (it is per-document, not per-agent), so only
-/// these reset sites drop it.
-void resetOrderTarget(AppState &state) { state.orderTargetRoom = -1; }
+/// \brief Reset the decision view's compile-bound and index-bound state.
+///
+/// The same discipline as \c resetPathTool: room removal re-indexes rooms
+/// (and drops placements in the removed room), load/new replace the
+/// document, so a surviving room/agent pick would silently point at
+/// something else. The plan result and the probe snapshots are compile-bound
+/// — they describe the world the last compile built — so they go too; the
+/// type/point/priority preferences are document-independent and survive.
+void resetDecisionView(AppState &state) {
+  state.decisionTargetRoom = -1;
+  state.decisionFollowAgent = -1;
+  state.hasPlanResult = false;
+  state.planResult = PlanResult{};
+  state.hasProbeGenerated = false;
+  state.probeGenerated.clear();
+  state.hasProbeSet = false;
+  state.probeSet = ObjectiveCandidateSet{};
+  state.hasProbeScores = false;
+  state.probeScores = ObjectiveScoreSet{};
+  state.hasProbeDecision = false;
+  state.probeDecision = SelectionDecision{};
+  state.hasProbeCommit = false;
+  state.probeCommit = SelectionCommitResult::kFailed;
+}
 
 /// \brief The compile message shown after Apply & compile (proposal §5:
 /// the status bar says recompiling resets door statuses).
@@ -185,6 +202,24 @@ void applyAndCompile(AppState &state) {
   state.hasPathResult = false;
   state.pathResult = EditorPathResult();
 
+  // The same compile-bound discipline for the decision view: the plan
+  // result and the probe snapshots describe the world this compile built
+  // (their room ids, objective ids and scores are compile-bound), so they
+  // drop rather than silently remap. The type/point/priority preferences
+  // survive — they are the user's configuration, not the compile's output.
+  state.hasPlanResult = false;
+  state.planResult = PlanResult{};
+  state.hasProbeGenerated = false;
+  state.probeGenerated.clear();
+  state.hasProbeSet = false;
+  state.probeSet = ObjectiveCandidateSet{};
+  state.hasProbeScores = false;
+  state.probeScores = ObjectiveScoreSet{};
+  state.hasProbeDecision = false;
+  state.probeDecision = SelectionDecision{};
+  state.hasProbeCommit = false;
+  state.probeCommit = SelectionCommitResult::kFailed;
+
   state.statusMessage = compileSummary(state.report(), state.env());
 
   // The rebuild's runtime-index prediction assumes compile emits exactly
@@ -219,7 +254,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.placeAgentMode = false;
   state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
-  resetOrderTarget(state); // The new document's rooms are unrelated.
+  resetDecisionView(state); // The new document's picks and snapshots.
   state.pathInput = path;
   state.statusMessage = "loaded " + path + " (" +
                         std::to_string(state.buffer.roomCount()) + " room(s), " +
@@ -533,7 +568,7 @@ void drawBlueprintTree(AppState &state) {
           state.selectedAgent = -1; // Placement indices shifted or dropped.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
                                 // silently point at different rooms.
-          resetOrderTarget(state); // Same drift hazard for the order target.
+          resetDecisionView(state); // And for the decision view's picks.
           state.bufferDirty = true;
           state.fileDirty = true;
           state.statusMessage = "room removed (doors with it went too)";
@@ -823,7 +858,7 @@ void drawInspector(AppState &state) {
         state.selectedDoor = -1;
         state.selectedAgent = -1; // Placement indices shifted or dropped.
         resetPathTool(state); // See the tree's Remove room: indices shift.
-        resetOrderTarget(state); // Same drift hazard for the order target.
+        resetDecisionView(state); // And for the decision view's picks.
         state.bufferDirty = true;
         state.fileDirty = true;
         state.statusMessage = "room removed";
@@ -1007,7 +1042,7 @@ void drawModals(AppState &state) {
         state.placeAgentMode = false;
         state.session.reset(); // Agents are transient; New drops the runtime world.
         resetPathTool(state);
-        resetOrderTarget(state); // No document: no order target.
+        resetDecisionView(state); // Nor decision picks or snapshots.
         state.confirmAction = AppState::ConfirmAction::kNone;
         state.statusMessage = "new session";
         ImGui::CloseCurrentPopup();
@@ -1036,41 +1071,13 @@ const char *observationKindName(ObservationKind kind) {
   return "unknown";
 }
 
-// Plan-entry progress colours (the Orders section's Plan details):
-// complete / current / pending. The green matches the agent-dot family,
-// the white is the default text colour, and the grey is lighter than
-// TextDisabled so the three states stay distinct.
-constexpr ImU32 kPlanDoneColor = IM_COL32(110, 215, 125, 255);
-constexpr ImU32 kPlanCurrentColor = IM_COL32(255, 255, 255, 255);
-constexpr ImU32 kPlanPendingColor = IM_COL32(175, 180, 190, 255);
-
 // ---------------------------------------------------------------------------
 // Perception panel: the simulation view's readout — the placed agents
-// (select / delete / order), the latest turn's log, and the selected
-// agent's knowledge. Agents, orders and turns are session state and are
+// (select / delete), the latest turn's log, and the selected
+// agent's knowledge. Agents and turns are session state and are
 // never serialised; see sim_session.hpp. The sight-lines themselves are
 // drawn in the viewport.
 // ---------------------------------------------------------------------------
-
-/// \brief An \c OrderResult as a short status-bar label (the core keeps no
-/// name table — the editor owns its presentation).
-const char *orderResultName(OrderResult result) {
-  switch (result) {
-    case OrderResult::kOk:
-      return "ok";
-    case OrderResult::kAlreadyTrue:
-      return "already true";
-    case OrderResult::kInvalidCharacter:
-      return "invalid character";
-    case OrderResult::kInvalidTarget:
-      return "invalid target room";
-    case OrderResult::kUnreachable:
-      return "unreachable (no route)";
-    case OrderResult::kRouteRejected:
-      return "route rejected";
-  }
-  return "unknown"; // Fail-closed.
-}
 
 /// \brief A \c MovementInterruptReason as a short turn-log label.
 const char *movementInterruptReasonName(MovementInterruptReason reason) {
@@ -1087,19 +1094,199 @@ const char *movementInterruptReasonName(MovementInterruptReason reason) {
   return "unknown"; // Fail-closed.
 }
 
+// --- Decision-view name tables (SIM-018–025) --------------------------------
+// The core keeps no name tables for the M2 enums — the editor owns its
+// presentation, one closed switch per enum, fail-closed to "unknown" for
+// future values (the same pattern as the panel's other name tables).
+
+const char *objectiveTypeName(ObjectiveType type) {
+  switch (type) {
+    case ObjectiveType::kMoveToLocation:
+      return "move to location";
+    case ObjectiveType::kFollow:
+      return "follow";
+    case ObjectiveType::kStay:
+      return "stay";
+    case ObjectiveType::kInvestigate:
+      return "investigate";
+    case ObjectiveType::kAvoidArea:
+      return "avoid area";
+    case ObjectiveType::kCount:
+      break; // Sentinel: never a real type; fail closed to "unknown".
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *objectiveStatusName(ObjectiveStatus status) {
+  switch (status) {
+    case ObjectiveStatus::kActive:
+      return "active";
+    case ObjectiveStatus::kSuspended:
+      return "suspended";
+    case ObjectiveStatus::kCompleted:
+      return "completed";
+    case ObjectiveStatus::kAbandoned:
+      return "abandoned";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *objectiveSourceName(ObjectiveSource source) {
+  switch (source) {
+    case ObjectiveSource::kPlayer:
+      return "player";
+    case ObjectiveSource::kInternal:
+      return "internal";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *objectiveAbandonReasonName(ObjectiveAbandonReason reason) {
+  switch (reason) {
+    case ObjectiveAbandonReason::kExplicit:
+      return "cancelled";
+    case ObjectiveAbandonReason::kTargetInvalid:
+      return "target invalid";
+    case ObjectiveAbandonReason::kSuperseded:
+      return "superseded";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *insertResultName(ObjectiveInsertResult result) {
+  switch (result) {
+    case ObjectiveInsertResult::kInserted:
+      return "inserted";
+    case ObjectiveInsertResult::kInvalidOwner:
+      return "invalid owner";
+    case ObjectiveInsertResult::kSlotsFull:
+      return "slots full";
+    case ObjectiveInsertResult::kInvalidPriority:
+      return "invalid priority";
+    case ObjectiveInsertResult::kIdExhausted:
+      return "id exhausted";
+    case ObjectiveInsertResult::kTargetKindMismatch:
+      return "target does not fit the type";
+    case ObjectiveInsertResult::kTargetInvalid:
+      return "invalid target";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *planStatusName(PlanStatus status) {
+  switch (status) {
+    case PlanStatus::kSuccess:
+      return "plan found";
+    case PlanStatus::kNoPlan:
+      return "no plan";
+    case PlanStatus::kInvalidContext:
+      return "invalid context";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *noPlanReasonName(NoPlanReason reason) {
+  switch (reason) {
+    case NoPlanReason::kGoalUnsupported:
+      return "goal unsupported";
+    case NoPlanReason::kGoalUnsatisfiable:
+      return "goal unsatisfiable";
+    case NoPlanReason::kNoRoute:
+      return "no route";
+    case NoPlanReason::kDepthLimit:
+      return "depth limit";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *invalidContextReasonName(InvalidContextReason reason) {
+  switch (reason) {
+    case InvalidContextReason::kUnknownAgent:
+      return "unknown agent";
+    case InvalidContextReason::kUnknownRoom:
+      return "unknown room";
+    case InvalidContextReason::kTargetMismatch:
+      return "target does not fit the type";
+    case InvalidContextReason::kPointOutsideRooms:
+      return "point lies in no room";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *selectionReasonName(SelectionReason reason) {
+  switch (reason) {
+    case SelectionReason::kNoCandidates:
+      return "no candidates";
+    case SelectionReason::kRetainPrimary:
+      return "retain primary";
+    case SelectionReason::kCommitNew:
+      return "commit new";
+    case SelectionReason::kReplacePrimary:
+      return "replace primary";
+    case SelectionReason::kPromoteHeld:
+      return "promote held";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *commitResultName(SelectionCommitResult result) {
+  switch (result) {
+    case SelectionCommitResult::kCommitted:
+      return "committed";
+    case SelectionCommitResult::kRetained:
+      return "retained";
+    case SelectionCommitResult::kNoCandidates:
+      return "no candidates";
+    case SelectionCommitResult::kFailed:
+      return "failed";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *generationRuleName(GenerationRuleId rule) {
+  switch (rule) {
+    case GenerationRuleId::kRemainWithGroup:
+      return "remain with group";
+    case GenerationRuleId::kCount:
+      break; // Sentinel: never a real rule.
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *actionKindName(ActionKind kind) {
+  switch (kind) {
+    case ActionKind::kMove:
+      return "move";
+    case ActionKind::kOpenDoor:
+      return "open door";
+    case ActionKind::kCloseDoor:
+      return "close door";
+    case ActionKind::kWait:
+      return "wait";
+    case ActionKind::kFollow:
+      return "follow";
+    case ActionKind::kStop:
+      return "stop";
+    case ActionKind::kCount:
+      break; // Sentinel: never a real kind.
+  }
+  return "unknown"; // Fail-closed.
+}
+
+/// \brief An \c ObjectiveId as a short display token (\c #<raw>).
+std::string objectiveIdText(ObjectiveId id) {
+  return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
+}
+
 void drawPerceptionPanel(AppState &state) {
   if (!state.compiled) {
     ImGui::TextDisabled("Compile a blueprint, then place agents\n"
-                        "(Place agent), order them around the map\n"
-                        "(Orders) and Step turn to run the sim.");
+                        "(Place agent) and Step turn to run the sim.");
     return;
   }
 
   const auto &placements = state.session.placements();
   const auto &observations = state.session.observations();
-  // The same staleness discipline as the toolbar: stepping a stale world
-  // would show something that does not match the buffer being edited.
-  const bool canStep = !state.bufferDirty;
 
   ImGui::Text("Turn %d   ·   t=%lds   ·   %zu agent(s)   ·   %zu observation(s)",
               state.session.turnCount(),
@@ -1192,206 +1379,6 @@ void drawPerceptionPanel(AppState &state) {
         // eventual-consistency semantics, visible right here.
         state.statusMessage =
             "agent removed — knowledge of it clears on the next turn";
-      }
-    }
-    ImGui::TreePop();
-  }
-
-  // --- Orders (selected agent) ---------------------------------------------
-  // SIM-015/SIM-016: issue player orders to the selected agent. MoveToRoom
-  // routes at issue time; the plan is consumed across turns (Step turn). The
-  // OrderResult lands in the status bar; OrderRejected joins the turn log —
-  // the rejection channel works through the bus, no special-casing.
-  ImGui::Separator();
-  if (ImGui::TreeNodeEx("Orders (selected agent)",
-                        ImGuiTreeNodeFlags_DefaultOpen)) {
-    const bool hasSelection =
-        state.selectedAgent >= 0 &&
-        state.selectedAgent < static_cast<int>(placements.size());
-    if (!hasSelection) {
-      ImGui::TextDisabled("(select an agent above)");
-    } else {
-      const std::size_t selIndex =
-          static_cast<std::size_t>(state.selectedAgent);
-      const AgentPlacement &sel = placements[selIndex];
-      const bool orderable = sel.spawned && sel.character.valid() &&
-                             state.session.world() != nullptr;
-      if (!orderable) {
-        ImGui::TextDisabled("(not placed%s — Apply & compile to place)",
-                            sel.error.empty() ? "" : sel.error.c_str());
-      } else if (!canStep) {
-        // Placed, but the buffer is ahead of the world — the door panel's
-        // staleness pattern, for orders (the agent is placed; the order is
-        // merely gated as stale).
-        ImGui::TextDisabled("Stale — Apply & compile to order");
-      } else {
-        // The destination label, shared by the combo preview and the items:
-        // the same <unnamed>/[INVALID] discipline as the room tree, so the
-        // closed preview never diverges from what the list says.
-        auto destinationLabel = [&state](std::size_t r, char *out,
-                                         std::size_t cap) {
-          const RoomEntry &room = state.buffer.rooms()[r];
-          std::snprintf(out, cap, "%s%s",
-                        room.name.empty() ? "<unnamed>" : room.name.c_str(),
-                        room.valid ? "" : "  [INVALID]");
-        };
-        const bool hasTarget =
-            state.orderTargetRoom >= 0 &&
-            state.orderTargetRoom < static_cast<int>(state.buffer.roomCount());
-        char preview[160] = "(pick a room)";
-        if (hasTarget) {
-          destinationLabel(static_cast<std::size_t>(state.orderTargetRoom),
-                           preview, sizeof(preview));
-        }
-        if (ImGui::BeginCombo("Destination", preview)) {
-          for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
-            char label[160];
-            destinationLabel(r, label, sizeof(label));
-            const bool itemSelected =
-                static_cast<int>(r) == state.orderTargetRoom;
-            // Mark invalid rooms like the room tree does — an order to an
-            // invalid room fails closed (kInvalidTarget) and the label says
-            // why before the click.
-            if (ImGui::Selectable(label, itemSelected)) {
-              state.orderTargetRoom = static_cast<int>(r);
-            }
-            if (itemSelected) {
-              ImGui::SetItemDefaultFocus();
-            }
-          }
-          ImGui::EndCombo();
-        }
-        if (!hasTarget) {
-          ImGui::BeginDisabled();
-        }
-        if (ImGui::Button("Move to room")) {
-          const RoomId room =
-              state.report().roomIds[static_cast<std::size_t>(
-                  state.orderTargetRoom)];
-          state.statusMessage = std::string("order: ") +
-                                orderResultName(state.session.issueOrder(
-                                    selIndex, MoveToRoom{room}));
-        }
-        if (!hasTarget) {
-          ImGui::EndDisabled();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Stay put")) {
-          state.statusMessage = std::string("order: ") +
-                                orderResultName(state.session.issueOrder(
-                                    selIndex, StayPut{}));
-        }
-        // The committed plan, broken down: the room chain, the current
-        // phase's progress, and the per-leg / per-crossing detail. The
-        // checkbox below draws the same plan as a route overlay in the
-        // viewport (plannedRoutePoints).
-        if (const MovementState *ms =
-                findMovement(*state.session.world(), sel.character)) {
-          if (ms->status == MovementStatus::kMoving) {
-            // Room chain: a → b → c.
-            std::string chain;
-            for (const RoomId room : ms->path) {
-              if (!chain.empty()) {
-                chain += " → ";
-              }
-              chain += roomNameOf(room);
-            }
-            ImGui::TextDisabled("plan: %s", chain.c_str());
-
-            // Current phase: which leg / crossing is being paid for, and
-            // how much is left in it. legs and crossings share indices:
-            // crossing i is the doorway hop after leg i.
-            const MovementLeg &leg = ms->legs[ms->legIndex];
-            std::string phaseText =
-                ms->phase == MovementPhase::kLeg
-                    ? std::string("walking")
-                    : "crossing into " + std::string(
-                                              roomNameOf(ms->crossings[ms->legIndex].to));
-            ImGui::TextDisabled("  leg %zu/%zu (%s) · %s · %.1f m left",
-                                ms->legIndex + 1, ms->legs.size(),
-                                roomNameOf(leg.room), phaseText.c_str(),
-                                static_cast<double>(ms->distanceRemaining));
-
-            // The full breakdown, in execution order: leg 0, crossing 0,
-            // leg 1, crossing 1, … — legs and crossings share indices
-            // (crossing i is the doorway hop after leg i), so one loop
-            // walks the plan in the order the character walks it. Entries
-            // are coloured by progress: complete (green), current (white),
-            // pending (light grey).
-            if (ImGui::TreeNodeEx("Plan details",
-                                  ImGuiTreeNodeFlags_DefaultOpen)) {
-              for (std::size_t i = 0; i < ms->legs.size(); ++i) {
-                const MovementLeg &l = ms->legs[i];
-                float legLength = 0.0f;
-                for (std::size_t w = 0; w + 1 < l.waypoints.size(); ++w) {
-                  legLength += length(l.waypoints[w + 1] - l.waypoints[w]);
-                }
-                // The leg's *walk* is complete once the plan has moved past
-                // it — including while its crossing is being paid (legIndex
-                // still names this leg, but the walk itself ended at its
-                // last waypoint). Exactly one entry is "current" at a time:
-                // the leg while kLeg, its crossing while kCrossing.
-                const bool legDone =
-                    ms->legIndex > i ||
-                    (ms->legIndex == i &&
-                     ms->phase == MovementPhase::kCrossing);
-                const bool legCurrent =
-                    ms->legIndex == i && ms->phase == MovementPhase::kLeg;
-                ImGui::PushStyleColor(ImGuiCol_Text,
-                                      legDone
-                                          ? kPlanDoneColor
-                                          : legCurrent ? kPlanCurrentColor
-                                                       : kPlanPendingColor);
-                ImGui::BulletText("leg %zu: %s · %.2f m · %zu waypoint(s)%s",
-                                  i + 1, roomNameOf(l.room),
-                                  static_cast<double>(legLength),
-                                  l.waypoints.size(),
-                                  legCurrent ? "  ← current" : "");
-                ImGui::PopStyleColor();
-                if (i < ms->crossings.size()) {
-                  const DoorCrossing &c = ms->crossings[i];
-                  const DoorRuntime *door =
-                      state.env().doorByIndex(c.doorIndex);
-                  char doorDesc[96] = "";
-                  if (door != nullptr) {
-                    std::snprintf(doorDesc, sizeof(doorDesc),
-                                  " (t=%.2f, w=%.2f)", door->t, door->width);
-                  }
-                  // The crossing is complete once the plan has moved past
-                  // it (the next leg exists); it is current while it is
-                  // being paid.
-                  const bool crossDone = ms->legIndex > i;
-                  const bool crossCurrent =
-                      ms->legIndex == i &&
-                      ms->phase == MovementPhase::kCrossing;
-                  ImGui::PushStyleColor(ImGuiCol_Text,
-                                        crossDone
-                                            ? kPlanDoneColor
-                                            : crossCurrent ? kPlanCurrentColor
-                                                           : kPlanPendingColor);
-                  ImGui::BulletText("crossing %zu: door #%zu%s → %s%s",
-                                    i + 1, c.doorIndex, doorDesc,
-                                    roomNameOf(c.to),
-                                    crossCurrent ? "  ← current" : "");
-                  ImGui::PopStyleColor();
-                }
-              }
-              // The arrival is the plan's last entry: pending until the
-              // plan completes — and a completed plan replaces the
-              // breakdown with "plan: idle".
-              ImGui::PushStyleColor(ImGuiCol_Text, kPlanPendingColor);
-              ImGui::BulletText("arrival: (%.1f, %.1f) in %s", ms->arrivalPoint.x,
-                                ms->arrivalPoint.y, roomNameOf(ms->destination));
-              ImGui::PopStyleColor();
-              ImGui::TreePop();
-            }
-
-            // Viewport toggle: draw the plan as a route overlay.
-            ImGui::Checkbox("Show plan in viewport", &state.showPlanPath);
-          } else {
-            ImGui::TextDisabled("plan: idle");
-          }
-        }
       }
     }
     ImGui::TreePop();
@@ -1519,7 +1506,9 @@ void drawPerceptionPanel(AppState &state) {
 
   // --- Turn log (last turn) --------------------------------------------------
   // The events that make a turn readable (SIM-015/016 integration): arrivals,
-  // interruptions, room entries and order rejections, formatted here from the
+  // interruptions, room entries and order rejections — plus the objective
+  // lifecycle (SIM-018–025 integration): starts, suspends, resumes,
+  // completions, abandons and the decision record. Formatted here from the
   // typed payloads (the library stores them by value; presentation lives in
   // the shell). Capped for readability — the editor is not a replay recorder.
   ImGui::Separator();
@@ -1541,7 +1530,7 @@ void drawPerceptionPanel(AppState &state) {
       }
       for (std::size_t n = total - shown; n < total; ++n) {
         const TurnEventCollector::Entry &entry = log[n];
-        // Fail-closed format chain over the four collected types.
+        // Fail-closed format chain over the collected types.
         std::string text;
         if (const MovementCompleted *e =
                 std::get_if<MovementCompleted>(&entry.event)) {
@@ -1555,10 +1544,34 @@ void drawPerceptionPanel(AppState &state) {
                        std::get_if<CharacterEnteredRoom>(&entry.event)) {
           text = std::string(labelOf(e->character)) + " entered " +
                  roomNameOf(e->room);
-        } else if (const OrderRejected *e =
-                       std::get_if<OrderRejected>(&entry.event)) {
-          text = std::string(labelOf(e->character)) +
-                 " order rejected: " + orderResultName(e->reason);
+        } else if (const ObjectiveStarted *e =
+                       std::get_if<ObjectiveStarted>(&entry.event)) {
+          text = std::string(labelOf(e->owner)) + " started objective " +
+                 objectiveIdText(e->objective);
+        } else if (const ObjectiveSuspended *e =
+                       std::get_if<ObjectiveSuspended>(&entry.event)) {
+          text = std::string(labelOf(e->owner)) + " suspended objective " +
+                 objectiveIdText(e->objective);
+        } else if (const ObjectiveResumed *e =
+                       std::get_if<ObjectiveResumed>(&entry.event)) {
+          text = std::string(labelOf(e->owner)) + " resumed objective " +
+                 objectiveIdText(e->objective);
+        } else if (const ObjectiveCompleted *e =
+                       std::get_if<ObjectiveCompleted>(&entry.event)) {
+          text = std::string(labelOf(e->owner)) + " completed objective " +
+                 objectiveIdText(e->objective);
+        } else if (const ObjectiveAbandoned *e =
+                       std::get_if<ObjectiveAbandoned>(&entry.event)) {
+          text = std::string(labelOf(e->owner)) + " abandoned objective " +
+                 objectiveIdText(e->objective) + " (" +
+                 objectiveAbandonReasonName(e->reason) + ")";
+        } else if (const ObjectiveSelected *e =
+                       std::get_if<ObjectiveSelected>(&entry.event)) {
+          // ObjectiveSelected carries no owner (SIM-023's payload is the
+          // objective + the reason): no label can be routed, so the line
+          // names the objective and the reason only.
+          text = "selected objective " + objectiveIdText(e->objective) +
+                 " — " + selectionReasonName(e->reason);
         } else {
           text = "<event>";
         }
@@ -1567,6 +1580,807 @@ void drawPerceptionPanel(AppState &state) {
                                                 .count()),
                           text.c_str());
       }
+    }
+    ImGui::TreePop();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Decision panel (SIM-018–025): what the selected agent wants, how it comes
+// to that decision, and what the planner would do for it.
+// ---------------------------------------------------------------------------
+
+/// \brief The objective-type vocabulary, in declaration order — the combo's
+/// items and the target controls' switch share it, so they cannot diverge.
+constexpr ObjectiveType kDecisionObjectiveTypes[] = {
+    ObjectiveType::kMoveToLocation, ObjectiveType::kFollow,
+    ObjectiveType::kStay,           ObjectiveType::kInvestigate,
+    ObjectiveType::kAvoidArea};
+
+/// \brief A \c UtilityFactor as its full column name (the core keeps no
+/// name table — the editor owns its presentation), addressed by index in
+/// \c kAllUtilityFactors order.
+const char *utilityFactorName(std::size_t factor) {
+  static constexpr const char *kFull[] = {
+      "Priority", "Urgency", "Expected benefit", "Risk", "Time/effort",
+      "Commitment"};
+  // The label table must track the core's factor count exactly (the
+  // kAllUtilityFactors precedent): a new factor without a name here would
+  // read out of bounds, so the mismatch is a build-breaking act.
+  static_assert(sizeof(kFull) / sizeof(kFull[0]) == kUtilityFactorCount,
+                "utilityFactorName needs one full name per utility factor, "
+                "in kAllUtilityFactors order");
+  if (factor >= kUtilityFactorCount) {
+    return "unknown"; // Fail-closed.
+  }
+  return kFull[factor];
+}
+
+void drawDecisionPanel(AppState &state) {
+  if (!state.compiled) {
+    ImGui::TextDisabled("Compile a blueprint, then place agents\n"
+                        "(Place agent) to explore their objectives and\n"
+                        "how they come to decide (Decision view).");
+    return;
+  }
+
+  const auto &placements = state.session.placements();
+  // The same staleness discipline as the perception panel: acting on a
+  // stale world would show something that does not match the buffer being
+  // edited.
+  const bool canAct = !state.bufferDirty;
+
+  // Readable label maps — the perception panel's: entity labels (a placed
+  // agent's CharacterId upcasts to EntityId) and compiled room names.
+  std::map<EntityId, std::string> labelById;
+  for (const AgentPlacement &p : placements) {
+    if (p.spawned && p.character.valid()) {
+      labelById[static_cast<EntityId>(p.character)] =
+          p.label.empty() ? std::string("<agent>") : p.label;
+    }
+  }
+  std::map<RoomId, std::string> nameByRoom;
+  for (const auto &entry : state.report().blueprint.rooms()) {
+    nameByRoom.emplace(entry.first, entry.second.name());
+  }
+  auto roomNameOf = [&nameByRoom](RoomId room) -> const char * {
+    const auto it = nameByRoom.find(room);
+    return it != nameByRoom.end() ? it->second.c_str() : "<room>";
+  };
+  auto agentLabelOf = [&labelById](EntityId id) -> const char * {
+    const auto it = labelById.find(id);
+    return it != labelById.end() ? it->second.c_str() : "<agent>";
+  };
+
+  // The configured target, built from the controls below. \c ok is false
+  // when the type's pick is incomplete (no room / no placed agent) — the
+  // Issue/Plan buttons gate on it; the core's own validation (kTargetInvalid,
+  // kPointOutsideRooms) answers the rest, and its result names the reason.
+  auto buildTarget = [&state, &placements](bool &ok) -> ObjectiveTarget {
+    ok = true;
+    switch (state.decisionObjectiveType) {
+      case ObjectiveType::kMoveToLocation: {
+        if (state.decisionTargetRoom < 0 ||
+            state.decisionTargetRoom >=
+                static_cast<int>(state.buffer.roomCount())) {
+          ok = false;
+          return {};
+        }
+        return RoomTarget{state.report().roomIds[static_cast<std::size_t>(
+            state.decisionTargetRoom)]};
+      }
+      case ObjectiveType::kFollow: {
+        if (state.decisionFollowAgent < 0 ||
+            state.decisionFollowAgent >= static_cast<int>(placements.size())) {
+          ok = false;
+          return {};
+        }
+        const AgentPlacement &p =
+            placements[static_cast<std::size_t>(state.decisionFollowAgent)];
+        if (!p.spawned || !p.character.valid()) {
+          ok = false;
+          return {};
+        }
+        return EntityTarget{static_cast<EntityId>(p.character)};
+      }
+      case ObjectiveType::kStay:
+        return StayTarget{};
+      case ObjectiveType::kInvestigate:
+        return PointTarget{state.decisionPoint};
+      case ObjectiveType::kAvoidArea:
+        return AreaTarget{state.decisionPoint, state.decisionRadius};
+      case ObjectiveType::kCount:
+        break; // Sentinel: never a real type.
+    }
+    return {}; // Fail-closed: an unknown type builds nothing.
+  };
+
+  // The target, as text (holdings rows, probe readouts, plan assumptions).
+  auto targetText = [&roomNameOf, &agentLabelOf](
+                        const ObjectiveTarget &target) -> std::string {
+    if (const RoomTarget *t = std::get_if<RoomTarget>(&target)) {
+      return roomNameOf(t->room);
+    }
+    if (const EntityTarget *t = std::get_if<EntityTarget>(&target)) {
+      return std::string("follows ") + agentLabelOf(t->entity);
+    }
+    if (std::get_if<StayTarget>(&target) != nullptr) {
+      return "stay put";
+    }
+    if (const PointTarget *t = std::get_if<PointTarget>(&target)) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "(%.1f, %.1f)",
+                    static_cast<double>(t->point.x),
+                    static_cast<double>(t->point.y));
+      return buf;
+    }
+    if (const AreaTarget *t = std::get_if<AreaTarget>(&target)) {
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "(%.1f, %.1f) r=%.1f",
+                    static_cast<double>(t->center.x),
+                    static_cast<double>(t->center.y),
+                    static_cast<double>(t->radius));
+      return buf;
+    }
+    return "<target>"; // Fail-closed.
+  };
+
+  const bool hasSelection =
+      state.selectedAgent >= 0 &&
+      state.selectedAgent < static_cast<int>(placements.size());
+  const bool placed = hasSelection &&
+                      placements[static_cast<std::size_t>(state.selectedAgent)]
+                          .spawned &&
+                      placements[static_cast<std::size_t>(state.selectedAgent)]
+                          .character.valid();
+
+  // The header: whose decisions are on display.
+  std::string selectedLabel = "(select an agent in Perception)";
+  if (hasSelection) {
+    const AgentPlacement &sel =
+        placements[static_cast<std::size_t>(state.selectedAgent)];
+    selectedLabel = sel.label.empty() ? "<agent>" : sel.label;
+  }
+  ImGui::Text("Decision view   ·   %s", selectedLabel.c_str());
+  if (!canAct) {
+    ImGui::TextDisabled("Stale — Apply & compile to act");
+  }
+
+  // --- Objectives (holdings, selected agent) ---------------------------------
+  // The manager's live query, per frame: holdings change with every
+  // decision, and the pointer is only valid until then (sim_session.hpp's
+  // billing — never cache across mutations).
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Objectives (selected agent)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!hasSelection) {
+      ImGui::TextDisabled("(select an agent in the Perception panel)");
+    } else {
+      const std::size_t selIndex =
+          static_cast<std::size_t>(state.selectedAgent);
+      const ObjectiveSet *set = state.session.holdings(selIndex);
+      if (set == nullptr) {
+        ImGui::TextDisabled(
+            "(holds nothing — issue one below, generate, or run the chain)");
+      } else {
+        auto drawEntry = [&targetText](const ObjectiveEntry &entry) {
+          ImGui::BulletText(
+              "%s · %s %s · priority %.2f · %s · %s",
+              entry.slot == ObjectiveSlot::kPrimary ? "[primary]"
+                                                    : "[secondary]",
+              objectiveTypeName(entry.instance.definition.type),
+              objectiveIdText(entry.instance.id).c_str(),
+              static_cast<double>(entry.priority),
+              objectiveStatusName(entry.instance.status),
+              objectiveSourceName(entry.instance.source));
+          ImGui::TextDisabled("    target: %s",
+                              targetText(entry.instance.target).c_str());
+        };
+        if (set->primary.has_value()) {
+          drawEntry(*set->primary);
+        }
+        for (const std::optional<ObjectiveEntry> &secondary :
+             set->secondaries) {
+          if (secondary.has_value()) {
+            drawEntry(*secondary);
+          }
+        }
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Objective configuration (shared by Issue and Plan) --------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Objective (issue / plan config)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    // The type combo.
+    if (ImGui::BeginCombo("Type##decision",
+                          objectiveTypeName(state.decisionObjectiveType))) {
+      for (std::size_t t = 0; t < std::size(kDecisionObjectiveTypes); ++t) {
+        const bool itemSelected =
+            kDecisionObjectiveTypes[t] == state.decisionObjectiveType;
+        if (ImGui::Selectable(objectiveTypeName(kDecisionObjectiveTypes[t]),
+                              itemSelected)) {
+          state.decisionObjectiveType = kDecisionObjectiveTypes[t];
+        }
+        if (itemSelected) {
+          ImGui::SetItemDefaultFocus();
+        }
+      }
+      ImGui::EndCombo();
+    }
+
+    // The target controls, by type.
+    switch (state.decisionObjectiveType) {
+      case ObjectiveType::kMoveToLocation: {
+        auto destinationLabel = [&state](std::size_t r, char *out,
+                                         std::size_t cap) {
+          const RoomEntry &room = state.buffer.rooms()[r];
+          std::snprintf(out, cap, "%s%s",
+                        room.name.empty() ? "<unnamed>" : room.name.c_str(),
+                        room.valid ? "" : "  [INVALID]");
+        };
+        const bool hasTarget =
+            state.decisionTargetRoom >= 0 &&
+            state.decisionTargetRoom < static_cast<int>(
+                                           state.buffer.roomCount());
+        char preview[160] = "(pick a room)";
+        if (hasTarget) {
+          destinationLabel(static_cast<std::size_t>(state.decisionTargetRoom),
+                           preview, sizeof(preview));
+        }
+        if (ImGui::BeginCombo("Destination##decision", preview)) {
+          for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+            char label[160];
+            destinationLabel(r, label, sizeof(label));
+            const bool itemSelected =
+                static_cast<int>(r) == state.decisionTargetRoom;
+            if (ImGui::Selectable(label, itemSelected)) {
+              state.decisionTargetRoom = static_cast<int>(r);
+            }
+            if (itemSelected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+        break;
+      }
+      case ObjectiveType::kFollow: {
+        const bool hasTarget =
+            state.decisionFollowAgent >= 0 &&
+            state.decisionFollowAgent < static_cast<int>(placements.size());
+        char preview[192] = "(pick an agent)";
+        if (hasTarget) {
+          const AgentPlacement &p =
+              placements[static_cast<std::size_t>(state.decisionFollowAgent)];
+          std::snprintf(preview, sizeof(preview), "%s%s",
+                        p.label.empty() ? "<agent>" : p.label.c_str(),
+                        p.spawned ? "" : "  [not placed]");
+        }
+        if (ImGui::BeginCombo("Follow##decision", preview)) {
+          for (std::size_t i = 0; i < placements.size(); ++i) {
+            const AgentPlacement &p = placements[i];
+            char label[192];
+            std::snprintf(label, sizeof(label), "%s%s",
+                          p.label.empty() ? "<agent>" : p.label.c_str(),
+                          p.spawned ? "" : "  [not placed]");
+            const bool itemSelected =
+                static_cast<int>(i) == state.decisionFollowAgent;
+            if (ImGui::Selectable(label, itemSelected)) {
+              state.decisionFollowAgent = static_cast<int>(i);
+            }
+            if (itemSelected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+        break;
+      }
+      case ObjectiveType::kStay:
+        ImGui::TextDisabled("(no target — staying put)");
+        break;
+      case ObjectiveType::kInvestigate:
+        ImGui::DragFloat("Point x##decision", &state.decisionPoint.x, 0.5f,
+                         0.0f, 0.0f, "%.1f");
+        ImGui::DragFloat("Point y##decision", &state.decisionPoint.y, 0.5f,
+                         0.0f, 0.0f, "%.1f");
+        break;
+      case ObjectiveType::kAvoidArea:
+        ImGui::DragFloat("Center x##decision", &state.decisionPoint.x, 0.5f,
+                         0.0f, 0.0f, "%.1f");
+        ImGui::DragFloat("Center y##decision", &state.decisionPoint.y, 0.5f,
+                         0.0f, 0.0f, "%.1f");
+        ImGui::DragFloat("Radius##decision", &state.decisionRadius, 0.1f,
+                         0.1f, 100.0f, "%.1f m");
+        break;
+      case ObjectiveType::kCount:
+        break; // Sentinel: never a real type; no controls.
+    }
+
+    // The configured priority (the manual issuance's explicit priority).
+    ImGui::DragFloat("Priority##decision", &state.issuePriority, 0.05f, 0.0f,
+                     1.0f, "%.2f");
+
+    // The built target, as a read-only summary (the fail-closed answer
+    // when the pick is incomplete).
+    bool targetOk = false;
+    const ObjectiveTarget built = buildTarget(targetOk);
+    if (targetOk) {
+      ImGui::TextDisabled("target: %s", targetText(built).c_str());
+    } else {
+      ImGui::TextDisabled("(pick the target above)");
+    }
+
+    // Plan: the planner query for the configured objective above. It sits
+    // with its config because it plans *this* draft - a pure query, writes
+    // nothing, fires nothing. (Issue, in the pipeline below, is what adds
+    // it to the holdings.)
+    const bool planReady = hasSelection && placed && canAct && targetOk;
+    if (!planReady) {
+      ImGui::BeginDisabled();
+    }
+    if (ImGui::Button("Plan")) {
+      const std::size_t selIndex =
+          static_cast<std::size_t>(state.selectedAgent);
+      bool ok = false;
+      const ObjectiveTarget target = buildTarget(ok);
+      if (ok) {
+        state.planResult =
+            state.session.planFor(selIndex, state.decisionObjectiveType,
+                                  target);
+        state.hasPlanResult = true;
+        state.statusMessage = std::string("planned: ") +
+                              planStatusName(state.planResult.status);
+      }
+    }
+    if (!planReady) {
+      ImGui::EndDisabled();
+    }
+
+    // The last plan result, as a snapshot of the compile it was computed
+    // against (dropped by the next Apply & compile).
+    if (state.hasPlanResult && hasSelection && placed && canAct) {
+      ImGui::Separator();
+      ImGui::Text("Plan: %s", planStatusName(state.planResult.status));
+      switch (state.planResult.status) {
+        case PlanStatus::kSuccess: {
+          if (state.planResult.plan.has_value()) {
+            const Plan &plan = *state.planResult.plan;
+            ImGui::TextDisabled("%zu step(s) · total cost %.2f",
+                                plan.steps.size(),
+                                static_cast<double>(plan.totalCost));
+            for (std::size_t i = 0; i < plan.steps.size(); ++i) {
+              const PlannedAction &step = plan.steps[i];
+              const ActionDefinition *def =
+                  state.session.world()->actions().get(step.action);
+              const char *kind =
+                  def != nullptr ? actionKindName(def->kind) : "<action>";
+              std::string param = "—";
+              if (const RoomParameter *p =
+                      std::get_if<RoomParameter>(&step.parameter)) {
+                param = roomNameOf(p->room);
+              } else if (const DoorParameter *p =
+                             std::get_if<DoorParameter>(&step.parameter)) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "door @%s edge %zu t=%.2f",
+                              roomNameOf(p->door.room), p->door.edgeIndex,
+                              static_cast<double>(p->door.t));
+                param = buf;
+              } else if (const EntityParameter *p =
+                             std::get_if<EntityParameter>(&step.parameter)) {
+                param = agentLabelOf(p->entity);
+              }
+              ImGui::BulletText("%zu. %s → %s · cost %.2f", i + 1, kind,
+                                param.c_str(),
+                                static_cast<double>(step.cost));
+            }
+            if (!plan.assumptions.empty()) {
+              std::string assumes;
+              for (const Assumption &a : plan.assumptions) {
+                if (!assumes.empty()) {
+                  assumes += ", ";
+                }
+                assumes += std::string(agentLabelOf(a.entity)) + " @ " +
+                           roomNameOf(a.room);
+              }
+              ImGui::TextDisabled("assumes: %s", assumes.c_str());
+            }
+          }
+          break;
+        }
+        case PlanStatus::kNoPlan: {
+          ImGui::TextDisabled("reason: %s",
+                              noPlanReasonName(
+                                  state.planResult.diagnostics.noPlan));
+          const RoomId room = state.planResult.diagnostics.room;
+          const EntityId entity = state.planResult.diagnostics.entity;
+          if (room.valid()) {
+            ImGui::TextDisabled("centre: %s", roomNameOf(room));
+          }
+          if (entity.valid()) {
+            ImGui::TextDisabled("centre: %s", agentLabelOf(entity));
+          }
+          break;
+        }
+        case PlanStatus::kInvalidContext:
+          ImGui::TextDisabled(
+              "reason: %s",
+              invalidContextReasonName(state.planResult.diagnostics.invalid));
+          break;
+      }
+      ImGui::Checkbox("Show plan in viewport", &state.showPlanOverlay);
+    }
+
+    ImGui::TreePop();
+  }
+
+  // --- Decision pipeline (the buttons, in series) -----------------------------
+  // The M2 decision chain as one linear pipeline: objectives enter via Issue
+  // (player) or Generate (agent), then Collect -> Score -> Select -> Commit
+  // decide among them. Each stage button is disabled until its turn comes (the
+  // stage before it has produced its snapshot), so nothing can be pressed out
+  // of sequence. Nothing executes (SIM-026-029's billing); the simulation runs
+  // none of it automatically - the editor drives it.
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Decision pipeline (selected agent)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!hasSelection) {
+      ImGui::TextDisabled("(select an agent in the Perception panel)");
+    } else if (!placed) {
+      ImGui::TextDisabled("(not placed)");
+    } else if (!canAct) {
+      ImGui::TextDisabled("Stale - Apply & compile to act");
+    } else {
+      const std::size_t selIndex =
+          static_cast<std::size_t>(state.selectedAgent);
+
+      // Gating, computed per frame:
+      //  - targetOk: the configured objective's target is complete (Issue/Plan).
+      //  - canCollect: there is something to evaluate - a held objective or a
+      //    pooled candidate (flexible: Issue or Generate, or already held).
+      bool targetOk = false;
+      (void)buildTarget(targetOk);
+      const ObjectiveSet *holdings = state.session.holdings(selIndex);
+      const bool hasHoldings =
+          holdings != nullptr && holdings->heldCount() > 0;
+      const bool hasPool =
+          !state.session.generatedCandidates(selIndex).empty();
+      const bool canCollect = hasHoldings || hasPool;
+
+      ImGui::TextDisabled("in order - each stage unlocks when the one before "
+                          "it is done; pressing a stage invalidates the ones "
+                          "downstream of it");
+
+      // The pipeline table: one row per action, in series.
+      if (ImGui::BeginTable("decision_pipeline", 3,
+                            ImGuiTableFlags_Borders |
+                                ImGuiTableFlags_Resizable |
+                                ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Stage", ImGuiTableColumnFlags_WidthFixed,
+                                100.0f);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed,
+                                120.0f);
+        ImGui::TableSetupColumn("Unlocks when / does",
+                                ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+
+        // Issue (player): adds the configured objective.
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("Add player");
+        ImGui::TableSetColumnIndex(1);
+        if (!targetOk) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Issue")) {
+          bool ok = false;
+          const ObjectiveTarget target = buildTarget(ok);
+          if (ok) {
+            ObjectiveId id{};
+            const ObjectiveDefinition def{
+                state.decisionObjectiveType, 0.0f, 0.0f,
+                ObjectivePersistence::kPersistent};
+            const ObjectiveInsertResult result =
+                state.session.issueObjective(selIndex, def, target,
+                                             state.issuePriority, id);
+            state.statusMessage =
+                std::string("objective: ") + insertResultName(result);
+            if (result == ObjectiveInsertResult::kInserted) {
+              // Holdings changed - the decision snapshots are stale.
+              state.hasProbeSet = false;
+              state.probeSet = ObjectiveCandidateSet{};
+              state.hasProbeScores = false;
+              state.probeScores = ObjectiveScoreSet{};
+              state.hasProbeDecision = false;
+              state.probeDecision = SelectionDecision{};
+              state.hasProbeCommit = false;
+              state.probeCommit = SelectionCommitResult::kFailed;
+            }
+          }
+        }
+        if (!targetOk) {
+          ImGui::EndDisabled();
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled("a valid target is set (config above)");
+
+        // Generate (agent): the agent proposes an objective from beliefs.
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("Add agent");
+        ImGui::TableSetColumnIndex(1);
+        if (ImGui::Button("Generate")) {
+          // Per-agent generation (this agent's rules over its own fresh
+          // beliefs): it commits directly when the agent's set has room -
+          // the pool is the overflow path - so holdings changed and every
+          // downstream snapshot is stale.
+          state.session.runGeneration(selIndex);
+          state.probeGenerated = state.session.generatedCandidates(selIndex);
+          state.hasProbeGenerated = true;
+          state.hasProbeSet = false;
+          state.probeSet = ObjectiveCandidateSet{};
+          state.hasProbeScores = false;
+          state.probeScores = ObjectiveScoreSet{};
+          state.hasProbeDecision = false;
+          state.probeDecision = SelectionDecision{};
+          state.hasProbeCommit = false;
+          state.probeCommit = SelectionCommitResult::kFailed;
+          state.statusMessage =
+              "generation ran - committed objectives appear in Objectives";
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled(
+            "always - this agent's rules run on its own fresh beliefs");
+
+        // Collect: assembles the evaluation set.
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("1 Collect");
+        ImGui::TableSetColumnIndex(1);
+        if (!canCollect) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Collect")) {
+          state.probeSet = state.session.collectCandidates(selIndex);
+          state.hasProbeSet = true;
+          state.hasProbeScores = false;
+          state.probeScores = ObjectiveScoreSet{};
+          state.hasProbeDecision = false;
+          state.probeDecision = SelectionDecision{};
+          state.hasProbeCommit = false;
+          state.probeCommit = SelectionCommitResult::kFailed;
+        }
+        if (!canCollect) {
+          ImGui::EndDisabled();
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled("an objective exists (held or pooled)");
+
+        // Score.
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("2 Score");
+        ImGui::TableSetColumnIndex(1);
+        if (!state.hasProbeSet) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Score")) {
+          state.probeScores = state.session.scoreCandidates(state.probeSet);
+          state.hasProbeScores = true;
+          state.hasProbeDecision = false;
+          state.probeDecision = SelectionDecision{};
+          state.hasProbeCommit = false;
+          state.probeCommit = SelectionCommitResult::kFailed;
+        }
+        if (!state.hasProbeSet) {
+          ImGui::EndDisabled();
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled("Collect has run");
+
+        // Select.
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("3 Select");
+        ImGui::TableSetColumnIndex(1);
+        if (!state.hasProbeScores) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Select")) {
+          state.probeDecision =
+              state.session.selectCandidates(state.probeSet,
+                                             state.probeScores);
+          state.hasProbeDecision = true;
+          state.hasProbeCommit = false;
+          state.probeCommit = SelectionCommitResult::kFailed;
+        }
+        if (!state.hasProbeScores) {
+          ImGui::EndDisabled();
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled("Score has run");
+
+        // Commit.
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("4 Commit");
+        ImGui::TableSetColumnIndex(1);
+        if (!state.hasProbeDecision) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Commit")) {
+          state.probeCommit =
+              state.session.commitDecision(selIndex, state.probeDecision);
+          state.hasProbeCommit = true;
+          state.statusMessage = std::string("decision: ") +
+                                commitResultName(state.probeCommit);
+        }
+        if (!state.hasProbeDecision) {
+          ImGui::EndDisabled();
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled("Select has run");
+
+        // Run full chain: the shortcut (Collect -> Commit in one call).
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("Shortcut");
+        ImGui::TableSetColumnIndex(1);
+        if (ImGui::Button("Run full chain")) {
+          // The core composition (SIM-023's per-agent chain): sweep ->
+          // collect -> score -> select -> commit in one call. It commits
+          // internally - the record lands in the turn log at the next
+          // resolve - and the pre-chain snapshots describe the world before
+          // it ran, so they drop.
+          state.probeDecision = state.session.runDecisionChain(selIndex);
+          state.hasProbeDecision = true;
+          state.hasProbeGenerated = false;
+          state.probeGenerated.clear();
+          state.hasProbeSet = false;
+          state.probeSet = ObjectiveCandidateSet{};
+          state.hasProbeScores = false;
+          state.probeScores = ObjectiveScoreSet{};
+          state.hasProbeCommit = false;
+          state.probeCommit = SelectionCommitResult::kFailed;
+          state.statusMessage =
+              "full chain ran - the record lands in the turn log";
+        }
+        ImGui::TableSetColumnIndex(2);
+        ImGui::TextDisabled("always - Collect to Commit in one call");
+
+        ImGui::EndTable();
+      }
+
+      // The readouts, gated per stage.
+      if (state.hasProbeGenerated) {
+        ImGui::Separator();
+        if (state.probeGenerated.empty()) {
+          ImGui::TextDisabled(
+              "pooled: none — with a free slot the new objective commits "
+              "straight into Objectives; the pool only fills when the set "
+              "is full");
+        } else {
+          ImGui::TextDisabled("pooled: %zu candidate(s)",
+                              state.probeGenerated.size());
+          for (const ObjectiveCandidate &c : state.probeGenerated) {
+            ImGui::BulletText(
+                "%s · %s · priority %.2f · %s",
+                generationRuleName(c.rule),
+                objectiveTypeName(c.definition.type),
+                static_cast<double>(c.priority), targetText(c.target).c_str());
+          }
+        }
+      }
+      if (state.hasProbeSet) {
+        ImGui::TextDisabled("evaluation set: %zu held · %zu pooled",
+                            state.probeSet.held.size(),
+                            state.probeSet.generated.size());
+      }
+      if (state.hasProbeScores && state.hasProbeSet) {
+        // Index-aligned with the set (the scorer's contract); the zipping
+        // is defensive — the stage gating keeps the pair consistent. One
+        // table: the candidate, then each factor's weighted contribution
+        // (the score's own accounting, raw × weight — the six sum to the
+        // total), then the total.
+        ImGui::Separator();
+        if (ImGui::BeginTable("score_table", kUtilityFactorCount + 2,
+                              ImGuiTableFlags_Borders |
+                                  ImGuiTableFlags_Resizable |
+                                  ImGuiTableFlags_SizingStretchProp)) {
+          ImGui::TableSetupColumn("Candidate",
+                                  ImGuiTableColumnFlags_WidthFixed, 140.0f);
+          for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+            ImGui::TableSetupColumn(utilityFactorName(f),
+                                    ImGuiTableColumnFlags_WidthStretch);
+          }
+          ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_WidthFixed,
+                                  64.0f);
+          ImGui::TableHeadersRow();
+
+          auto scoreRow = [](const char *origin, const char *typeName,
+                             const UtilityScore &score) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Text("%s %s", origin, typeName);
+            char buf[32];
+            for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+              ImGui::TableSetColumnIndex(static_cast<int>(f) + 1);
+              std::snprintf(buf, sizeof(buf), "%.2f",
+                            static_cast<double>(score.factors[f].weighted));
+              ImGui::Text("%s", buf);
+            }
+            ImGui::TableSetColumnIndex(static_cast<int>(kUtilityFactorCount) +
+                                       1);
+            std::snprintf(buf, sizeof(buf), "%.3f",
+                          static_cast<double>(score.total));
+            ImGui::Text("%s", buf);
+          };
+
+          for (std::size_t i = 0;
+               i < state.probeSet.held.size() &&
+               i < state.probeScores.held.size(); ++i) {
+            scoreRow("held",
+                     objectiveTypeName(
+                         state.probeSet.held[i].instance.definition.type),
+                     state.probeScores.held[i]);
+          }
+          for (std::size_t i = 0;
+               i < state.probeSet.generated.size() &&
+               i < state.probeScores.generated.size(); ++i) {
+            scoreRow("pooled",
+                     objectiveTypeName(
+                         state.probeSet.generated[i].definition.type),
+                     state.probeScores.generated[i]);
+          }
+          ImGui::EndTable();
+        }
+      }
+      if (state.hasProbeDecision) {
+        ImGui::Separator();
+        ImGui::Text("Decision: %s",
+                    selectionReasonName(state.probeDecision.reason));
+        if (state.probeDecision.incumbent.has_value()) {
+          ImGui::TextDisabled("  incumbent %s · total %.3f",
+                              objectiveIdText(*state.probeDecision.incumbent)
+                                  .c_str(),
+                              static_cast<double>(
+                                  state.probeDecision.incumbentTotal));
+        }
+        if (state.probeDecision.challenger.has_value()) {
+          const ObjectiveCandidate &c = *state.probeDecision.challenger;
+          ImGui::TextDisabled(
+              "  challenger %s (%s, priority %.2f) · total %.3f",
+              objectiveTypeName(c.definition.type),
+              generationRuleName(c.rule), static_cast<double>(c.priority),
+              static_cast<double>(state.probeDecision.challengerTotal));
+        }
+        ImGui::TextDisabled("  margin %.2f",
+                            static_cast<double>(state.probeDecision.margin));
+      }
+      if (state.hasProbeCommit) {
+        ImGui::TextDisabled("commit: %s",
+                            commitResultName(state.probeCommit));
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Action vocabulary ------------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Action vocabulary", 0)) {
+    const auto &defs = state.session.world()->actions().definitions();
+    if (defs.empty()) {
+      ImGui::TextDisabled("(registry empty)");
+    }
+    for (const auto &[id, def] : defs) {
+      ImGui::BulletText("#%llu · %s · cost %.2f · dur %lds",
+                        static_cast<unsigned long long>(id.raw()),
+                        actionKindName(def.kind),
+                        static_cast<double>(def.estimatedCost),
+                        static_cast<long>(def.estimatedDuration.count()));
     }
     ImGui::TreePop();
   }
@@ -1698,6 +2512,9 @@ int runApp(const std::string &loadPath) {
                                     &pathsId, &inspectorId);
         ImGui::DockBuilderDockWindow(kWindowBlueprint, blueprintId);
         ImGui::DockBuilderDockWindow(kWindowPerception, perceptionId);
+        // Decision panel: a tab with Perception (same node = tab group),
+        // so the simulation view stays one docked region.
+        ImGui::DockBuilderDockWindow(kWindowDecision, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
         ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
         ImGui::DockBuilderDockWindow(kWindowPaths, pathsId);
@@ -1741,10 +2558,16 @@ int runApp(const std::string &loadPath) {
     drawPathsPanel(state);
     ImGui::End();
 
-    // Perception panel: agent list + orders + observation and turn logs +
+    // Perception panel: agent list + observation and turn logs +
     // knowledge (simulation view).
     ImGui::Begin(kWindowPerception);
     drawPerceptionPanel(state);
+    ImGui::End();
+
+    // Decision panel: wants + the decision probe + planner + action
+    // vocabulary (SIM-018–025 integration; a tab with Perception).
+    ImGui::Begin(kWindowDecision);
+    drawDecisionPanel(state);
     ImGui::End();
 
     // Status bar.

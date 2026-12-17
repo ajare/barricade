@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -659,4 +660,408 @@ TEST_CASE("session: removing an observed agent drops the belief on the next "
   REQUIRE(kbX != nullptr);
   REQUIRE(kbX->observations.size() == 1u);
   REQUIRE(kbX->knownRooms.count(session.report().roomIds[0]) == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// The M2 decision surface (SIM-018–025): the navigation graph, the planner,
+// the decision chain and manual issuance. System-tier like the rest of the
+// suite: real worlds, real placements, real beliefs.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// \brief A three-room chain a—b—c plus one isolated room d: a—b share a
+/// door (authored on a's right edge at t = 0.5, the compile-reset default is
+/// closed), b—c share a door, d has none. Returns the compiled world's room
+/// ids in \c out (a, b, c, d).
+struct DecisionFixture {
+  SimSession session;
+  RoomId a, b, c, d;
+
+  explicit DecisionFixture(bool placeAgents = true) {
+    EditBuffer buffer;
+    buffer.addRoom("a", square(0, 0, 10, 10));
+    buffer.addRoom("b", square(10, 0, 10, 10));
+    buffer.addRoom("c", square(20, 0, 10, 10));
+    buffer.addRoom("d", square(40, 0, 10, 10));
+    REQUIRE(buffer.addDoor(0, 1, 0.5f, 1.0f).ok);
+    REQUIRE(buffer.addDoor(1, 1, 0.5f, 1.0f).ok);
+    session.apply(buffer);
+    REQUIRE(session.report().clean());
+    a = session.report().roomIds[0];
+    b = session.report().roomIds[1];
+    c = session.report().roomIds[2];
+    d = session.report().roomIds[3];
+    if (placeAgents) {
+      REQUIRE(ok(session.placeAgent(0, {5, 5}, "in a")));
+    }
+  }
+
+  /// Open the a—b door in the compiled world.
+  void openAB() {
+    REQUIRE(ok(session.world()->environment().openDoor(a, 1, 0.5f)));
+  }
+};
+
+/// \brief Whether the turn log holds an \c ObjectiveStarted for \c owner.
+bool logHasStarted(const SimSession &session, CharacterId owner) {
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const ObjectiveStarted *started =
+            std::get_if<ObjectiveStarted>(&entry.event)) {
+      if (started->owner == owner) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+TEST_CASE("session: the navigation graph is built with the world",
+          "[editor]") {
+  SimSession bare;
+  // Not compiled: the empty graph answers — every room unknown.
+  REQUIRE_FALSE(bare.nav().hasRoom(RoomId(1)));
+
+  const DecisionFixture fx;
+  REQUIRE(fx.session.nav().hasRoom(fx.a));
+  REQUIRE(fx.session.nav().hasRoom(fx.b));
+  REQUIRE(fx.session.nav().hasRoom(fx.c));
+  // The isolated room is a vertex with no edges.
+  REQUIRE(fx.session.nav().hasRoom(fx.d));
+  REQUIRE(fx.session.nav().edges(fx.d).empty());
+  // One edge per door, in both directions: a—b and b—c.
+  REQUIRE(fx.session.nav().edges(fx.a).size() == 1);
+  REQUIRE(fx.session.nav().edges(fx.b).size() == 2);
+  REQUIRE(fx.session.nav().edges(fx.c).size() == 1);
+}
+
+TEST_CASE("session: planFor plans moves with explicit door steps",
+          "[editor]") {
+  DecisionFixture fx;
+  SimSession &session = fx.session;
+
+  // An open door: one move step at the route's cost.
+  fx.openAB();
+  PlanResult open =
+      session.planFor(0, ObjectiveType::kMoveToLocation, RoomTarget{fx.b});
+  REQUIRE(open.status == PlanStatus::kSuccess);
+  REQUIRE(open.plan.has_value());
+  REQUIRE(open.plan->steps.size() == 1);
+  REQUIRE(open.plan->totalCost == Approx(1.0f));
+  const ActionDefinition *moved =
+      session.world()->actions().get(open.plan->steps[0].action);
+  REQUIRE(moved != nullptr);
+  REQUIRE(moved->kind == ActionKind::kMove);
+
+  // A closed door: the opening step is explicit (the planner never absorbs
+  // a closed door into a move route).
+  REQUIRE(ok(session.world()->environment().closeDoor(fx.a, 1, 0.5f)));
+  PlanResult closed =
+      session.planFor(0, ObjectiveType::kMoveToLocation, RoomTarget{fx.b});
+  REQUIRE(closed.status == PlanStatus::kSuccess);
+  REQUIRE(closed.plan.has_value());
+  REQUIRE(closed.plan->steps.size() == 2);
+  const ActionDefinition *opened =
+      session.world()->actions().get(closed.plan->steps[0].action);
+  REQUIRE(opened != nullptr);
+  REQUIRE(opened->kind == ActionKind::kOpenDoor);
+
+  // The isolated room: unreachable full stop.
+  PlanResult isolated =
+      session.planFor(0, ObjectiveType::kMoveToLocation, RoomTarget{fx.d});
+  REQUIRE(isolated.status == PlanStatus::kNoPlan);
+  REQUIRE(isolated.diagnostics.noPlan == NoPlanReason::kNoRoute);
+  REQUIRE(isolated.diagnostics.room == fx.d);
+
+  // kStay: the goal is satisfied at entry — success with an empty plan.
+  PlanResult stay = session.planFor(0, ObjectiveType::kStay, StayTarget{});
+  REQUIRE(stay.status == PlanStatus::kSuccess);
+  REQUIRE(stay.plan.has_value());
+  REQUIRE(stay.plan->steps.empty());
+  REQUIRE(stay.plan->totalCost == Approx(0.0f));
+}
+
+TEST_CASE("session: planRoutePreview traces the plan's move route",
+          "[editor]") {
+  DecisionFixture fx;
+  SimSession &session = fx.session;
+  const CharacterId agent = session.placements()[0].character;
+
+  // The natural plan a → c. The b—c door is closed at compile (the planner
+  // adds its explicit opening step); the route traces the doors regardless —
+  // a closed door is crossable, and the polyline previews the route, not
+  // the door work.
+  fx.openAB();
+  PlanResult result =
+      session.planFor(0, ObjectiveType::kMoveToLocation, RoomTarget{fx.c});
+  REQUIRE(result.status == PlanStatus::kSuccess);
+  REQUIRE(result.plan.has_value());
+
+  // Agent (5, 5) → a—b door (10, 5) → b—c door (20, 5) → c's centre (25, 5).
+  const std::vector<Vec2> route =
+      planRoutePreview(*session.world(), session.nav(), *result.plan, agent);
+  REQUIRE(route.size() == 4);
+  REQUIRE(route[0].x == Approx(5.0f));
+  REQUIRE(route[0].y == Approx(5.0f));
+  REQUIRE(route[1].x == Approx(10.0f));
+  REQUIRE(route[1].y == Approx(5.0f));
+  REQUIRE(route[2].x == Approx(20.0f));
+  REQUIRE(route[2].y == Approx(5.0f));
+  REQUIRE(route[3].x == Approx(25.0f));
+  REQUIRE(route[3].y == Approx(5.0f));
+
+  // A plan with no move steps (kStay) draws no route.
+  PlanResult stay = session.planFor(0, ObjectiveType::kStay, StayTarget{});
+  REQUIRE(stay.status == PlanStatus::kSuccess);
+  REQUIRE(planRoutePreview(*session.world(), session.nav(), *stay.plan, agent)
+              .empty());
+
+  // No location, no route: an invalid agent answers empty, fail-safe.
+  REQUIRE(planRoutePreview(*session.world(), session.nav(), *result.plan,
+                           invalidId<CharacterId>())
+              .empty());
+
+  // A hand-built two-step chain — c first, then back to b — routes each
+  // step from the previous step's destination: (5, 5) → (10, 5) → (20, 5)
+  // → the b—c door again (20, 5) → b's centre (15, 5).
+  ActionId moveId{};
+  for (const PlannedAction &step : result.plan->steps) {
+    const ActionDefinition *def = session.world()->actions().get(step.action);
+    if (def != nullptr && def->kind == ActionKind::kMove) {
+      moveId = step.action;
+    }
+  }
+  REQUIRE(moveId.valid());
+  const Plan chained{result.plan->objective,
+                     {PlannedAction{moveId, RoomParameter{fx.c}, 0.0f},
+                      PlannedAction{moveId, RoomParameter{fx.b}, 0.0f}},
+                     0.0f, {}};
+  const std::vector<Vec2> chain =
+      planRoutePreview(*session.world(), session.nav(), chained, agent);
+  REQUIRE(chain.size() == 5);
+  REQUIRE(chain[0].x == Approx(5.0f));
+  REQUIRE(chain[0].y == Approx(5.0f));
+  REQUIRE(chain[1].x == Approx(10.0f));
+  REQUIRE(chain[1].y == Approx(5.0f));
+  REQUIRE(chain[2].x == Approx(20.0f));
+  REQUIRE(chain[2].y == Approx(5.0f));
+  REQUIRE(chain[3].x == Approx(20.0f));
+  REQUIRE(chain[3].y == Approx(5.0f));
+  REQUIRE(chain[4].x == Approx(15.0f));
+  REQUIRE(chain[4].y == Approx(5.0f));
+}
+
+TEST_CASE("session: issueObjective inserts holdings and records the start",
+          "[editor]") {
+  DecisionFixture fx;
+  SimSession &session = fx.session;
+
+  ObjectiveId id{};
+  const ObjectiveDefinition moveDef{ObjectiveType::kMoveToLocation, 0.0f, 0.0f,
+                                    ObjectivePersistence::kPersistent};
+  REQUIRE(session.issueObjective(0, moveDef, RoomTarget{fx.b}, 0.5f,
+                                 id) == ObjectiveInsertResult::kInserted);
+  REQUIRE(id.valid());
+
+  const ObjectiveSet *set = session.holdings(0);
+  REQUIRE(set != nullptr);
+  REQUIRE(set->heldCount() == 1);
+  REQUIRE(set->primary.has_value());
+  REQUIRE(set->primary->instance.id == id);
+  REQUIRE(set->primary->instance.definition.type ==
+          ObjectiveType::kMoveToLocation);
+  REQUIRE(set->primary->instance.status == ObjectiveStatus::kActive);
+  REQUIRE(set->primary->priority == Approx(0.5f));
+
+  // The kind/target pairing is validated fail-closed.
+  ObjectiveId mismatched{};
+  REQUIRE(session.issueObjective(0, moveDef, EntityTarget{EntityId(999)}, 0.5f,
+                                 mismatched) ==
+          ObjectiveInsertResult::kTargetKindMismatch);
+
+  // The start is recorded — delivered at the next resolve.
+  session.stepPerception();
+  REQUIRE(logHasStarted(session, session.placements()[0].character));
+
+  // Slots are fixed: a full set rejects the fourth without evicting.
+  ObjectiveId filler{};
+  REQUIRE(session.issueObjective(0, moveDef, RoomTarget{fx.c}, 0.1f,
+                                 filler) == ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(0, moveDef, RoomTarget{fx.c}, 0.1f,
+                                 filler) == ObjectiveInsertResult::kInserted);
+  REQUIRE(session.holdings(0)->heldCount() == 3);
+  REQUIRE(session.issueObjective(0, moveDef, RoomTarget{fx.c}, 0.1f,
+                                 filler) == ObjectiveInsertResult::kSlotsFull);
+  REQUIRE(session.holdings(0)->heldCount() == 3);
+}
+
+TEST_CASE("session: the decision chain runs end to end", "[editor]") {
+  // Part 1 — per-agent generation commits directly: the pool is the
+  // overflow path (kSlotsFull), not the normal one. Two agents who believe
+  // each other; generating for x alone commits x's follow candidate (a
+  // free set accepts) and leaves y untouched - the per-agent scoping the
+  // pipeline's other stages already had.
+  {
+    SimSession session;
+    EditBuffer buffer;
+    buffer.addRoom("a", square(0, 0, 10, 10));
+    session.apply(buffer);
+    REQUIRE(ok(session.placeAgent(0, {3, 5}, "x")));
+    REQUIRE(ok(session.placeAgent(0, {7, 5}, "y")));
+    // Seed the mutual belief through the shipped path.
+    session.stepPerception();
+
+    session.runGeneration(0);
+
+    // x committed a follow objective on y — the rule row's definition,
+    // priority and target, source kInternal.
+    const ObjectiveSet *held = session.holdings(0);
+    REQUIRE(held != nullptr);
+    REQUIRE(held->heldCount() == 1);
+    REQUIRE(held->primary.has_value());
+    REQUIRE(held->primary->instance.definition.type == ObjectiveType::kFollow);
+    REQUIRE(held->primary->instance.source == ObjectiveSource::kInternal);
+    REQUIRE(held->primary->priority == Approx(0.5f));
+    const EntityTarget *followed =
+        std::get_if<EntityTarget>(&held->primary->instance.target);
+    REQUIRE(followed != nullptr);
+    REQUIRE(followed->entity ==
+            static_cast<EntityId>(session.placements()[1].character));
+
+    // The pool is the overflow path only: nothing landed there.
+    REQUIRE(session.generatedCandidates(0).empty());
+
+    // Per-agent scoping: y's generation never ran - y holds nothing,
+    // where a world-wide run would have committed y's follow on x.
+    REQUIRE(session.holdings(1) == nullptr);
+    REQUIRE(session.generatedCandidates(1).empty());
+
+    // The instance layer published x's start — delivered at the next
+    // resolve — and nothing for y.
+    session.stepPerception();
+    REQUIRE(logHasStarted(session, session.placements()[0].character));
+    REQUIRE(!logHasStarted(session, session.placements()[1].character));
+  }
+
+  // Part 2 — the staged probe, and a real decision: a held challenger
+  // (the secondary) outscores the incumbent (the primary) by the margin
+  // and gets promoted. The numbers are the default terms' arithmetic:
+  // priority 0.9 vs 0.1 with the commitment standing the other way.
+  {
+    SimSession session;
+    EditBuffer buffer;
+    buffer.addRoom("a", square(0, 0, 10, 10));
+    buffer.addRoom("b", square(10, 0, 10, 10));
+    session.apply(buffer);
+    REQUIRE(ok(session.placeAgent(0, {5, 5}, "x")));
+    REQUIRE(ok(session.placeAgent(1, {15, 5}, "y")));
+    const RoomId b = session.report().roomIds[1];
+    const EntityTarget followY{static_cast<EntityId>(
+        session.placements()[1].character)};
+
+    // Issue both by hand: the move first (it takes the primary slot).
+    ObjectiveId moveId{};
+    ObjectiveId followId{};
+    const ObjectiveDefinition moveDef{ObjectiveType::kMoveToLocation, 0.0f,
+                                      0.0f, ObjectivePersistence::kPersistent};
+    const ObjectiveDefinition followDef{ObjectiveType::kFollow, 0.0f, 0.0f,
+                                        ObjectivePersistence::kPersistent};
+    REQUIRE(session.issueObjective(0, moveDef, RoomTarget{b}, 0.1f,
+                                   moveId) == ObjectiveInsertResult::kInserted);
+    REQUIRE(session.issueObjective(0, followDef, followY, 0.9f,
+                                   followId) == ObjectiveInsertResult::kInserted);
+
+    // Collect: both held, slot order (primary first).
+    const ObjectiveCandidateSet set = session.collectCandidates(0);
+    REQUIRE(set.held.size() == 2);
+    REQUIRE(set.held[0].instance.id == moveId);
+    REQUIRE(set.held[0].slot == ObjectiveSlot::kPrimary);
+    REQUIRE(set.held[1].instance.id == followId);
+    REQUIRE(set.held[1].slot == ObjectiveSlot::kSecondary);
+    REQUIRE(set.generated.empty());
+
+    // Score: index-aligned, the secondary's higher priority outweighing
+    // the incumbent's commitment standing.
+    const ObjectiveScoreSet scored = session.scoreCandidates(set);
+    REQUIRE(scored.held.size() == 2);
+    REQUIRE(scored.held[1].total > scored.held[0].total);
+
+    // Select: the held challenger wins by the switch margin.
+    const SelectionDecision decision = session.selectCandidates(set, scored);
+    REQUIRE(decision.reason == SelectionReason::kPromoteHeld);
+    REQUIRE(decision.incumbent == moveId);
+    REQUIRE(decision.winner == followId);
+    REQUIRE(decision.incumbentTotal == Approx(scored.held[0].total));
+    REQUIRE(decision.challengerTotal == Approx(scored.held[1].total));
+
+    // Commit: the slot movement (fill or swap — here a swap: the
+    // incumbent steps down to secondary, nothing ends) and the record.
+    REQUIRE(session.commitDecision(0, decision) ==
+            SelectionCommitResult::kCommitted);
+    const ObjectiveSet *held = session.holdings(0);
+    REQUIRE(held != nullptr);
+    REQUIRE(held->heldCount() == 2);
+    REQUIRE(held->primary->instance.id == followId);
+    REQUIRE(held->primary->slot == ObjectiveSlot::kPrimary);
+    session.stepPerception(); // Deliver the decision record.
+    bool sawSelected = false;
+    for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+      if (const ObjectiveSelected *selected =
+              std::get_if<ObjectiveSelected>(&entry.event)) {
+        sawSelected = selected->objective == followId &&
+                    selected->reason == SelectionReason::kPromoteHeld;
+      }
+    }
+    REQUIRE(sawSelected);
+
+    // The full chain lands the same outcome for a fresh agent in one
+    // call: nothing held, nothing generated — kNoCandidates.
+    REQUIRE(session.runDecisionChain(1).reason ==
+            SelectionReason::kNoCandidates);
+  }
+}
+
+TEST_CASE("session: the decision surface fails safe without world or agent",
+          "[editor]") {
+  SimSession session;
+
+  // Not compiled: every method answers the underlying API's fail-safe.
+  const PlanResult noWorld =
+      session.planFor(0, ObjectiveType::kStay, StayTarget{});
+  REQUIRE(noWorld.status == PlanStatus::kInvalidContext);
+  REQUIRE(noWorld.diagnostics.invalid == InvalidContextReason::kUnknownAgent);
+  session.runGeneration(0); // No-op.
+  REQUIRE(session.generatedCandidates(0).empty());
+  const ObjectiveCandidateSet emptySet = session.collectCandidates(0);
+  REQUIRE(emptySet.held.empty());
+  REQUIRE(emptySet.generated.empty());
+  REQUIRE(session.holdings(0) == nullptr);
+  ObjectiveId id{};
+  REQUIRE(session.issueObjective(0, ObjectiveDefinition{ObjectiveType::kStay},
+                                 StayTarget{}, 0.0f, id) ==
+          ObjectiveInsertResult::kInvalidOwner);
+  REQUIRE(session.commitDecision(0, SelectionDecision{}) ==
+          SelectionCommitResult::kFailed);
+  REQUIRE(session.runDecisionChain(0).reason == SelectionReason::kNoCandidates);
+
+  // Compiled, but out-of-range and unspawned indices answer the same way.
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "x")));
+
+  const PlanResult oob =
+      session.planFor(99, ObjectiveType::kStay, StayTarget{});
+  REQUIRE(oob.status == PlanStatus::kInvalidContext);
+  REQUIRE(oob.diagnostics.invalid == InvalidContextReason::kUnknownAgent);
+  REQUIRE(session.generatedCandidates(99).empty());
+  REQUIRE(session.collectCandidates(99).held.empty());
+  REQUIRE(session.holdings(99) == nullptr);
+  REQUIRE(session.issueObjective(99, ObjectiveDefinition{ObjectiveType::kStay},
+                                 StayTarget{}, 0.0f, id) ==
+          ObjectiveInsertResult::kInvalidOwner);
+  REQUIRE(session.commitDecision(99, SelectionDecision{}) ==
+          SelectionCommitResult::kFailed);
 }

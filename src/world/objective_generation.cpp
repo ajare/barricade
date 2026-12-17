@@ -216,6 +216,10 @@ void processAgent(WorldState &world, CharacterId owner) {
 
 void ObjectiveCandidatePool::clear() noexcept { pools_.clear(); }
 
+void ObjectiveCandidatePool::remove(CharacterId owner) noexcept {
+  pools_.erase(owner);
+}
+
 void ObjectiveCandidatePool::add(CharacterId owner,
                                  const ObjectiveCandidate &candidate) {
   pools_[owner].push_back(candidate);
@@ -246,6 +250,20 @@ void generatePersonalObjectives(WorldState &world) {
     // becomes the CharacterId the manager's APIs take.
     processAgent(world, CharacterId(token.raw()));
   }
+}
+
+void generatePersonalObjectives(WorldState &world, CharacterId owner) {
+  // D12: dead = invisible. An invalid, dead or foreign owner contributes
+  // nothing and changes nothing - the pool entry included (the same
+  // liveness boundary findGeneratedCandidates makes).
+  if (findCharacter(world, owner) == nullptr) {
+    return;
+  }
+  // The scoped D3: this owner's entry is the run-start reset - every
+  // other owner's pool entry is untouched, which is what makes this a
+  // per-agent run rather than a world-wide one.
+  world.candidatePool().remove(owner);
+  processAgent(world, owner);
 }
 
 const std::vector<ObjectiveCandidate> *findGeneratedCandidates(

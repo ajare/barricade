@@ -835,6 +835,65 @@ TEST_CASE("generation: the pool is a per-turn hand-off with dead-owner "
 }
 
 // ---------------------------------------------------------------------------
+// The per-agent entry point: the world-wide system scoped to one agent
+// ---------------------------------------------------------------------------
+
+TEST_CASE("generation: the per-agent entry point runs one agent's rules",
+          "[generation]") {
+  GenerationWorld fx;
+  SIM_HARNESS_CONTEXT(fx.harness);
+
+  // Beta's set is full from the start: the follow candidate beta's rules
+  // produce hits kSlotsFull and pools - the overflow path - so the pool
+  // holds an entry to scope against.
+  fx.fillWithPlayerStays(fx.beta);
+  fx.perceiveAndResolve(); // alpha believes beta; beta believes alpha.
+  fx.settle();
+
+  // Beta's own run: the candidate pools, the holdings are untouched.
+  generatePersonalObjectives(fx.world(), fx.beta);
+  const std::vector<ObjectiveCandidate> *betaPooled =
+      findGeneratedCandidates(fx.world(), fx.beta);
+  REQUIRE(betaPooled != nullptr);
+  REQUIRE(betaPooled->size() == 1u);
+  REQUIRE((*betaPooled)[0].definition.type == ObjectiveType::kFollow);
+  REQUIRE(std::get<EntityTarget>((*betaPooled)[0].target).entity ==
+          EntityId(fx.alpha));
+  REQUIRE(fx.manager().findSet(fx.world(), fx.beta)->heldCount() == 3);
+
+  // Alpha's run: alpha commits the follow (its set is free) - and beta's
+  // pool entry survives untouched (the scoped D3, not the world-wide
+  // clear).
+  generatePersonalObjectives(fx.world(), fx.alpha);
+  const ObjectiveSet *alphaSet = fx.manager().findSet(fx.world(), fx.alpha);
+  REQUIRE(alphaSet != nullptr);
+  REQUIRE(alphaSet->primary.has_value());
+  REQUIRE(alphaSet->primary->instance.definition.type ==
+          ObjectiveType::kFollow);
+  REQUIRE(std::get<EntityTarget>(alphaSet->primary->instance.target).entity ==
+          EntityId(fx.beta));
+  const std::vector<ObjectiveCandidate> *betaAfter =
+      findGeneratedCandidates(fx.world(), fx.beta);
+  REQUIRE(betaAfter != nullptr);
+  REQUIRE(betaAfter->size() == 1u);
+
+  // Gamma (room B, no beliefs): untouched throughout.
+  REQUIRE(fx.manager().findSet(fx.world(), fx.gamma) == nullptr);
+  REQUIRE(findGeneratedCandidates(fx.world(), fx.gamma) == nullptr);
+
+  // The fail-safe: an invalid, never-existed or dead owner contributes
+  // nothing and changes nothing - the pool entry included.
+  const ObjectiveId alphaId = alphaSet->primary->instance.id;
+  generatePersonalObjectives(fx.world(), invalidId<CharacterId>());
+  generatePersonalObjectives(fx.world(), CharacterId(9999u));
+  REQUIRE(fx.harness.destroy(EntityId(fx.gamma)) == Status::kOk);
+  generatePersonalObjectives(fx.world(), fx.gamma); // dead: no-op.
+  REQUIRE(fx.manager().findSet(fx.world(), fx.alpha)->primary->instance.id ==
+          alphaId);
+  REQUIRE(findGeneratedCandidates(fx.world(), fx.beta)->size() == 1u);
+}
+
+// ---------------------------------------------------------------------------
 // Case 10 — end-to-end: generation without player intervention (AC1)
 // ---------------------------------------------------------------------------
 

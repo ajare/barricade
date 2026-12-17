@@ -222,21 +222,27 @@ sitting on it. Walls have no id domain — they are identified by position
 in the compile output's ordered wall list — so the selection is dropped on
 recompile unless the wall at that index kept identical endpoints.
 
-## Simulation view (agents + turns + orders)
+## Simulation view (agents + turns + orders + decisions)
 
 The simulation view turns the editor into a small simulation *window*: place
 a few transient **agents** into the compiled blueprint, **order them around
 the map**, **step canonical turns**, and *see* the result — agents walking
 routes through doors, sight-lines tracking them, knowledge aging, and
 rejected orders landing in a readable log — instead of inferring it from unit
-tests. The design lives in
+tests. The **Decision view** extends it into the M2 decision layer: what the
+agents *want* (their objective holdings) and *how they come to decide* (the
+generation → scoring → selection chain, stage by stage, plus the GOAP
+planner). The design lives in
 `docs/proposals/blueprint-editor-observations.md` (the original observation
-view) and
-`docs/proposals/blueprint-editor-turns-and-orders.md` (turns + orders). It
+view),
+`docs/proposals/blueprint-editor-turns-and-orders.md` (turns + orders), and
+`docs/proposals/blueprint-editor-decision-view.md` (the decision view). It
 remains a pure consumer of the public core API (`barricade_core` was not
-modified): agents, orders and turns are **transient** session state (never
-serialised — the file format is untouched), there is **no auto-play**, and
-the world advances only on a manual **Step turn**.
+modified): agents, orders, turns, objectives and decisions are **transient**
+session state (never serialised — the file format is untouched), there is
+**no auto-play**, and the world advances only on a manual **Step turn** —
+the decision chain is driven explicitly, stage by stage, never automatically
+(integration is SIM-028's).
 
 ### The simulation session
 
@@ -279,22 +285,9 @@ turn** runs one **canonical turn** (SIM-016): `Scheduler::step()` over the
 session's scheduler — movement, perception and the knowledge prune in the
 canonical order, then event resolution. Simulation time advances by one
 scheduler step per turn, so movement budgets, belief ages and staleness all
-behave as in the core simulation. The **Orders** section of the Perception
-panel issues player orders (SIM-015) to the selected agent — **Move to room**
-(`MoveToRoom`, routed at issue time; the plan is consumed across turns) and
-**Stay put** (`StayPut`, cancelling any in-flight plan) — through
-`SimSession::issueOrder`, which maps the placement index and surfaces the
-`OrderResult` in the status bar; `OrderRejected` reaches the turn log through
-the bus at the next resolution, no special channel. Both actions are gated on
-a **clean compile** (`compiled && !bufferDirty`), so agents, orders and
-observations always sit against the environment being drawn. For a moving
-agent the section breaks the committed plan down — the room chain, the
-current leg/crossing and its remaining metres, and a **Plan details** tree
-in execution order (per-leg lengths, per-crossing doors with their
-`t`/width, the arrival point), with entries coloured by progress —
-complete (green), current (white), pending (light grey) — and a **Show
-plan in viewport** checkbox that draws the plan as a route overlay
-(`plannedRoutePoints`). The time-less
+behave as in the core simulation. Placing and stepping are gated on a
+**clean compile** (`compiled && !bufferDirty`), so agents and observations
+always sit against the environment being drawn. The time-less
 `stepPerception` probe remains in the library (perception without advancing
 the clock) but the UI offers one time model: the turn. Clicking an agent
 **selects** it (highlighting its range circle) in **any** mode — selection is
@@ -308,17 +301,14 @@ their **live** positions — turns move the dots through doors and rooms. The
 selected agent shows a translucent `kPerceptionRange` circle centred on its
 live position (the constant is public, so the radius is honest), and each
 observation of the latest turn draws a sight-line from observer to observed.
-With the Orders section's toggle on, the selected agent's committed plan
-draws as a magenta route overlay — every leg, bridged through the doors,
-ending at an arrival-point dot (`plannedRoutePoints`; a hue distinct from
-the path tool's cyan inspection routes). A dockable **Perception** panel lists the agents (select/delete, with a
-spec-vs-live and movement-status readout), the selected agent's orders (room
-picker, Move/Stay, the committed plan), its knowledge, the latest turn's
+A dockable **Perception** panel lists the agents (select/delete, with a
+spec-vs-live and movement-status readout), its knowledge, the latest turn's
 observations, and the latest turn's **turn log** — arrivals, interruptions,
-room entries and order rejections, formatted from the typed payloads the
-`TurnEventCollector` stores by value (capped at sixteen entries for
-readability). Only detections that *were* generated draw a line — a blocked
-or out-of-range pair draws nothing, which is the point.
+room entries, order rejections and the objective lifecycle (starts,
+suspends, resumes, completions, abandons, decision records), formatted from
+the typed payloads the `TurnEventCollector` stores by value (capped at
+sixteen entries for readability). Only detections that *were* generated draw
+a line — a blocked or out-of-range pair draws nothing, which is the point.
 
 ### Knowledge (selected agent)
 
@@ -335,6 +325,68 @@ belief ages exactly as fast as the sim. Removing an observed agent clears
 other agents' beliefs about it on the *next* turn — D1's event-driven
 invalidation, observable right in the panel.
 
+### Decision view (SIM-017→025)
+
+The dockable **Decision** panel (tabbed with Perception) answers two
+questions about the selected agent: **which objectives it holds**, and **how
+it comes to decide**. All of it is the shipped M2 chain, driven explicitly — the
+simulation runs none of it automatically (that is SIM-028's integration),
+and nothing *executes* a decision (SIM-026–029's billing).
+
+- **Objectives** — the agent's live holdings (the `ObjectiveSet`): per entry,
+  slot, type, id, priority, status, source and target, queried per frame
+  through the session's `holdings` (the pointer is valid only until holdings
+  change — never cached).
+- **Objective config** — the type combo (all five objective types) with
+  per-type target controls (room picker, agent picker, point, area + radius)
+  and the priority; one configuration shared by the Issue button, so the
+  controls cannot diverge from what it acts on. **Plan** lives here too — it
+  runs `GOAPPlanner` for *this* configured objective (a pure query, writes
+  nothing, fires nothing) — and the plan result reads out right beneath it:
+  per-step action kind → parameter → cost, total cost, the plan's knowledge
+  assumptions, or the structured failure reason. **Show plan in viewport**
+  draws the plan's shape and route: a move step's goal room reads as its
+  walls drawn thicker in the plan's magenta; an open/close door step reads
+  as a marker over the door's position; and the move steps' route reads as
+  a polyline — the agent's live position through every hop's door
+  (`planRoutePreview`: `NavigationGraph::shortestPath` per move step, each
+  edge's door resolved by compile-time index) to the destination room's
+  centre.
+- **Decision pipeline** — every action in one table, in series, each button
+  disabled until its turn comes (nothing can be pressed out of sequence).
+  The rows, top to bottom: **Issue** (the player inserts the configured
+  objective, `ObjectiveSource::kPlayer`; unlocks with a valid target) ·
+  **Generate** (this agent proposes an objective from its own fresh
+  beliefs — per-agent, like the rest of the pipeline; a Step turn still
+  generates world-wide for everyone; always
+  available) · **Collect** (assembles the evaluation set; unlocks once an
+  objective exists — held or pooled) ·
+  **Score** (unlocks once Collect has run) · **Select** (unlocks once Score
+  has run) · **Commit** (unlocks once Select has run) · **Run full chain**
+  (Collect→Commit in one call; always available). Each stage stores its
+  snapshot and invalidates every snapshot downstream of it, so a readout can
+  never mix stages from different runs — Issue invalidates too, since a new
+  objective makes the evaluation set stale. The readouts: pooled candidates
+  with rule provenance, the evaluation set (held · pooled), the score table
+  (one column per factor — priority, urgency, expected benefit, risk,
+  time/effort, commitment — plus the total; each cell is the scorer's own
+  raw × weight accounting, the six summing to the total), the
+  selection decision (reason, incumbent/challenger totals, the applied
+  margin), and the commit outcome. Note the shipped generation semantics:
+  candidates **commit directly** when a set has room — the pool is the
+  `kSlotsFull` overflow path, not the normal one.
+- **Action vocabulary** — the action registry's definitions (id, kind,
+  estimated cost, duration): the actions the planner composes from.
+
+The turn log now carries the objective lifecycle too — starts, suspends,
+resumes, completions, abandons and the decision record (`ObjectiveSelected`,
+retains included) — formatted from the typed payloads the collector stores.
+`ObjectiveSelected` carries no owner (SIM-023's payload), so its line names
+the objective and the reason only. The plan result and the probe snapshots
+are compile-bound (dropped by the next Apply & compile, the path result's
+discipline); room/agent picks reset wherever indices shift (load, new, room
+removal). Actions gate on a clean compile like everything else.
+
 ## Usage
 
 ```
@@ -349,11 +401,13 @@ filename is an error, not a silent fallthrough.
 
 ### Panels
 
-One window, five dockable panels (drag/float freely; the layout is applied
+One window, six dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
 **Perception** (agent list + orders + observation and turn logs +
-knowledge), **Status** (counts, dirty flags, last message).
+knowledge), **Decision** (wants + the decision probe + planner + action
+vocabulary; tabbed with Perception), **Status** (counts, dirty flags, last
+message).
 
 ### Menu bar
 
@@ -474,14 +528,9 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   concave occlusion, determinism). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's
   library logic (proposal
-  `blueprint-editor-turns-and-orders.md` §7): canonical turns moving an
-  agent through a door while perception feeds belief, every reachable
-  `OrderResult` from `issueOrder` (including rejections reaching the turn
-  log through the bus) plus the unspawned-placement refusal,
-  `plannedRoutePoints` assembly for the viewport's route overlay, the
-  spec-vs-live placement lifecycle across recompiles, editor-side
-  determinism (two identical sessions turn identically, compared per
-  turn), and the no-world guards. Links `editor_lib` only — no imgui, no
+  `blueprint-editor-turns-and-orders.md` §7): canonical turns advancing
+  time while perception feeds belief, the spec-vs-live placement lifecycle
+  across recompiles, and the no-world guards. Links `editor_lib` only — no imgui, no
   GL.
 - `tests/test_editor_fixtures.cpp` (tag `[editor]`) — each fixture in
   `tests/fixtures/blueprints/` loaded, rebuilt, compiled, and asserted
@@ -499,7 +548,9 @@ display, no door/room deletion semantics beyond the buffer-side rebuild
 rule, no simulation auto-play (turns advance only on a manual Step turn), no
 agent persistence (placed agents, orders and turns are transient session
 state — the file format is untouched), no path-tool execution (paths stay
-inspection-only; the walk-a-route workflow is place + order), no
-multi-viewport, no importers beyond the editor's own JSON. The imgui shell
+inspection-only; the walk-a-route workflow is place + order), no decision
+execution (the Decision view drives the M2 chain explicitly and reads every
+stage; nothing acts on a committed decision — execution is SIM-026–029's),
+no multi-viewport, no importers beyond the editor's own JSON. The imgui shell
 itself (input handling, docking behaviour) is deliberately untested — the
 logic under it is where the invariants live.
