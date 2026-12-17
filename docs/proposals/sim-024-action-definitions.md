@@ -4,7 +4,7 @@
 |---|---|
 | **Ticket** | [#24 — SIM-024](https://github.com/ajare/barricade/issues/24) |
 | **Milestone** | M2 — Objectives and decision-making |
-| **Status** | Proposed — decisions D1–D10 flagged for review (§1.4); implementation record §7 to be completed at implementation time |
+| **Status** | Implemented (D1–D10 as proposed; implementation record §7) |
 | **Depends on** | SIM-001 (#1, core identifiers and types) ✅, SIM-009 (#9, world objects and doors) ✅, SIM-012 (#12, movement system) ✅ |
 | **Blocks** | SIM-025 (#25, GOAP planner) and SIM-027 (#27, action execution) by the plan's dependency list; SIM-026 (#26, plan management) transitively via SIM-025; SIM-028/029 and the M2 exit behind them. M5's action-routed tickets — SIM-051/052/053/055/056 — all list SIM-024 too: this representation is what they extend |
 
@@ -1094,5 +1094,98 @@ header compiles clean.
 
 ## 7. Implementation record
 
-To be completed at implementation time (files, deviations, review rounds,
-verification — the SIM-017 §7 shape).
+Shipped as designed (§1–§6): no structural revisions, no API growth beyond
+§4.2, no decision revisited. Three recorded refinements in §7.2.
+
+### 7.1 Files
+
+- `include/barricade/world/action.hpp` — new, header-only, as §3:
+  `ActionKind` and its tables, the parameter triangle (D2), the predicate
+  vocabulary (D3), the precondition/effect declaration tables (D4),
+  `ActionDefinition` + estimates/policy (D5/D6), `ActionRegistry` +
+  `installBuiltinActions` (D9).
+- `include/barricade/world/door.hpp` — `DoorRef`, the door's authoring-
+  coordinate address (D3): three authoring fields, no behaviour, no
+  identity (SIM-009's no-id-domain rule honoured).
+- `include/barricade/world/world_state.hpp` — ownership-list line,
+  `actions_` member beside `catalog_`, const/non-const `actions()`.
+- `src/world/world_state.cpp` — `installBuiltinActions(actions_)` in the
+  constructor; no ordering hazard (§3.6).
+- `tests/test_action_definitions.cpp` — new; 8 `TEST_CASE`s tagged
+  `"[action]"`.
+- `tests/test_world_state.cpp` — one new `"[world]"` case: the builtin-six
+  world pin (ids 1..6 in order, estimates/policy as installed, id
+  stability across worlds, the extension path issuing id 7, const access).
+- `tests/CMakeLists.txt` — one line.
+- `CONTEXT.md` — the **Actions** section (Action, Action definition,
+  Action registry, Predicate), per §4.1.
+- `docs/systems/actions.md` — new vocabulary page.
+- Proposal — status line + this section.
+
+### 7.2 Deviations from the proposal text
+
+1. **The world-integration pin lives in the world suite** (§6 item 7).
+   The verification sketch left open whether the `[action]` suite
+   constructs a `WorldState`; the shipped form puts the pin in
+   `test_world_state.cpp` and the `[action]` suite includes no world
+   header at all — the include-level independence claim (AC1) is
+   therefore stated at its strongest, and the pin's content is exactly
+   §6 item 7's.
+2. **Registry iteration form** (§3.6 left it open): `definitions()`
+   returns the ordered map's const reference, plus `definitionCount()` —
+   total, id-ordered, allocation-free as required. The property is what
+   the proposal pinned, not the shape.
+3. **CONTEXT.md house-style adaptation** (§4.1): the draft's backticks
+   and inline ticket references dropped to match the file's conventions
+   (the file carries no backticks and no ticket numbers in term entries);
+   wording otherwise verbatim.
+
+D6/D7's review flags stand unchanged: door-ops uninterruptible is a
+gameplay value awaiting review; resource requirements arrive with the
+first resource consumer (SIM-032/052).
+
+### 7.3 Review round
+
+One verification pass against the issue body and this proposal,
+pre-commit (2026-12-17): every §1.2 requirement and all four acceptance
+criteria mapped to shipped code and tests; gates re-run (§7.4);
+`DoorRef`'s resolution path checked against the real
+`Environment::findDoor` signature; the mirror guarantee checked in both
+directions (`objective.hpp` does not include `action.hpp`). Findings: the
+three refinements above, plus the standing observation that the placeholder
+estimates (D5) and the door-op policy (D6) are gameplay values awaiting
+review — recorded, not blocking. The issue was closed as completed after
+the pass. No finding was dismissed without a recorded reason.
+
+### 7.4 Verification
+
+- Full suite: **318 cases / 257,728 assertions, all passing** (baseline
+  before SIM-024: 309 / 257,478 — the delta is exactly the new `[action]`
+  suite, 8 cases / 204 assertions, and the new `[world]` pin, 1 case /
+  46 assertions).
+- `[action]` suite in isolation: **8 cases / 204 assertions**.
+- `ctest`: 1/1 passed.
+- ASan + UBSan build (`-fsanitize=address,undefined
+  -fno-sanitize-recover=all`, leak detection on): full suite clean — the
+  house bar.
+- Header under `-std=c++20 -Wall -Wextra -Werror` in isolation: clean;
+  repo-wide flags (`-Wall -Wextra`) produce zero warnings.
+- Mutation battery (§6, seven mutants), each applied to a copy of the
+  shipped header: **7/7 rejected** —
+  - compile-rejected (structural): swapped `kAllActionKinds` entries
+    (order fold); deleted `kActionParameterKinds` entry (size assert); a
+    seventh kind wired everywhere *except* `ActionParameterOf`
+    (undefined-template instantiation — fails at the add site, the
+    fail-closed claim made concrete); mis-registered `PredicateTraits`
+    kind (triangle fold); permuted `Predicate` variant alternatives
+    (alignment fold).
+  - suite-rejected (semantic — these compile clean by design; the tables'
+    values are pinned, not folded): deleted `kStop` preconditions
+    (`REQUIRE(kActionPreconditions[5].size() == 1)` fails); kMove/kOpenDoor
+    interruption policies swapped (the `kActionInterruptionPolicies[0]`
+    pin fails).
+  - Negative control: the unmutated header compiles clean and the suite
+    passes.
+- Environment note: verified with clang 21 via manual configure (the
+  preset's pinned `clang++-19` is absent on this host); nothing above is
+  compiler-version-dependent.
