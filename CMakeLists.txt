@@ -62,6 +62,7 @@ add_library(barricade_core STATIC
   src/world/objective_selection.cpp
   src/world/orders.cpp
   src/world/perception.cpp
+  src/world/plan_manager.cpp
   src/world/room.cpp
   src/world/simulation.cpp
   src/world/world_state.cpp

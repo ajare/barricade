@@ -120,6 +120,25 @@ a decision), not a score (a score weighs, a decision chooses), and not
 stored switching state (none exists).
 _Avoid_: ranking, score, hysteresis
 
+### Planning
+
+**Plan**:
+A proposed sequence of actions pursuing an objective: an ordered list of
+grounded steps with their costs, and the knowledge assumptions the
+sequence rests on. A plan is a *proposal*, never a commitment — the
+objective is the agent's durable *why*, the plan one proposed way to
+pursue it, the action the concrete operation executed. Plans are managed
+over time: engaged, interrupted, resumed, completed, failed and
+replanned, each transition recorded — while the objective persists
+independently. Plan interruption never discards the objective; a failed
+plan ends only a `kTransient` objective (through its persistence policy,
+never by itself); and a plan whose assumed beliefs have gone stale is
+replanned, not discarded with the objective. Plans are produced by the
+planner (SIM-025) as inert data and managed by the plan manager
+(SIM-026); execution of a plan's steps (SIM-027) and the decision loop
+that composes it all (SIM-028) are deliberately not here.
+_Avoid_: layout, scheme, schedule, intention
+
 ### Actions
 
 **Action**:

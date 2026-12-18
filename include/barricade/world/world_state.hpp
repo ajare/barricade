@@ -27,6 +27,9 @@
 ///   execution);
 /// - per-agent objective holdings and \c ObjectiveId issuance ->
 ///   \c ObjectiveManager (SIM-019; storage and rules, not scoring);
+/// - per-agent plan management -> \c PlanManager (SIM-026; the planner's
+///   product managed over time — engagement, interruption, resumption,
+///   completion, failure and replanning; not execution, SIM-027's);
 /// - generated-but-uncommitted objective candidates -> \c
 ///   ObjectiveCandidatePool (SIM-020; the generator's hand-off to SIM-021,
 ///   never the manager's — it holds accepted objectives only);
@@ -69,6 +72,7 @@
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/objective_generation.hpp"
 #include "barricade/world/objective_manager.hpp"
+#include "barricade/world/plan_manager.hpp"
 #include "barricade/world/random_service.hpp"
 
 #include <cstdint>
@@ -140,6 +144,18 @@ public:
   /// and docs/systems/objectives.md).
   ObjectiveManager &objectives() noexcept;
   const ObjectiveManager &objectives() const noexcept;
+
+  /// \brief The world's plan management (SIM-026).
+  ///
+  /// The planner's product (SIM-025) managed over time: engagement, the
+  /// current action index, interruption/resumption/completion/failure and
+  /// replanning, with the persistence differential that keeps a failed
+  /// plan distinct from an abandoned objective. Storage and rules only —
+  /// execution (SIM-027) and the decision-loop composition (SIM-028) are
+  /// deliberately not (see plan_manager.hpp and
+  /// docs/systems/planning.md).
+  PlanManager &plans() noexcept;
+  const PlanManager &plans() const noexcept;
 
   /// \brief The world's generated-but-uncommitted candidate pool (SIM-020).
   ///
@@ -222,6 +238,8 @@ private:
                 ///< vocabulary + \c ActionId issuance.
   ObjectiveManager
       objectives_; ///< Per-agent objective holdings + id issuance (SIM-019).
+  PlanManager
+      plans_; ///< Per-agent plan management + lifecycle (SIM-026).
   ObjectiveCandidatePool
       candidatePool_; ///< Generated-but-uncommitted candidates (SIM-020).
   Environment environment_; ///< Runtime environment; compiled from blueprint_.

@@ -17,11 +17,11 @@ PlanningContext&)` in `include/barricade/world/goap_planner.hpp` /
 `src/world/goap_planner.cpp` — a **pure function of its context**: no world
 writes, no events, no scheduler interaction. The product is `Plan`, inert
 data that plan management (SIM-026) tracks over time and the executor
-(SIM-027) runs. The *plan* term itself is deliberately not in CONTEXT.md
-yet: the triad's vocabulary lands with the behaviour it names, so it gets
-its entry when SIM-026 manages a plan over time (SIM-024 §4.1's recorded
-sequencing). Grounding, lens and planning-context are implementation
-vocabulary of this layer and live here.
+(SIM-027) runs. The *plan* term now has its CONTEXT.md entry (the
+**Planning** section): the triad's vocabulary lands with the behaviour it
+names, and SIM-026 manages a plan over time (SIM-024 §4.1's recorded
+sequencing, closed). Grounding, lens and planning-context are
+implementation vocabulary of this layer and live here.
 
 The design rationale, decision record and verification plan are in
 [docs/proposals/sim-025-goap-planner.md](../proposals/sim-025-goap-planner.md);
@@ -288,15 +288,128 @@ plans.
   `ObjectiveType`/`ObjectiveTarget` (values) and never touches an
   `ObjectiveManager`; the mapping is over the type, not the holder.
 
+## Plan management (SIM-026)
+
+The planner's product is inert; *managing* it over time is SIM-026.
+`PlanManager` (`include/barricade/world/plan_manager.hpp`,
+`src/world/plan_manager.cpp`) is a value-held `WorldState` manager (the
+`ObjectiveManager` pattern): it stores each objective's plan as a
+`ManagedPlan` — the inert `Plan` plus the step pursued next and a
+lifecycle state — and exposes the lifecycle operations plus a validity
+query. It is storage and rules only: it does not execute steps (SIM-027)
+and does not decide when to replan (the decision loop, SIM-028). The
+design record is
+[docs/proposals/sim-026-plan-management.md](../proposals/sim-026-plan-management.md);
+the `[plan-manager]` suite (`tests/test_plan_manager.cpp`) pins every
+claim below behaviourally.
+
+### The lifecycle
+
+A managed plan rests in one of four states (`PlanState`): `kEngaged`
+(pursued; `currentStep` is the step pursued next), `kInterrupted` (set
+aside — the plan and its index survive intact), `kCompleted` (every step
+consumed, or an empty plan at engage) and `kFailed` (execution or the
+planner reported failure). The transitions, each published as an event
+and each guarding the operations that may follow (the authoritative table
+is plan_manager.hpp's file header):
+
+| Operation | From | To | Records |
+|---|---|---|---|
+| `engage` | — | `kEngaged` | `PlanEngaged` |
+| `engage` (replace) | engaged / interrupted / failed | `kEngaged` | `PlanReplanned` + `PlanEngaged` |
+| `advanceStep` | engaged | engaged, or `kCompleted` on the last step | `PlanCompleted` when it completes |
+| `completePlan` | engaged | `kCompleted` | `PlanCompleted` |
+| `interruptPlan` | engaged | `kInterrupted` | `PlanInterrupted` |
+| `resumePlan` | interrupted | `kEngaged` | `PlanResumed` |
+| `failPlan` | engaged / interrupted | `kFailed` | `PlanFailed` |
+| `replan` | any state but completed | `kEngaged` | `PlanReplanned` + `PlanEngaged` |
+| `discardPlan` | any | (erased) | — (the objective's event is the record) |
+
+Two invariants anchor the design. **Interruption never discards the
+objective** (AC2): `interruptPlan` / `resumePlan` touch only the managed
+plan — the objective is untouched, still held, still active, and the
+resumed plan keeps its preserved index. **A completed plan absorbs** (the
+terminal rule, SIM-018's): every operation from `kCompleted` is a silent
+`kWrongState` — no state change, no event. Rejections everywhere change
+nothing and publish nothing, and the check orders are fixed (first failure
+wins), so a rejected operation is indistinguishable from one never
+attempted.
+
+### Validity: two lenses
+
+`checkPlanValidity(world, agent, managedPlan)` is a const query — it
+changes nothing and publishes nothing. It answers two questions in order:
+
+1. **The world lens** — is the objective still valid, and still held by
+   this agent? The objective layer's own identification
+   (`checkObjectiveValidity`) plus the holding check; an invalid or
+   unheld objective fails closed to `kObjectiveInvalid`. Identification
+   only — it ends nothing (SIM-018's identify/terminate separation).
+2. **The knowledge lens** — do the plan's assumptions still hold *in the
+   agent's belief*? Each `Assumption` (an entity believed to be in a room,
+   or a room believed known) is checked against the agent's
+   `KnowledgeBase` — the only route, so plan principle 5 (the agent
+   knowledge, not omniscience) holds in reverse. The first stale
+   assumption wins (`kStaleAssumption`, with its index).
+
+Staleness is a *replan signal*, never a failure and never an objective
+invalidation: "target movement never invalidates — replanning, not
+invalidation" (objectives.md), made operational. A stale plan stays
+engaged until the caller replans it; a forgotten entity is staleness too
+(the knowledge prune removes the belief, and the assumption goes stale
+with it).
+
+### The persistence differential
+
+A failed plan is not an abandoned objective. `failPlan` records the plan
+fact (`PlanFailed`) and then consults the objective's persistence policy —
+the bridge between the plan layer and the objective lifecycle exists
+exactly once:
+
+- **`kPersistent`** — the objective is untouched. The plan sits `kFailed`,
+  reconsiderable by `replan` ("invalid plans are reconsidered", AC3).
+- **`kTransient`** — the plan failure ends the objective through the
+  objective layer's own terminal path (`abandonObjective` with the
+  reserved `ObjectiveAbandonReason::kPlanFailed`), and the plan entry goes
+  with the holding.
+
+`PlanFailed` is always published before any `ObjectiveAbandoned` it causes
+(cause before effect). Nothing else in the plan layer writes objective
+state.
+
+### The record channel
+
+Every transition rides the event bus ([event-system.md](event-system.md));
+reasons ride on the events and are stored nowhere else. Six payloads, each
+published only after the state it describes is populated: `PlanEngaged`,
+`PlanInterrupted` (with its `PlanInterruptReason`), `PlanResumed`,
+`PlanCompleted`, `PlanFailed` (with the `PlanFailureReason` and the
+planner's structured sub-reasons), and `PlanReplanned`. The manager never
+auto-discards and never self-replans: discarding is an explicit
+`discardPlan` (or the transient-failure bridge above), and replanning is
+the caller's decision — which is what keeps a valid plan from being
+discarded without meaningful reason (AC4).
+
+### Determinism
+
+The manager inherits the planner's determinism untouched: `replan`'s only
+planner interaction is `GOAPPlanner::plan`, pure and deterministic by
+SIM-025's guarantees. The manager adds no RNG, no clock reads and no
+unordered container to any decision path — ordered `std::map` storage
+keyed by typed ids, fixed check orders, a single world read per operation.
+Twin worlds run identical operation sequences to identical managed state
+and identical event streams (the `[plan-manager]` suite pins this).
+
 ## What is deliberately absent
 
 - **No execution** (SIM-027): no `MovementState` write, no door mutation,
   no lifecycle events. The planner's product is a value; preconditions are
   validated against authoritative state at action *start*, through the
   executor's own path.
-- **No plan management** (SIM-026): no validity tracking, interruption,
-  resumption or replanning loop — the planner is a pure function; SIM-026
-  decides *when* to call it again.
+- **No plan management** (SIM-026): the planner is a pure function and
+  stays one — validity tracking, interruption, resumption and replanning
+  live in `PlanManager` (the section above), which decides *when* to call
+  the planner again; the planner never calls itself.
 - **No decision-chain integration** (SIM-028): composing selection →
   planning → plan management into the turn is the end-to-end ticket.
 - **No diagnostic records** (SIM-029): the result carries structured reason

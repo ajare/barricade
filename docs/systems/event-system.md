@@ -114,7 +114,12 @@ specialisation; forgetting the trait fails to compile):
 
 `EntityCreated`, `EntityDestroyed`, `CharacterMoved` (from/to positions),
 `CharacterEnteredRoom`, `ActionStarted`, `ActionCompleted` (M2 payloads,
-declared from now on), `ThreatDetected`.
+declared from now on), `ThreatDetected`. The plan lifecycle payloads
+(SIM-026) join the catalog: `PlanEngaged`, `PlanInterrupted` (with its
+`PlanInterruptReason`), `PlanResumed`, `PlanCompleted`, `PlanFailed`
+(with its `PlanFailureReason` and the planner's structured sub-reasons)
+and `PlanReplanned` — each carrying `{objective, agent}`, the record
+channel for plan management ([planning.md](planning.md)).
 
 Payload ids are **data, not live tokens**: an `EntityDestroyed` payload's
 id no longer resolves in the registry. Handlers treat every field as a

@@ -38,7 +38,11 @@
 // include the vocabulary headers (the objective→goal mapping lives
 // planner-side, SIM-024 D8); **no vocabulary header includes the
 // planner** — `action.hpp` still cannot name an `ObjectiveType`, and cannot
-// name a planner.
+// name a planner. SIM-026 D1 extends the rule downward: the plan *value*
+// types (Plan, PlannedAction, Assumption, the reason codes) live in
+// `plan.hpp` — re-exported here, unchanged — so the event catalog and the
+// plan manager can consume the vocabulary without reaching the world
+// through this header.
 // ---------------------------------------------------------------------------
 
 #ifndef BARRICADE_WORLD_GOAP_PLANNER_HPP
@@ -49,6 +53,7 @@
 #include "barricade/world/door.hpp"
 #include "barricade/world/navigation.hpp"
 #include "barricade/world/objective.hpp"
+#include "barricade/world/plan.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <cstddef>
@@ -125,79 +130,14 @@ struct PlanningContext {
 /// kInvalidContext (the context itself is malformed — reason-coded).
 enum class PlanStatus { kSuccess, kNoPlan, kInvalidContext };
 
-/// \brief One plan step — SIM-024 §5.1's pre-committed shape: \c
-/// (ActionId, parameter binding), plus the refined step cost (proposal
-/// D8). The steps' costs sum to \c Plan::totalCost — one source of truth.
-struct PlannedAction {
-  ActionId action{};         ///< Registry id; resolves via \c get().
-  ActionParameter parameter; ///< The grounded binding.
-  float cost = 0.0f;         ///< Refined step cost: move steps carry the
-                             ///< navigation route cost, others the
-                             ///< registered estimate.
-};
-
-/// \brief What kind of knowledge dependency an \c Assumption records.
-enum class AssumptionKind {
-  kEntity, ///< A believed entity (and the room belief placed it in).
-  kRoom,   ///< A believed room — reserved for knowledge-room goals; no
-           ///< M2 mapping emits it yet (the follow plan's room rides
-           ///< along with its \c kEntity entry).
-};
-
-/// \brief A knowledge dependency the plan rests on (proposal D8): which
-/// known entities and believed rooms grounding consulted. A follow plan
-/// assumes the target is where belief put it — objectives.md's "replanning,
-/// not invalidation" is SIM-026's to act on, but the dependencies must be
-/// named to be acted on. Physical dependencies (door states) are *not*
-/// assumptions: they are world-lens constraints re-read at execution.
-struct Assumption {
-  AssumptionKind kind = AssumptionKind::kEntity;
-  EntityId entity{}; ///< \c kEntity: the believed entity.
-  RoomId room{};     ///< The believed room (both kinds).
-};
-
-/// \brief A planned sequence: the planner's product, inert data.
-struct Plan {
-  ObjectiveId objective{};             ///< Pass-through (D8).
-  std::vector<PlannedAction> steps;    ///< Execution order; empty = the
-                                       ///< goal was already satisfied.
-  float totalCost = 0.0f;              ///< Sum of the step costs.
-  std::vector<Assumption> assumptions; ///< Ordered, deduplicated.
-};
-
-/// \brief Why a meaningful context produced no plan — closed, structured
-/// keys for SIM-029's records (no free-form strings, SIM-024's note).
-///
-/// There is deliberately no "empty registry" reason: the registry only
-/// grows (SIM-024's store contract), so an empty one is unconstructable —
-/// the code would be noise the house rule rejects (proposal §7.2 records
-/// the amendment).
-enum class NoPlanReason {
-  kGoalUnsupported,    ///< The objective type has no goal mapping (e.g.
-                       ///< \c kAvoidArea — the vocabulary deferral,
-                       ///< proposal D5: named, not silent).
-  kGoalUnsatisfiable,  ///< The goal mapped, but no sequence reaches it
-                       ///< (e.g. a follow target never observed).
-  kNoRoute,            ///< The goal room is unreachable even allowing
-                       ///< every closed door to be opened (locked doors
-                       ///< and absent routes — navigation's policy).
-  kDepthLimit,         ///< A \c PlanningBounds cap was exceeded.
-};
-
-/// \brief Why a context is malformed — closed, structured keys (D7).
-enum class InvalidContextReason {
-  kUnknownAgent,      ///< The planner token is invalid, stale, or carries
-                      ///< no \c AgentState (not an agent).
-  kUnknownRoom,       ///< The target room is not a vertex of the navigation
-                      ///< graph (unknown ids — navigation's
-                      ///< \c kInvalidEndpoints analogue; an empty graph
-                      ///< answers unknown).
-  kTargetMismatch,    ///< The objective's type and target disagree (a
-                      ///< hand-built context; \c ObjectiveInstance creation
-                      ///< already validates the pairing, SIM-018).
-  kPointOutsideRooms, ///< A \c PointTarget lies in no room (strict-interior
-                      ///< semantics: walls belong to no room).
-};
+// ---------------------------------------------------------------------------
+// The plan value types live in plan.hpp (SIM-026 D1) — the planning
+// vocabulary (PlannedAction, Assumption, AssumptionKind, Plan,
+// NoPlanReason, InvalidContextReason) moved there verbatim so the event
+// catalog and the plan manager can reach them without re-entering
+// world_state.hpp through this header. They are re-exported by the
+// include above: every SIM-025 consumer compiles unchanged.
+// ---------------------------------------------------------------------------
 
 /// \brief Structured diagnostics: a closed reason code plus the
 /// applicable payloads. Meaningful iff the status is not \c kSuccess;

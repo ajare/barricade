@@ -46,6 +46,10 @@ const ObjectiveManager &WorldState::objectives() const noexcept {
   return objectives_;
 }
 
+PlanManager &WorldState::plans() noexcept { return plans_; }
+
+const PlanManager &WorldState::plans() const noexcept { return plans_; }
+
 ObjectiveCandidatePool &WorldState::candidatePool() noexcept {
   return candidatePool_;
 }

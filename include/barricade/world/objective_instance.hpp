@@ -54,13 +54,14 @@
 /// interruption cycle (suspend → resume) is never a hidden destruction
 /// path.
 ///
-/// \par Persistence is carried, not yet differential
+/// \par Persistence is carried here; the differential is applied upstream
 /// The definition's \c ObjectivePersistence rides along on every
-/// instance, read by nobody here: the differential semantics (a
-/// \c kTransient objective ending when its plan fails) need a
-/// plan-failure signal that exists only from SIM-026/027. What this
-/// layer fixes: suspension never ends an objective under either policy,
-/// and invalidity ends it under either policy.
+/// instance, read by nobody here. The differential semantics (a
+/// \c kTransient objective ending when its plan fails) landed with
+/// SIM-026: \c PlanManager::failPlan reads the policy and ends a
+/// transient objective through \c ObjectiveAbandonReason::kPlanFailed.
+/// What this layer fixes: suspension never ends an objective under
+/// either policy, and invalidity ends it under either policy.
 ///
 /// \par Scope boundaries
 /// No storage, no id minting, no manager, no per-tick update, no
@@ -146,16 +147,23 @@ enum class ObjectiveStartResult {
 
 /// \brief Why an objective was abandoned.
 ///
-/// Closed enum, appended to only — plan failure (SIM-026/027) appends
-/// its reason when that consumer lands. \c kSuperseded is SIM-019's
-/// replacement rule's value (SIM-018 D7's reservation, kept as promised).
-/// The reason rides on the \c ObjectiveAbandoned event and is stored
-/// nowhere else: the instance is live state, the event is the record
-/// channel, and a terminal instance is typically removed by its holder.
+/// Closed enum, appended to only — SIM-026 landed its reserved append
+/// (\c kPlanFailed, SIM-026 D9); SIM-027 may append further *inputs* to
+/// the same signal but not a second plan-failure value. \c kSuperseded is
+/// SIM-019's replacement rule's value (SIM-018 D7's reservation, kept as
+/// promised). The reason rides on the \c ObjectiveAbandoned event and is
+/// stored nowhere else: the instance is live state, the event is the
+/// record channel, and a terminal instance is typically removed by its
+/// holder.
 enum class ObjectiveAbandonReason {
   kExplicit,      ///< The holder ended it deliberately (cancellation).
   kTargetInvalid, ///< The validity query failed; the composed end path.
   kSuperseded,    ///< A replacement displaced it (SIM-019's rule).
+  kPlanFailed,    ///< Its plan failed under the persistence differential
+                  ///< (SIM-026 D9): the objective's definition is
+                  ///< \c kTransient, so a failed plan ends it. The plan-
+                  ///< layer cause (why the plan failed) rides the
+                  ///< \c PlanFailed event, published before this one.
 };
 
 // ---------------------------------------------------------------------------

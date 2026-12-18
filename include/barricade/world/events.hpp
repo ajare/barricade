@@ -43,6 +43,7 @@
 #include "barricade/world/objective_selection.hpp"
 #include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/plan.hpp"
 
 #include <variant>
 
@@ -184,10 +185,12 @@ struct ObjectiveCompleted {
 /// The one terminal event type for every non-achievement ending:
 /// explicit cancellation, invalidation (the composed
 /// checkObjectiveValidity → abandon path), replacement (SIM-019's
-/// appended \c kSuperseded) and — once SIM-026 appends its reason value
-/// — plan failure. Invalidation is deliberately **not** a separate
-/// event: it is not a transition, and what the world needs recorded is
-/// the ending.
+/// appended \c kSuperseded), and plan failure (SIM-026's appended
+/// \c kPlanFailed — the persistence differential of a \c kTransient
+/// objective whose plan failed; the \c PlanFailed event, published
+/// before this one, carries the plan-layer cause). Invalidation is
+/// deliberately **not** a separate event: it is not a transition, and
+/// what the world needs recorded is the ending.
 struct ObjectiveAbandoned {
   ObjectiveId objective;         ///< The objective that was abandoned.
   CharacterId owner;             ///< Whose objective it is.
@@ -218,6 +221,101 @@ struct ObjectiveSelected {
                             ///< (objective_selection.hpp).
 };
 
+/// \brief A plan was engaged for an objective (SIM-026).
+///
+/// Published by \c PlanManager::engage after the managed plan is stored,
+/// so a delivered event always describes a made plan — the plan-layer
+/// counterpart of \c ObjectiveStarted. A replacement engagement publishes
+/// \c PlanReplanned (the discarded plan's record) **before** this one; an
+/// empty plan's engagement is followed by \c PlanCompleted (SIM-026 D10).
+/// The \c objective/\c agent pair routes handlers per-agent without a
+/// lookup (the \c ActionStarted shape).
+struct PlanEngaged {
+  ObjectiveId objective; ///< The objective the plan was planned for.
+  CharacterId agent;     ///< Whose plan it is (the objective's owner).
+};
+
+/// \brief A plan was interrupted (SIM-026).
+///
+/// The plan and its current action index are preserved intact —
+/// interruption sets the plan aside, it does not diminish it — and the
+/// objective is **untouched**: no operation other than the persistence
+/// differential at plan failure bridges plan state to objective status
+/// (SIM-026 D9). The reason rides the event and is stored nowhere else.
+struct PlanInterrupted {
+  ObjectiveId objective;       ///< The objective whose plan was interrupted.
+  CharacterId agent;           ///< Whose plan it is.
+  PlanInterruptReason reason;  ///< Why (plan.hpp).
+};
+
+/// \brief An interrupted plan was resumed (SIM-026).
+///
+/// The mirror of \c PlanInterrupted; \c currentStep is **not** reset —
+/// resumption continues the sequence where it stopped. Mechanical per
+/// SIM-018's composed posture: resumption never re-checks validity, and
+/// the caller composes \c checkPlanValidity around its own resume policy.
+struct PlanResumed {
+  ObjectiveId objective; ///< The objective whose plan was resumed.
+  CharacterId agent;     ///< Whose plan it is.
+};
+
+/// \brief A plan was completed (SIM-026).
+///
+/// Two doors, one record: the explicit completion report (\c
+/// PlanManager::completePlan — the executor's judgement, SIM-018's rule
+/// honoured) and the sequence's own end (\c advanceStep consuming the
+/// last step). An empty plan's engagement completes at once (SIM-026
+/// D10). Plan completion is a **plan fact**: reporting the *objective's*
+/// completion (\c ObjectiveCompleted) is the caller's composed report,
+/// never automatic.
+struct PlanCompleted {
+  ObjectiveId objective; ///< The objective whose plan completed.
+  CharacterId agent;     ///< Whose plan it is.
+};
+
+/// \brief A plan failed (SIM-026).
+///
+/// The plan-failure signal (SIM-026 D9): published when \c failPlan moves
+/// the plan to \c kFailed — directly (the executor's \c
+/// PlanFailureReason::kExecutionFailed) or replan-mapped (the planner's
+/// no-plan / invalid-context results, with the planner's sub-reason
+/// riding the payload — SIM-025's structured-diagnostics posture, no
+/// string parsing). The sub-reason fields are meaningful per
+/// \c PlanFailureReason: \c noPlan iff \c kPlannerNoPlan, \c invalid
+/// iff \c kPlannerInvalidContext; \c kExecutionFailed carries neither
+/// (SIM-027's own diagnostics are its records).
+///
+/// The persistence differential follows this event: a \c kTransient
+/// objective is then abandoned (\c ObjectiveAbandoned with \c
+/// kPlanFailed, published **after** this one — cause before effect)
+/// and its plan discarded; a \c kPersistent objective is untouched and
+/// the plan sits failed, reconsiderable by replanning. A failed plan has
+/// not abandoned anything by itself.
+struct PlanFailed {
+  ObjectiveId objective;           ///< The objective whose plan failed.
+  CharacterId agent;               ///< Whose plan it is.
+  PlanFailureReason reason;        ///< Why (plan.hpp).
+  NoPlanReason noPlan;             ///< Planner's reason, meaningful iff
+                                   ///< \c kPlannerNoPlan (plan.hpp).
+  InvalidContextReason invalidContext; ///< Planner's reason, meaningful
+                                       ///< iff \c kPlannerInvalidContext.
+};
+
+/// \brief A plan was replaced by a fresh one for the same objective
+/// (SIM-026).
+///
+/// Records the discard half of every replacement — published **before**
+/// the \c PlanEngaged of the fresh plan, whether the replacement came
+/// from \c PlanManager::replan or from a bare \c engage over an existing
+/// plan, so no replacement goes unrecorded (SIM-026 D8: every discard is
+/// a decision, and decisions are recorded). The discarded plan's state
+/// and index are gone with it; its history lives in the event stream
+/// around this record.
+struct PlanReplanned {
+  ObjectiveId objective; ///< The objective whose plan was replaced.
+  CharacterId agent;     ///< Whose plan it is.
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -244,6 +342,12 @@ template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveResumed> = tru
 template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveCompleted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveAbandoned> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ObjectiveSelected> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PlanEngaged> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PlanInterrupted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PlanResumed> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PlanCompleted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PlanFailed> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PlanReplanned> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -257,6 +361,8 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               OrderRejected, ObjectiveStarted,
                               ObjectiveSuspended, ObjectiveResumed,
                               ObjectiveCompleted, ObjectiveAbandoned,
-                              ObjectiveSelected>;
+                              ObjectiveSelected, PlanEngaged,
+                              PlanInterrupted, PlanResumed, PlanCompleted,
+                              PlanFailed, PlanReplanned>;
 
 } // namespace barricade

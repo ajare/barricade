@@ -139,9 +139,10 @@ these fields).
 
 Neither enum carries a `kCount` sentinel: sentinels exist to make indexed
 side tables compile-checked, and one without a table is noise. SIM-018
-records the source on instances (below) and refined neither value: the
-*differential* persistence semantics need a plan-failure signal that
-exists only from SIM-026/027.
+records the source on instances (below) and refined neither value. The
+*differential* persistence semantics — a `kTransient` objective ending when
+its *plan* fails — landed with SIM-026's plan-failure signal
+(`ObjectiveAbandonReason::kPlanFailed` and `PlanManager::failPlan`).
 
 ## Instances and lifecycle
 
@@ -268,8 +269,10 @@ by nobody here. What SIM-018 fixes: **suspension never ends an
 objective under either policy**, and **invalidity ends it under either
 policy** (via the composed path above). The differential semantics — a
 `kTransient` objective ending when its *plan* fails, a `kPersistent` one
-surviving replanning — arrive with SIM-026/027, where the
-plan-failure signal exists.
+surviving replanning — landed with SIM-026: `PlanManager::failPlan` reads
+the policy and ends a `kTransient` objective through the `kPlanFailed`
+abandon reason (planning.md, *Plan management → The persistence
+differential*).
 
 ### Events
 
@@ -280,10 +283,10 @@ three-place change: payload + trait + `AnyEvent`):
 `{objective, owner}` (the `ActionStarted{action, actor}` shape, so
 handlers route per-agent without a lookup), and the abandoned one
 carrying its closed `ObjectiveAbandonReason` (`kExplicit`,
-`kTargetInvalid`, and `kSuperseded` — appended by SIM-019's replacement
-rule, the value SIM-018's D7 reserved; plan failure appends its own when
-SIM-026/027 land). The reason rides on the event and is stored nowhere
-else: the instance is live state, the event is the record channel.
+`kTargetInvalid`, `kSuperseded` — appended by SIM-019's replacement rule,
+the value SIM-018's D7 reserved — and `kPlanFailed`, appended by SIM-026's
+plan-failure differential). The reason rides on the event and is stored
+nowhere else: the instance is live state, the event is the record channel.
 Invalidation is deliberately **not** a separate event — it is not a
 transition, and what the world needs recorded is the ending. The
 `ObjectiveId` in a payload is data: the manager mints ids (below), but no
@@ -924,8 +927,9 @@ first-consumer rule). The validity **sweep** still exists (SIM-021) as a
 callable composition path, and **scoring** (SIM-022) as callable free
 functions over the set. Also absent: attribute modifiers (SIM-030/031/037),
 threat-aware risk (SIM-040/041), distance-based effort, progress-aware
-scoring, plan or action types (SIM-024 onward) and differential
-persistence semantics (SIM-026/027). The manager stores and rules;
+scoring, plan or action types (SIM-024 onward). Differential persistence
+semantics no longer are — SIM-026's `PlanManager` reads the policy on a
+plan failure — but still not *here*: the manager stores and rules;
 scoring weighs; selection decides *what an agent pursues* and records
 why — the pipeline's job as a whole, and the separations are structural
 (the candidates header cannot name a scoring type; scoring takes no
