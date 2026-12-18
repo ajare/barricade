@@ -29,14 +29,18 @@
 ///
 /// \par Queued resolution (the ticket's decision point)
 /// Resolution is **queued only**; there is no immediate-dispatch mode.
-/// \c publish() never runs a handler — it enqueues. Delivery happens
-/// exclusively in phase 5 of a simulation step (the resolution point
-/// SIM-004 reserved), draining the queue. Consequences:
+/// \c publish() never runs a handler — it enqueues. Delivery happens at a
+/// resolution point that drains the queue: \c resolve() runs in **phase 5**
+/// of a simulation step (the resolution point SIM-004 reserved), and
+/// \c resolveType<T> delivers just the \c T subset and may run mid-phase
+/// (the simulation's belief installation does — \c resolveObservations,
+/// between perception and generation; knowledge.hpp). Consequences:
 /// - Events published during phases 1–4 of a step (by tasks or systems)
 ///   are resolved in **phase 5 of the same step** — queued until the phase
-///   boundary, then delivered with \c world.now() already advanced.
+///   boundary, then delivered with \c world.now() already advanced — unless
+///   a mid-phase \c resolveType<T> claims their type first.
 /// - Events published **during** resolution (by handlers) wait for the
-///   **next** step's phase 5.
+///   **next** resolution point.
 ///
 /// \par Ordering rules (explicit and deterministic)
 /// - Events are delivered in **publication order**: the queue is a single
@@ -60,8 +64,10 @@
 /// 2. \c resolve() drains once per step — events published during the
 ///    drain land in the fresh queue and are delivered next step, so a
 ///    self-republishing handler produces exactly one delivery per step:
-///    a steady drip, never a cascade. This extends SIM-004's anti-cascade
-///    rule to events.
+///    a steady drip, never a cascade. \c resolveType<T> follows the same
+///    discipline for its subset (a \c T published mid-drain waits for the
+///    next resolution point). This extends SIM-004's anti-cascade rule to
+///    events.
 ///
 /// \par Drain-time mutation
 /// Both the queue and the subscriber list are **snapshotted** at the start
@@ -146,6 +152,24 @@ public:
   /// Not reentrant.
   void resolve(WorldState &world);
 
+  /// \brief Resolve **only** the queued events of type \c T, in publication
+  /// order; every other queued event stays queued for the next resolution.
+  ///
+  /// The subset half of \c resolve(): it delivers exactly the \c T events
+  /// published so far and leaves the rest of the queue untouched. Same
+  /// detachment, subscriber snapshot and recursion-guard discipline as
+  /// \c resolve — anything a handler publishes during this drain lands in
+  /// the fresh queue for the next resolution point, never this one. Used to
+  /// deliver one event class mid-phase (the simulation's belief
+  /// installation resolves \c ObservationMade between perception and
+  /// generation, knowledge.hpp's \c resolveObservations) without moving the
+  /// other classes' delivery off phase 5.
+  ///
+  /// \tparam T Must be one of the \c AnyEvent alternatives
+  /// (\c kIsAnyEventAlternative).
+  template <typename T>
+  void resolveType(WorldState &world);
+
   /// \brief Number of events currently queued (published, not yet
   /// resolved). Inspection/test aid; also how "was anything pending" is
   /// observable.
@@ -203,6 +227,52 @@ void EventBus::publish(T event) {
   // The AnyEvent is constructed here — the single construction site for
   // queued events. Append-only keeps queue order == publication order.
   queue_.push_back(Queued{AnyEvent{std::move(event)}});
+}
+
+template <typename T>
+void EventBus::resolveType(WorldState &world) {
+  static_assert(kIsAnyEventAlternative<T>,
+                "EventBus::resolveType: T is not an AnyEvent alternative — "
+                "add the type to events.hpp first");
+  if (queue_.empty()) {
+    return; // No-op: nothing was published since the last resolution.
+  }
+
+  // Detach the queue (same discipline as resolve()): events published by
+  // handlers during the drain land in the fresh queue_ and are delivered at
+  // the next resolution point, never invalidating the iteration in hand.
+  std::vector<Queued> batch;
+  batch.swap(queue_);
+
+  // Snapshot the subscriber list (same as resolve()): subscribing from
+  // inside a handler takes effect on the next resolution, not mid-drain.
+  const std::vector<Subscriber> handlers = subscribers_;
+
+  // Deliver the T events in publication order; keep everything else. The
+  // self-filtering wrappers would no-op for a non-T subscriber anyway, but
+  // only T events are offered, so the drain is exactly the T subset.
+  std::vector<Queued> keep;
+  for (Queued &entry : batch) {
+    if (std::holds_alternative<T>(entry.event)) {
+      for (const Subscriber &sub : handlers) {
+        sub.call(entry.event, world); // May publish -> lands in fresh queue_.
+      }
+    } else {
+      keep.push_back(std::move(entry));
+    }
+  }
+
+  // Rebuild the live queue: the kept events (published before this drain)
+  // first, then anything published during it — publication order overall.
+  std::vector<Queued> published;
+  published.swap(queue_);
+  queue_.reserve(keep.size() + published.size());
+  for (Queued &entry : keep) {
+    queue_.push_back(std::move(entry));
+  }
+  for (Queued &entry : published) {
+    queue_.push_back(std::move(entry));
+  }
 }
 
 } // namespace barricade

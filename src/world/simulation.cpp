@@ -39,26 +39,36 @@ void installSimulationSystems(Scheduler &scheduler) {
   // 3. Perception third: read-only over the final world state;
   //    publishes ObservationMade events (enqueues only — SIM-005).
   scheduler.addSystem(updatePerception);
-  // 4. Knowledge prune fourth: time-driven housekeeping over beliefs
-  //    installed by previous turns' resolutions. Belief *installation*
-  //    is not registered here — it is installKnowledge's bus handler,
-  //    delivered in phase 5 (event resolution), after every perception
-  //    run of the turn has finished: no agent's beliefs can feed
-  //    another agent's perception within a turn (fairness point 3).
+  // 4. Belief installation fourth: resolve this turn's ObservationMade
+  //    events now (event_bus.hpp's resolveType — observations only), so
+  //    installKnowledge's handler installs them as belief before generation
+  //    and the decision loop read them. The one-turn belief lag is gone:
+  //    generation acts on the turn's own perceptions. Belief still exists
+  //    only after every perception run of the turn finished (perception
+  //    publishes, this resolves), so beliefs still cannot feed another
+  //    agent's perception within a turn (fairness point 3). The other event
+  //    classes stay queued for phase 5 — the action stamps and plan
+  //    discards keep their delivery timing.
+  scheduler.addSystem(resolveObservations);
+  // 5. Knowledge prune fifth: time-driven housekeeping over beliefs — the
+  //    ones resolveObservations installed earlier this turn plus previous
+  //    turns'. Pruning fully-stale entries is independent of installation;
+  //    it runs after it so a just-installed (fresh) entry is never pruned
+  //    in the same turn it arrived.
   scheduler.addSystem(updateKnowledge);
-  // 5. Generation fifth (SIM-020): the first producer — self-generated
+  // 6. Generation sixth (SIM-020): the first producer — self-generated
   //    objectives. Reads each agent's own state, own fresh beliefs and own
   //    holdings only; writes only to the generating agent's set and the
   //    world's candidate pool; ascending token order. Runs after the belief
-  //    prune, so it acts on last turn's resolution (the documented
-  //    one-turn belief lag); its commits' ObjectiveStarted events deliver
-  //    in phase 5, like every other event.
+  //    prune and after resolveObservations, so it acts on **this turn's**
+  //    resolution (the one-turn belief lag is gone); its commits'
+  //    ObjectiveStarted events deliver in phase 5, like every other event.
   // The per-agent entry point (the editor's Generate button) shares the
   // name as an overload; a bare function name is ambiguous between the
   // two, so the registration names the world-wide form explicitly.
   scheduler.addSystem(
       [](WorldState &world) { generatePersonalObjectives(world); });
-  // 6. Decision loop sixth (SIM-028): the integration — the per-agent unit
+  // 7. Decision loop seventh (SIM-028): the integration — the per-agent unit
   //    of work (selection + reconciliation) that connects the whole M2
   //    decision pipeline. It runs last in phase 4 so it reads the turn's
   //    finalized facts (positions, door states and movement outcomes after

@@ -35,8 +35,49 @@ Phase 1 is deliberately empty: the ticket required the phases to be
 *defined*, and defining them as ordered, documented slots is the
 deliverable. Snapshot machinery would be speculative until SIM-065 lands.
 Phase 5 was filled by SIM-005 (event system). Phase 4's simulation
-content — the canonical system order (movement → perception → knowledge)
-— was defined by SIM-016: see [turn-resolution.md](turn-resolution.md).
+content — the canonical system order — was defined by SIM-016 and has
+grown since: see [turn-resolution.md](turn-resolution.md).
+
+## Stepping a turn phase by phase (`StepCursor`)
+
+`step()` runs all five phases in one call. For a caller that needs to
+*observe* — or *drive* — the lifecycle one phase at a time, the scheduler
+also exposes `beginStep()`, which returns a `StepCursor`: a forward-only
+handle on the same five phases. `step()` is itself `beginStep()` plus
+`runNext` until the cursor is done, so the two can never drift.
+
+- `StepPhase` names the phases (the five above, plus a `kCount` sentinel).
+- `cursor.runNext(world)` advances exactly one **substep**: phases 1, 2 and
+  3 are one substep each; phase 4 is one substep **per registered system**;
+  phase 5 is one substep. A fully driven cursor is bit-identical to `step()`.
+- `cursor.nextPhase()` and `cursor.nextSystemIndex()` report what the next
+  substep will run; `cursor.systemCount()` is the phase-4 width, captured at
+  `beginStep()` — a system added mid-step starts on the *next* step, the
+  same anti-cascade rule `step()` follows. (`Scheduler::systemCount()`
+  reports the current registration count.)
+- The cursor **never rewinds**: a substep that has run cannot be re-run, and
+  a spent cursor (every substep done, or a phase-2 failure) answers
+  `kFailure` from `runNext`.
+- A phase-2 failure (time advancement) spends the cursor — no later phase
+  runs, mirroring `step()`'s abort rule.
+
+The cursor borrows the scheduler it came from (draining phase 3 mutates the
+due-task queue), so it must not outlive it. The blueprint editor's Turn
+panel drives a turn through a cursor — see
+[blueprint-editor.md](blueprint-editor.md).
+
+## Inspecting the due batch (`dueTasks`)
+
+`Scheduler::dueTasks(now)` is a read-only peek at what the next phase 3
+would run: the scheduled tasks whose due time is `<= now`, in run order
+(due time, then insertion order), as `ScheduledTaskInfo{when, index}`. It
+mirrors `runScheduledWork`'s due condition and order exactly, but never
+drains the queue — the tasks still run at the next phase 3. The scheduler
+owns no clock, so the caller supplies `now` (typically the world's `now()`).
+The shipped simulation never schedules tasks (the queue is an extension
+point, like phase 1), so the batch is empty in practice; the blueprint
+editor's Turn panel uses it to show phase 3's contents — see
+[blueprint-editor.md](blueprint-editor.md).
 
 ## Ordering rules
 

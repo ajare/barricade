@@ -172,6 +172,21 @@ struct AppState {
   bool hasProbeCommit = false;
   SelectionCommitResult probeCommit = SelectionCommitResult::kFailed;
 
+  // --- Turn view (phase-by-phase turn stepping) ----------------------------
+  // The Turn panel walks the session's scheduler turn one phase — or, inside
+  // phase 4, one system — at a time. The walk itself lives in the session
+  // (SimSession's turn cursor); the only UI state here is whether the
+  // expandable phase-3 (scheduled work) and phase-4 (system update) rows are
+  // open. Never serialised.
+
+  /// Whether the Turn panel's phase-4 (system update) row is expanded to
+  /// show its systems individually.
+  bool turnPhase4Expanded = false;
+
+  /// Whether the Turn panel's phase-3 (scheduled work) row is expanded to
+  /// show its due scheduled tasks.
+  bool turnScheduledExpanded = false;
+
   // --- Path tool (test-only path visualisation) ---------------------------
   // A path is generated against the compiled environment and drawn only in
   // the Runtime view (doors on the route); rooms are never highlighted and

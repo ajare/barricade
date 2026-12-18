@@ -211,6 +211,25 @@ struct KnowledgeBase {
 /// records what the channel delivered; delivered twice is recorded twice).
 void installKnowledge(WorldState &world);
 
+/// \brief The per-turn belief-installation system: deliver this turn's
+/// \c ObservationMade events so \c installKnowledge's handler turns them
+/// into belief **before** generation and the decision loop read them.
+///
+/// A \c SimTask (\c void(WorldState&)) registered between perception and
+/// the knowledge prune (SIM-016's canonical order). It resolves **only**
+/// \c ObservationMade (event_bus.hpp's \c resolveType): the other event
+/// classes — the action executor's stamps, the decision loop's discards —
+/// stay queued for phase 5, so their delivery timing is unchanged. Belief
+/// still exists only after every perception run of the turn has finished
+/// (perception publishes, then this resolves), so beliefs still cannot feed
+/// perception within a turn (the fairness argument, point 3). The former
+/// one-turn belief lag is gone: generation and the decision loop now act on
+/// the turn's own perceptions.
+///
+/// Fail-safe and idempotent: resolving an empty queue is a no-op, and a
+/// duplicate delivery is absorbed by the belief upsert's monotonicity guard.
+void resolveObservations(WorldState &world);
+
 /// \brief The per-step knowledge system: prune fully-stale belief entries.
 ///
 /// A \c SimTask (\c void(WorldState&)) the caller registers with the

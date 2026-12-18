@@ -16,7 +16,7 @@ types (CONTEXT.md, *Decision loop*).
 
 Two free functions, no components, no state of their own:
 
-- **`runDecisionLoop(WorldState&)`** — the **sixth canonical system**
+- **`runDecisionLoop(WorldState&)`** — the **seventh canonical system**
   ([turn-resolution.md](turn-resolution.md)'s order): the per-turn walk
   over live characters, in ascending token order (the SIM-012 rule,
   explicit sort), running each agent's unit of work.
@@ -170,9 +170,10 @@ either — the store records what the event stream recorded, no more
 
 ## Placement and the turn
 
-The phase is **sixth in phase 4**, after generation
+The phase is **seventh in phase 4**, after generation
 (`updateMovement` → `updateActions` → `updatePerception` →
-`updateKnowledge` → `generatePersonalObjectives` → `runDecisionLoop`).
+`resolveObservations` → `updateKnowledge` → `generatePersonalObjectives` →
+`runDecisionLoop`).
 Three reasons decide it (SIM-028 D1): *freshness* — the phase reads the
 turn's **finalized** facts (positions, door states and movement outcomes
 after `updateMovement` and `updateActions` have run); *flow* — generation's
@@ -183,9 +184,11 @@ fairness argument extends unchanged. The cost, and the model's documented
 rhythm: a plan engaged this turn starts its first step **next turn** —
 one-turn-lagged execution.
 
-The belief lag (decisions read knowledge at most one turn old — phase-5
-installation) is **accepted** (D2): "arguably realistic" (SIM-016 §5.1's
-option A); no scheduler change.
+The belief lag is **gone**: `resolveObservations` (system 4) installs this
+turn's observations as belief before generation and the decision loop run,
+so decisions read the turn's own resolution rather than knowledge one turn
+old. The one-turn engage→execute lag above (D1) is untouched — it is the
+model's documented rhythm, not a staleness artifact.
 
 ## The setup recipe
 
@@ -198,7 +201,7 @@ installKnowledge(world);             // once per world, before first resolve
 installActionExecutor(world);        // movement-outcome stamps (SIM-027)
 installDecisionLoop(world);          // objective-end -> discardPlan (SIM-028)
 Scheduler scheduler;
-installSimulationSystems(scheduler); // the six canonical systems
+installSimulationSystems(scheduler); // the seven canonical systems
 scheduler.step(world);               // the canonical turn
 ```
 

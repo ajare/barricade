@@ -6,8 +6,9 @@ validating what `Environment::compile()` produces. The viewport has two
 views: a **Definition** view for authoring (rooms, doors, vertices) and a
 **Runtime** view for inspecting the compiled geometry (walls, door
 statuses). A **simulation view** places transient agents into the compiled
-blueprint, orders them around the map, and steps canonical turns (movement →
-perception → knowledge) to watch the simulation run. The design rationale
+blueprint, orders them around the map, and steps canonical turns to watch the
+simulation run — whole, or **phase by phase** through the scheduler's
+lifecycle (the **Turn** view below). The design rationale
 lives in `docs/proposals/blueprint-editor.md`,
 `docs/proposals/blueprint-editor-observations.md` and
 `docs/proposals/blueprint-editor-turns-and-orders.md`; this doc describes
@@ -342,6 +343,13 @@ adopted via `installSimulationSystems`); the panel stays a read-only view
 of what the pipeline decided, and the editor itself never issues or
 overrides a decision.
 
+The panel is gated on the turn walk: it stays hidden until the walk reaches
+phase 4's **Objectives** system (`generatePersonalObjectives`). Before that
+`resolveObservations` has not run, so no agent holds a fresh belief and the
+pipeline could only ever come back empty; the gate keeps the probe out of
+the way until it can do something. Starting a new turn's walk hides it again
+until that walk reaches Objectives in turn.
+
 - **Objectives** — the agent's live holdings (the `ObjectiveSet`): per entry,
   slot, type, id, priority, status, source and target, queried per frame
   through the session's `holdings` (the pointer is valid only until holdings
@@ -396,6 +404,47 @@ are compile-bound (dropped by the next Apply & compile, the path result's
 discipline); room/agent picks reset wherever indices shift (load, new, room
 removal). Actions gate on a clean compile like everything else.
 
+### Turn view (phase-by-phase turn mechanics)
+
+The dockable **Turn** panel (tabbed with Perception and Decision) exposes the
+scheduler's turn lifecycle one phase at a time — the editor's window into
+*how a turn actually runs*, not just its result. It mirrors the Decision
+pipeline's table: five phase rows (snapshot preparation, time advancement,
+scheduled work, system update, event resolution), each with a **Run** button.
+
+- **Run a phase** — clicking a phase runs the turn *up to* that phase: the
+  next phase steps it alone, a later phase fast-forwards through everything
+  in between (phase 4 runs all of its systems). This is
+  `SimSession::runUntilPhase`, over the same `Scheduler::StepCursor` that
+  `step()` itself runs — so a fully walked turn is bit-identical to a stepped
+  one.
+- **No rewind** — a phase that has already run cannot be re-run: its button
+  is disabled and the session's walk refuses to go backwards. The walk only
+  ever moves forward; once a turn is complete, the next click begins the
+  *next* turn.
+- **Expandable scheduled work** — phase 3 carries a `[+]` toggle that expands
+  to its due scheduled tasks (via `SimSession::dueScheduledTasks`, a read-only
+  peek at `Scheduler::dueTasks`). The shipped simulation never schedules
+  one-shot tasks (the queue is an extension point), so this usually reads
+  "none scheduled". Unlike systems, tasks run as one batch in phase 3, so
+  there are no per-task Run buttons — phase 3's Run button executes the whole
+  due batch.
+- **Expandable system update** — phase 4 carries a `[+]` toggle that expands
+  its seven systems (`updateMovement`, `updateActions`, `updatePerception`,
+  `resolveObservations`, `updateKnowledge`, `generatePersonalObjectives`,
+  `runDecisionLoop` — the `installSimulationSystems` registration order), each individually runnable
+  via `SimSession::runSystemThrough`. A system that has run is disabled like
+  a past phase.
+- **Gating** — the panel reads its state from the session (`walkPhase`,
+  `walkActive`, `walkComplete`, `walkSystemCount`, `walkSystemsDone`) and,
+  like the rest of the simulation view, gates on a clean compile
+  (`compiled && !bufferDirty`).
+
+The toolbar's **Step turn** and the Turn panel share one walk: Step turn is
+`runUntilPhase(5)`, so it *completes an in-progress turn* rather than putting
+a second driver on the same world. The turn counter counts turns *started*,
+so completing a partially walked turn never double-counts it.
+
 ## Usage
 
 ```
@@ -410,13 +459,15 @@ filename is an error, not a silent fallthrough.
 
 ### Panels
 
-One window, six dockable panels (drag/float freely; the layout is applied
+One window, seven dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
 **Perception** (agent list + orders + observation and turn logs +
 knowledge), **Decision** (wants + the decision probe + planner + action
-vocabulary; tabbed with Perception), **Status** (counts, dirty flags, last
-message).
+vocabulary; tabbed with Perception; hidden until the turn walk reaches the
+Objectives system), **Turn** (the scheduler's turn
+lifecycle, phase by phase; tabbed with Perception and Decision), **Status**
+(counts, dirty flags, last message).
 
 ### Menu bar
 
@@ -461,8 +512,9 @@ otherwise leave a vertex following the mouse with no button held.
 
 **Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
 **Place agent** (toggle the click-to-place tool) · **Step turn** (run one
-canonical turn: movement → perception → knowledge, resolved). Both
-observation actions are gated on a clean compile
+canonical turn — the scheduler's full lifecycle, resolved; it *completes an
+in-progress Turn-panel walk* rather than starting a second driver on the
+same world). Both observation actions are gated on a clean compile
 (`compiled && !bufferDirty`). (New / Open / Save live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
@@ -539,8 +591,11 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   library logic (proposal
   `blueprint-editor-turns-and-orders.md` §7): canonical turns advancing
   time while perception feeds belief, the spec-vs-live placement lifecycle
-  across recompiles, and the no-world guards. Links `editor_lib` only — no imgui, no
-  GL.
+  across recompiles, the no-world guards, and the **turn phase walk** — a
+  fully walked turn bit-identical to a stepped one, the canonical five-phase
+  order, per-system fast-forward inside phase 4, the no-rewind rule,
+  `stepTurn` completing an in-progress turn, and the no-world guards. Links
+  `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_fixtures.cpp` (tag `[editor]`) — each fixture in
   `tests/fixtures/blueprints/` loaded, rebuilt, compiled, and asserted
   against the invariants that matter: wall counts after merging, T-junction

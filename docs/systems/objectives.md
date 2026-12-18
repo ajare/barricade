@@ -491,7 +491,7 @@ other producer uses: commit when there's room, never overwrite.
 ### The rule table
 
 `generatePersonalObjectives(WorldState&)` is a phase-4 simulation system
-(canonical order #4, after the belief prune). Each turn it walks live
+(canonical order #6, after `resolveObservations` and the belief prune). Each turn it walks live
 characters in ascending token order and, for each, consults a
 constexpr table of **generation rules** — `kGenerationRules[]`, one row
 per `GenerationRuleId`. Each row is a complete decision: the definition
@@ -566,9 +566,10 @@ holdings (the dedup gate). It never reads another agent's beliefs, the
 authoritative truth about a target's current room, or anything the agent
 has not perceived. An entity that exists but was never observed
 generates nothing; a target that has since moved is still followed while
-the belief is fresh — belief beats truth, by design. The one-turn belief
-lag is inherited, not fixed here: perception installs in phase 5, after
-generation has run, so a turn acts on last turn's resolution.
+the belief is fresh — belief beats truth, by design. This turn's
+observations install as belief via `resolveObservations` (system 4), before
+generation (system 6) runs, so a turn acts on the turn's own resolution —
+the former one-turn belief lag is gone.
 
 ### Deliberately absent from generation
 
@@ -670,7 +671,7 @@ status is a pinned property, not dormant machinery. The decision chain —
 collect → score → select — composes at SIM-023's `runDecisionSelection`,
 the set's first consumer; the turn wiring landed with SIM-028: the
 decision loop ([decision-loop.md](decision-loop.md)) runs
-`runDecisionSelection` per live character every turn, sixth in the
+`runDecisionSelection` per live character every turn, seventh in the
 canonical order.
 
 ## Scoring: the utility evaluation

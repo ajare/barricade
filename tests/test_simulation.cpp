@@ -186,7 +186,7 @@ bool hasCompleted(const EventRecorder &recorder, CharacterId id, RoomId room) {
 /// installation: installKnowledge, installActionExecutor and
 /// installDecisionLoop (the world-level bus subscriptions, once per world,
 /// before first resolve) and installSimulationSystems (the canonical order
-/// — D1/D2, now six systems). No system is hand-registered by tests using
+/// — D1/D2, now seven systems). No system is hand-registered by tests using
 /// this fixture.
 struct CanonicalTwoRooms {
   SimHarness harness;
@@ -512,12 +512,14 @@ TEST_CASE("Simulation: observer token order grants no information advantage",
 }
 
 // ---------------------------------------------------------------------------
-// 4. No belief feedback within a turn (AC3): beliefs install at phase 5,
-//    after the turn's perception — pinned with a phase-4 probe
+// 4. Belief installation timing: resolveObservations (system 4) resolves
+//    this turn's observations into belief right after perception — the
+//    one-turn lag is gone. Pinned with a phase-4 probe registered after
+//    the canonical systems.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Simulation: beliefs install after the turn's perception, never "
-          "within it",
+TEST_CASE("Simulation: beliefs install within the turn, right after "
+          "perception (resolveObservations)",
           "[simulation]") {
   CanonicalTwoRooms fx;
   SIM_HARNESS_CONTEXT(fx.harness);
@@ -531,8 +533,8 @@ TEST_CASE("Simulation: beliefs install after the turn's perception, never "
           OrderResult::kOk);
 
   // Probe registered AFTER the canonical systems: it runs in phase 4,
-  // before the turn's event resolution (phase 5) — the exact window in
-  // which this turn's observations exist on the bus but not yet as belief.
+  // after resolveObservations (system 4) — this turn's observations are
+  // already belief by the time it runs.
   struct Probe {
     bool ran = false;
     SimTimePoint now{};
@@ -551,13 +553,14 @@ TEST_CASE("Simulation: beliefs install after the turn's perception, never "
 
   REQUIRE(fx.harness.runSteps(2) == Status::kOk);
 
-  // During step 2 (now = 2 s), the probe ran in phase 4 and saw the belief
-  // step 1's resolution installed (t = 1 s): step 2's own observations had
-  // not resolved yet — the phase-5 deferral, pinned directly.
+  // During step 2 (now = 2 s), the probe ran after resolveObservations and
+  // saw the belief step 2's own resolution installed (t = 2 s): the
+  // same-turn installation, pinned directly — the one-turn belief lag is
+  // gone.
   REQUIRE(probe.ran);
   REQUIRE(probe.hadBelief);
   REQUIRE(probe.now == world.now());
-  REQUIRE(probe.beliefTime == world.now() - SimDuration{1});
+  REQUIRE(probe.beliefTime == world.now());
 
   // After the turn completed, step 2's observation has installed.
   const KnownEntity *after = findKnownEntity(world, believer, observed);

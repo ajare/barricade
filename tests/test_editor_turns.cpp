@@ -197,3 +197,188 @@ TEST_CASE("editor session: no-world guards", "[editor]") {
   session.stepTurn();
   REQUIRE(session.turnCount() == 0);
 }
+// ---------------------------------------------------------------------------
+// 6. Turn phase walk: the editor's turn-mechanics view. The session drives
+//    the Scheduler's step lifecycle phase by phase over one StepCursor —
+//    the same code path stepTurn uses — so a fully walked turn is
+//    bit-identical to a stepped one, and the walk never rewinds.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("editor turn walk: a full walk matches a stepped turn", "[editor]") {
+  const EditBuffer buffer = makeBuffer();
+
+  // The reference: one canonical turn via stepTurn.
+  SimSession stepped;
+  stepped.apply(buffer);
+  placeWalkerAndWatcher(stepped);
+  stepped.stepTurn();
+
+  // The walked session: every substep one at a time (the first run starts
+  // the turn), visiting the canonical phase order.
+  SimSession walked;
+  walked.apply(buffer);
+  placeWalkerAndWatcher(walked);
+  REQUIRE(walked.walkPhase() == 0); // idle before the first substep.
+  REQUIRE(walked.runNextSubstep() == Status::kOk); // starts turn 1, phase 1.
+  while (walked.walkActive()) {
+    REQUIRE(walked.runNextSubstep() == Status::kOk);
+  }
+  REQUIRE(walked.walkComplete());
+  REQUIRE(walked.walkPhase() == 6);
+
+  // The walk and the step land on the same world: same clock, same turn
+  // count, same observations, same belief.
+  REQUIRE(walked.world()->now() == stepped.world()->now());
+  REQUIRE(walked.turnCount() == stepped.turnCount());
+  REQUIRE(walked.observations().size() == stepped.observations().size());
+  REQUIRE(walked.observations().size() >= 2);
+  REQUIRE(beliefDump(walked, 0, 1) == beliefDump(stepped, 0, 1));
+  REQUIRE(beliefDump(walked, 1, 0) == beliefDump(stepped, 1, 0));
+}
+
+TEST_CASE("editor turn walk: the phase sequence is the canonical five",
+          "[editor]") {
+  SimSession session;
+  session.apply(makeBuffer());
+  placeWalkerAndWatcher(session);
+
+  // 1 snapshot → 2 time → 3 scheduled → 4 system (seven substeps) → 5 resolve.
+  REQUIRE(session.runNextSubstep() == Status::kOk); // phase 1.
+  REQUIRE(session.walkPhase() == 2);
+  REQUIRE(session.runNextSubstep() == Status::kOk); // phase 2 (time +1).
+  REQUIRE(session.walkPhase() == 3);
+  REQUIRE(session.world()->now().time_since_epoch() == SimDuration{1});
+  REQUIRE(session.runNextSubstep() == Status::kOk); // phase 3.
+  REQUIRE(session.walkPhase() == 4);
+  // Phase 4 runs seven system substeps; the walk stays in phase 4 until the
+  // last one, after which event resolution (phase 5) is next.
+  for (int system = 0; system < 6; ++system) {
+    REQUIRE(session.runNextSubstep() == Status::kOk); // a phase-4 system.
+    REQUIRE(session.walkPhase() == 4);
+  }
+  REQUIRE(session.runNextSubstep() == Status::kOk); // the seventh system.
+  REQUIRE(session.walkPhase() == 5); // resolve is next.
+  REQUIRE(session.walkSystemsDone() == 7);
+  REQUIRE(session.runNextSubstep() == Status::kOk); // phase 5 (resolve).
+  REQUIRE(session.walkComplete());
+  REQUIRE(session.walkPhase() == 6);
+  // The walk is spent. The next run begins a *fresh* turn and steps it —
+  // the walk only ever moves forward, it never rewinds into the turn that
+  // just finished.
+  REQUIRE(session.runNextSubstep() == Status::kOk);
+  REQUIRE(session.turnCount() == 2);
+  REQUIRE(session.walkPhase() == 2); // the new turn's phase 1 has run.
+}
+
+TEST_CASE("editor turn walk: fast-forward and no rewind", "[editor]") {
+  SimSession session;
+  session.apply(makeBuffer());
+  placeWalkerAndWatcher(session);
+
+  // Fast-forward to phase 2: phases 1-2 run, the clock advances by one.
+  REQUIRE(session.runUntilPhase(2) == Status::kOk);
+  REQUIRE(session.walkPhase() == 3); // phase 2 is done; 3 is next.
+  REQUIRE(session.world()->now().time_since_epoch() == SimDuration{1});
+
+  // Clicking an earlier phase is a no-op: no rewind, the clock stands.
+  REQUIRE(session.runUntilPhase(1) == Status::kOk);
+  REQUIRE(session.walkPhase() == 3);
+  REQUIRE(session.world()->now().time_since_epoch() == SimDuration{1});
+
+  // Out-of-range phases fail closed.
+  REQUIRE(session.runUntilPhase(0) == Status::kFailure);
+  REQUIRE(session.runUntilPhase(6) == Status::kFailure);
+
+  // Fast-forward to the end: the turn completes.
+  REQUIRE(session.runUntilPhase(5) == Status::kOk);
+  REQUIRE(session.walkComplete());
+  REQUIRE(session.walkPhase() == 6);
+  REQUIRE(session.turnCount() == 1);
+}
+
+TEST_CASE("editor turn walk: the system update steps per system", "[editor]") {
+  SimSession session;
+  session.apply(makeBuffer());
+  placeWalkerAndWatcher(session);
+  const std::size_t systems = session.walkSystemCount();
+  REQUIRE(systems == 7); // installSimulationSystems' canonical recipe.
+
+  // Up to the first system: phases 1-3 then system 0.
+  REQUIRE(session.runSystemThrough(0) == Status::kOk);
+  REQUIRE(session.walkPhase() == 4);
+  REQUIRE(session.walkSystemsDone() == 1);
+
+  // Up to the third system.
+  REQUIRE(session.runSystemThrough(2) == Status::kOk);
+  REQUIRE(session.walkSystemsDone() == 3);
+
+  // An already-run system is a no-op — no rewind inside phase 4.
+  REQUIRE(session.runSystemThrough(1) == Status::kOk);
+  REQUIRE(session.walkSystemsDone() == 3);
+
+  // Out-of-range systems fail closed.
+  REQUIRE(session.runSystemThrough(-1) == Status::kFailure);
+  REQUIRE(session.runSystemThrough(static_cast<int>(systems)) == Status::kFailure);
+
+  // Through the last system, then resolve to complete the turn.
+  REQUIRE(session.runSystemThrough(static_cast<int>(systems) - 1) == Status::kOk);
+  REQUIRE(session.walkSystemsDone() == systems);
+  REQUIRE(session.runUntilPhase(5) == Status::kOk);
+  REQUIRE(session.walkComplete());
+}
+
+TEST_CASE("editor turn walk: stepTurn completes an in-progress turn",
+          "[editor]") {
+  SimSession session;
+  session.apply(makeBuffer());
+  placeWalkerAndWatcher(session);
+
+  // Start a turn and run through phase 2 (the clock advanced by one).
+  REQUIRE(session.runUntilPhase(2) == Status::kOk);
+  REQUIRE(session.turnCount() == 1);
+  REQUIRE(session.world()->now().time_since_epoch() == SimDuration{1});
+
+  // stepTurn completes this turn (phases 3-5); it does not start a second
+  // driver on the same world, so the turn count and the clock stand.
+  session.stepTurn();
+  REQUIRE(session.turnCount() == 1);
+  REQUIRE(session.walkComplete());
+  REQUIRE(session.world()->now().time_since_epoch() == SimDuration{1});
+
+  // A fresh stepTurn now starts the next turn.
+  session.stepTurn();
+  REQUIRE(session.turnCount() == 2);
+  REQUIRE(session.world()->now().time_since_epoch() == SimDuration{2});
+}
+
+TEST_CASE("editor turn walk: no-world guards", "[editor]") {
+  SimSession session; // Never applied.
+  REQUIRE_FALSE(session.compiled());
+  REQUIRE(session.walkPhase() == 0);
+  REQUIRE_FALSE(session.walkActive());
+  REQUIRE_FALSE(session.walkComplete());
+  REQUIRE(session.walkSystemCount() == 0);
+  REQUIRE(session.walkSystemsDone() == 0);
+  REQUIRE(session.runNextSubstep() == Status::kFailure);
+  REQUIRE(session.runUntilPhase(3) == Status::kFailure);
+  REQUIRE(session.runSystemThrough(0) == Status::kFailure);
+  REQUIRE(session.turnCount() == 0);
+}
+
+TEST_CASE("editor: the phase-3 scheduled-work peek is empty and safe",
+          "[editor]") {
+  // The shipped simulation never schedules one-shot tasks (the scheduler's
+  // task queue is an extension point), so the Turn view's phase-3 peek is
+  // empty — and it must be safe on an uncompiled session too.
+  SimSession session;
+  REQUIRE(session.dueScheduledTasks().empty()); // no world yet.
+
+  session.apply(makeBuffer());
+  placeWalkerAndWatcher(session);
+  REQUIRE(session.dueScheduledTasks().empty()); // compiled: nothing due.
+
+  // A full turn schedules and runs no tasks, so it stays empty.
+  session.stepTurn();
+  REQUIRE(session.dueScheduledTasks().empty());
+  REQUIRE(session.walkComplete());
+}

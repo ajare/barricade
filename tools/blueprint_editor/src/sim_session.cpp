@@ -112,6 +112,11 @@ void SimSession::apply(const EditBuffer &buffer) {
   turnLog_.subscribe(world_->events());
   turnLog_.clear();
   turnCount_ = 0;
+  // The turn phase walk starts fresh with the world: no walk in progress,
+  // and the cursor detached (any old one borrowed the previous scheduler,
+  // which is replaced below — a live cursor would dangle).
+  turnWalkStarted_ = false;
+  turnCursor_ = Scheduler::StepCursor{};
 
   // Install the knowledge subscriber (SIM-014) on the fresh bus, before the
   // first resolve: every step's observations then become the observing
@@ -130,7 +135,7 @@ void SimSession::apply(const EditBuffer &buffer) {
   // Install the decision loop's discard handlers (SIM-028) on the fresh
   // bus, before the first resolve — the same recipe. The systems join the
   // session automatically (installSimulationSystems registers the loop as
-  // the sixth system); without this the loop's completed/abandoned
+  // the seventh system); without this the loop's completed/abandoned
   // objectives would leave their plans orphaned in the plan manager for
   // the lifetime of the applied world.
   installDecisionLoop(*world_);
@@ -163,6 +168,9 @@ void SimSession::reset() noexcept {
   observerDef_ = invalidId<AgentDefinitionId>();
   generation_ = 0;
   turnCount_ = 0;
+  // The turn phase walk drops with the world: no walk, cursor detached.
+  turnWalkStarted_ = false;
+  turnCursor_ = Scheduler::StepCursor{};
   collector_.clear();
   turnLog_.clear();
 }
@@ -279,20 +287,143 @@ void SimSession::stepTurn() {
   if (world_ == nullptr) {
     return;
   }
+  // One canonical turn (SIM-016) = the phase walk run to event resolution.
+  // If a walk is already in progress this **completes that turn** (the
+  // remaining phases); otherwise it starts a fresh one. Either way one call
+  // is one turn's worth of work and never two drivers on one world.
+  runUntilPhase(5);
+}
+
+// ---------------------------------------------------------------------------
+// Turn phase walk (the editor's turn-mechanics view)
+// ---------------------------------------------------------------------------
+
+void SimSession::ensureTurnStarted() {
+  if (world_ == nullptr || scheduler_ == nullptr) {
+    return;
+  }
+  // An active walk is the current turn: never restart it. Idle (never
+  // started since apply) or complete (every substep ran) begins the next.
+  if (turnWalkStarted_ && !turnCursor_.done()) {
+    return;
+  }
   // Clear first so the collectors hold exactly this turn's deliveries: the
-  // turn's events are resolved inside step() (phase 5) and land here during
-  // the call.
+  // turn's events are resolved in phase 5 and land here during the walk.
   collector_.clear();
   turnLog_.clear();
-  // One canonical turn (SIM-016): movement → perception → knowledge systems,
-  // then event resolution. Simulation time advances by one scheduler step,
-  // so movement budgets, belief ages and staleness all behave as in the core
-  // simulation. step() can only fail on time-advance overflow — practically
-  // unreachable with the default 1 s step — so the counter tracks calls and
-  // the collectors stay cleared regardless; no guarded-increment semantics
-  // are worth the branch for an unreachable failure.
-  scheduler_->step(*world_);
+  turnCursor_ = scheduler_->beginStep();
+  turnWalkStarted_ = true;
   ++turnCount_;
+}
+
+int SimSession::walkPhase() const noexcept {
+  if (!turnWalkStarted_) {
+    return 0; // idle: no walk since apply.
+  }
+  if (turnCursor_.done()) {
+    return 6; // complete.
+  }
+  return static_cast<int>(turnCursor_.nextPhase()) + 1; // 1..5.
+}
+
+bool SimSession::walkActive() const noexcept {
+  return turnWalkStarted_ && !turnCursor_.done();
+}
+
+bool SimSession::walkComplete() const noexcept {
+  return turnWalkStarted_ && turnCursor_.done();
+}
+
+std::size_t SimSession::walkSystemCount() const noexcept {
+  return scheduler_ != nullptr ? scheduler_->systemCount() : 0;
+}
+
+std::size_t SimSession::walkSystemsDone() const noexcept {
+  if (!turnWalkStarted_) {
+    return 0;
+  }
+  const StepPhase phase = turnCursor_.nextPhase();
+  if (static_cast<int>(phase) < static_cast<int>(StepPhase::kSystemUpdate)) {
+    return 0; // before phase 4.
+  }
+  if (phase == StepPhase::kSystemUpdate) {
+    return turnCursor_.nextSystemIndex(); // 0..count-1 have run.
+  }
+  return turnCursor_.systemCount(); // past phase 4 (or done): all ran.
+}
+
+std::vector<Scheduler::ScheduledTaskInfo> SimSession::dueScheduledTasks()
+    const {
+  if (world_ == nullptr || scheduler_ == nullptr) {
+    return {};
+  }
+  return scheduler_->dueTasks(world_->now());
+}
+
+Status SimSession::runNextSubstep() {
+  if (world_ == nullptr || scheduler_ == nullptr) {
+    return Status::kFailure;
+  }
+  // ensureTurnStarted guarantees an active cursor (it keeps an in-progress
+  // walk or begins a new turn), and StepCursor::runNext guards a spent one,
+  // so the walk only ever moves forward — it never rewinds.
+  ensureTurnStarted();
+  return turnCursor_.runNext(*world_);
+}
+
+Status SimSession::runUntilPhase(int phase) {
+  if (world_ == nullptr || scheduler_ == nullptr) {
+    return Status::kFailure;
+  }
+  if (phase < 1 || phase > 5) {
+    return Status::kFailure;
+  }
+  ensureTurnStarted();
+  while (!turnCursor_.done()) {
+    const int next = static_cast<int>(turnCursor_.nextPhase()) + 1;
+    if (next > phase) {
+      break; // target reached or passed — no rewind.
+    }
+    const Status status = turnCursor_.runNext(*world_);
+    if (status != Status::kOk) {
+      return status; // a phase-2 failure spends the walk.
+    }
+  }
+  return Status::kOk;
+}
+
+Status SimSession::runSystemThrough(int index) {
+  if (world_ == nullptr || scheduler_ == nullptr) {
+    return Status::kFailure;
+  }
+  ensureTurnStarted();
+  if (index < 0 ||
+      static_cast<std::size_t>(index) >= turnCursor_.systemCount()) {
+    return Status::kFailure;
+  }
+  while (!turnCursor_.done()) {
+    const StepPhase phase = turnCursor_.nextPhase();
+    if (static_cast<int>(phase) <
+        static_cast<int>(StepPhase::kSystemUpdate)) {
+      // Before phase 4: run the substeps that reach it.
+      const Status status = turnCursor_.runNext(*world_);
+      if (status != Status::kOk) {
+        return status;
+      }
+    } else if (phase == StepPhase::kSystemUpdate) {
+      const std::size_t systemIndex = turnCursor_.nextSystemIndex();
+      if (static_cast<int>(systemIndex) > index) {
+        break; // target already ran — no rewind.
+      }
+      const Status status = turnCursor_.runNext(*world_);
+      if (status != Status::kOk) {
+        return status;
+      }
+    } else {
+      break; // kEventResolution (or done): phase 4 is past.
+    }
+  }
+  return Status::kOk;
 }
 
 // ---------------------------------------------------------------------------

@@ -611,9 +611,13 @@ TEST_CASE("Decision loop: cross-agent isolation — one agent's order changes "
           "nothing of another's",
           "[decision-loop]") {
   DecisionWorld fx;
-  // A second character in B (a different room — no "remain with group"
-  // generation coupling).
-  const CharacterId other = spawnGuard(fx.world(), fx.guard, fx.b, {13.0f, 5.0f});
+  // A second character in the isolated room D — no doors, unreachable, and
+  // never the ordered agent's destination. It can never share a room with
+  // the agent, so it never perceives it and "remain with group" never
+  // fires for it: whatever the first agent's order does, nothing of the
+  // second's changes.
+  const CharacterId other =
+      spawnGuard(fx.world(), fx.guard, fx.isolated, {43.0f, 5.0f});
   fx.settle();
 
   // Order the first agent toward B; the second is untouched.
@@ -1062,15 +1066,15 @@ TEST_CASE("Decision loop: a generation-committed want is planned the same "
           "turn (the generation → selection cadence)",
           "[decision-loop]") {
   DecisionWorld fx;
-  // A companion in the agent's own room: the first turn's perception
-  // installs the mutual belief; the second turn's generation commits the
-  // follow — and the same turn's decision loop plans it.
+  // A companion in the agent's own room: this turn's perception installs
+  // the mutual belief (resolveObservations, system 4), this turn's
+  // generation commits the follow — and this turn's decision loop plans
+  // it. With the belief lag gone the whole cadence lands in ONE turn.
   const CharacterId other =
       spawnGuard(fx.world(), fx.guard, fx.a, {7.0f, 5.0f});
-  REQUIRE(fx.harness.runSteps(1) == Status::kOk); // Both observe each other.
-  fx.settle();
+  fx.settle(); // Flush the companion's spawn events — a clean baseline.
 
-  REQUIRE(fx.harness.runSteps(1) == Status::kOk); // Generate + plan, one turn.
+  REQUIRE(fx.harness.runSteps(1) == Status::kOk); // Observe, believe, generate, plan.
   fx.resolveAll();
 
   // The follow was committed this turn (generation's insertObjective).

@@ -322,6 +322,41 @@ TEST_CASE("Knowledge: an observation updates only the observing character's "
   REQUIRE(findKnowledge(world, b)->known.empty());
 }
 
+TEST_CASE("Knowledge: resolveObservations installs the queued observations "
+          "as belief and leaves other events queued",
+          "[knowledge]") {
+  PlainWorld fx;
+  SIM_HARNESS_CONTEXT(fx.harness);
+  WorldState &world = fx.world();
+  installKnowledge(world);
+
+  const CharacterId a = fx.spawnGuard({3.0f, 5.0f});
+  const CharacterId b = fx.spawnGuard({7.0f, 5.0f});
+  // Flush the spawns' events: a clean baseline.
+  world.events().resolve(world);
+  REQUIRE(world.events().pending() == 0);
+
+  // One observation for a and one non-observation event, interleaved.
+  world.events().publish(
+      ObservationMade{makeObs(a, b, fx.room, {7.0f, 5.0f}, SimTimePoint{})});
+  world.events().publish(EntityCreated{EntityId{42}});
+  REQUIRE(world.events().pending() == 2);
+
+  // resolveObservations resolves ONLY the ObservationMade...
+  resolveObservations(world);
+
+  // ...which became belief for a (the observer); b, never an observer, is
+  // untouched.
+  REQUIRE(findKnownEntity(world, a, b) != nullptr);
+  REQUIRE(findKnowledge(world, b)->known.empty());
+  // ...and the non-observation event is still queued.
+  REQUIRE(world.events().pending() == 1);
+
+  // A full resolve then delivers the survivor (nothing left).
+  world.events().resolve(world);
+  REQUIRE(world.events().pending() == 0);
+}
+
 // ---------------------------------------------------------------------------
 // R4: the monotonicity guard; the log records deliveries
 // ---------------------------------------------------------------------------

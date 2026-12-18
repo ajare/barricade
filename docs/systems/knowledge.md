@@ -28,8 +28,12 @@ Knowledge is **not a class** — it is a component and free functions over
   keys the per-kind staleness window table. A policy key, not a storage
   key: facts live in typed fields, so the key→type link is structural.
 - `installKnowledge(world)` — the subscriber install (once per world,
-  before the first resolve). `updateKnowledge(world)` — the prune task, an
-  ordinary `SimTask` beside `updatePerception`.
+  before the first resolve). `resolveObservations(world)` — the phase-4
+  belief installer: it resolves this turn's `ObservationMade` into belief
+  (via the bus's `resolveType`) right after `updatePerception`, so
+  generation and the decision loop read the turn's own observations.
+  `updateKnowledge(world)` — the prune task, an ordinary `SimTask` beside
+  `updatePerception`.
 
 ## The update path
 

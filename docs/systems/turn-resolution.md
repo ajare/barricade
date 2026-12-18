@@ -20,7 +20,7 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the six installed
+Phase 4 of the step lifecycle (the system update) runs the seven installed
 systems in the canonical order:
 
 | Phase | What runs | Fairness role |
@@ -28,8 +28,8 @@ systems in the canonical order:
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
 | 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed intention is selected and planned by *this* turn's decision loop |
-| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `updateKnowledge` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
-| 5. Event resolution | `EventBus::resolve()` — `ObservationMade` reaches the `installKnowledge` handler | beliefs update *after* every perception run finished |
+| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
+| 5. Event resolution | `EventBus::resolve()` — the action executor's stamps and the decision loop's discards deliver here | the turn's remaining events resolve after every phase-4 system |
 
 Two timeline properties:
 
@@ -40,10 +40,10 @@ Two timeline properties:
   decision state, never world state, so engage and execution do not
   share a turn (the one-turn engage→execute lag, SIM-028 D1 — the
   documented rhythm of the model).
-- **Prune-before-resolve.** `updateKnowledge` prunes fully-stale entries
-  in phase 4; the turn's fresh observations install afterwards (phase 5)
-  stamped with the current step's time, so a belief can never be
-  installed and pruned in the same turn.
+- **Install-before-prune.** `resolveObservations` installs the turn's
+  fresh observations as belief — stamped with the current step's time —
+  before `updateKnowledge` prunes fully-stale entries, so a just-installed
+  fresh entry is never pruned in the turn it arrived.
 
 ## Why this order is the fairness mechanism
 
@@ -60,12 +60,12 @@ structural, in seven points:
    Observers cannot influence each other's detections within a turn, and
    the ascending-token processing order is a determinism rule, not a
    fairness lever.
-3. **Belief installation is deferred to phase 5.** An agent's knowledge
-   of an observation exists only after every perception run finished —
-   the bus has no in-step dispatch. No agent's *beliefs* can feed another
-   agent's *perception* in the same turn (and perception never reads
-   `KnowledgeBase` anyway — the non-omniscience boundary enforces it
-   twice over).
+3. **Belief installation follows all perception.** `resolveObservations`
+   (system 4) installs an agent's knowledge of an observation only after
+   every perception run (system 3) finished. No agent's *beliefs* can
+   feed another agent's *perception* in the same turn (and perception
+   never reads `KnowledgeBase` anyway — the non-omniscience boundary
+   enforces it twice over).
 4. **Token order everywhere.** Systems process entities in ascending
    token order (the SIM-012 rule), so "processing order" is canonical
    and reproducible, never create/destroy-dependent.
@@ -142,7 +142,7 @@ the next turn finishes it.
 | Moving | **O(1)** — countdown against the current leg/crossing, waypoint flips. Route length does not change per-turn work; it changes how many turns the order occupies |
 | Moving, blocked crossing or infeasible leg | the one non-O(1) case: a reactive re-plan (`findPath`, deterministic Dijkstra) — only on failure, never routine |
 | Perceiving | O(observables) per observer per turn — range + line-of-sight per candidate |
-| Knowledge | handler work only when observations resolve (phase 5); prune is O(entries) |
+| Knowledge | handler work only when observations resolve (`resolveObservations`, system 4); prune is O(entries) |
 
 Supersession is cheap and total: a new move order replaces the in-flight
 intention (the displaced objective abandons `kSuperseded`;
@@ -153,7 +153,7 @@ work survives.
 ## The installer and the setup recipe
 
 `installSimulationSystems(Scheduler&)` makes the canonical order
-executable rather than conventional: six `addSystem` calls in the
+executable rather than conventional: seven `addSystem` calls in the
 documented sequence — which, by SIM-004's registration-order semantics,
 *are* the order. It registers systems and nothing else: no world-level
 bus subscriptions, no tasks, no time. Call it **once per scheduler**;
@@ -170,7 +170,7 @@ installKnowledge(world);             // once per world, before first resolve
 installActionExecutor(world);        // movement-outcome stamps (SIM-027)
 installDecisionLoop(world);          // objective-end -> discardPlan (SIM-028)
 Scheduler scheduler;                 // fixed step, default 1 s
-installSimulationSystems(scheduler); // the canonical order (six systems)
+installSimulationSystems(scheduler); // the canonical order (seven systems)
 // ... author rooms, spawn characters, issue orders ...
 scheduler.step(world);               // the canonical turn
 ```
@@ -187,19 +187,20 @@ completion. The three installs are one recipe, not three options.
   concern; SIM-004's five phases, registration-order semantics and
   next-step rules already host it. Phase 1 stays the no-op extension
   point SIM-065 reserved — no snapshot machinery is added: the ordering
-  plus the phase-5 deferral *is* the consistency guarantee.
+  (belief installation after every perception run) *is* the consistency
+  guarantee.
 - **The M2 decision pipeline has joined the list** (SIM-028): generation
-  (`generatePersonalObjectives`, SIM-020) runs after the belief prune —
-  it reads each agent's own state, own *fresh* beliefs and own holdings
-  only, writes only to that agent's set and the world's candidate pool,
-  and walks agents in ascending token order — and the decision loop
-  (`runDecisionLoop`, SIM-028) runs last, sixth. Because belief
-  installation lives in phase 5, both see beliefs one turn old — the
-  one-turn belief lag is **accepted** (SIM-028 D2: decisions act on
-  knowledge at most one turn old; "arguably realistic", SIM-016 §5.1's
-  option A — no scheduler change). Execution (`updateActions`, SIM-027)
-  sits second, directly after movement, so it consumes finalized
-  movement facts and publishes no observations
+  (`generatePersonalObjectives`, SIM-020) runs after `resolveObservations`
+  and the belief prune — it reads each agent's own state, own *fresh*
+  beliefs and own holdings only, writes only to that agent's set and the
+  world's candidate pool, and walks agents in ascending token order — and
+  the decision loop (`runDecisionLoop`, SIM-028) runs last, seventh. The
+  former one-turn belief lag is **gone**: `resolveObservations` (system 4)
+  installs this turn's observations as belief before generation runs, so
+  both act on the turn's own resolution. (The one-turn engage→execute lag
+  remains — SIM-028 D1.) Execution (`updateActions`, SIM-027) sits second,
+  directly after movement, so it consumes finalized movement facts and
+  publishes no observations
   ([action-execution.md](action-execution.md)); the decision loop's
   composition is [decision-loop.md](decision-loop.md).
 - **No new events, types or constants.** The ticket's surface is a
@@ -220,7 +221,7 @@ completion. The three installs are one recipe, not three options.
   [movement.md](movement.md) (the first canonical system),
   [action-execution.md](action-execution.md) (the second),
   [perception.md](perception.md) (the third),
-  [knowledge.md](knowledge.md) (the fourth, plus the phase-5 installer),
+  [knowledge.md](knowledge.md) (the belief installer `resolveObservations` and the prune),
   [orders.md](orders.md) (issue-time intentions the turns execute),
-  [decision-loop.md](decision-loop.md) (the sixth — the composition),
+  [decision-loop.md](decision-loop.md) (the seventh — the composition),
   `CONTEXT.md` (Turn glossary)

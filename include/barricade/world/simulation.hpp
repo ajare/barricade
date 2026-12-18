@@ -31,19 +31,26 @@
 ///    leak into the perception sampling that follows.
 /// 3. \c updatePerception (SIM-013) — every observer samples the
 ///    post-movement world and publishes \c ObservationMade events.
-/// 4. \c updateKnowledge (SIM-014) — fully-stale belief entries are
-///    pruned.
-/// 5. \c generatePersonalObjectives (SIM-020) — the first producer: every
+/// 4. \c resolveObservations (SIM-014) — this turn's \c ObservationMade
+///    events are resolved (event_bus.hpp's \c resolveType — observations
+///    only), so \c installKnowledge's handler installs them as belief
+///    before generation and the decision loop read them. The former
+///    one-turn belief lag is gone: generation acts on the turn's own
+///    perceptions. The action executor's stamps and the decision loop's
+///    discards are **not** resolved here — they stay in phase 5.
+/// 5. \c updateKnowledge (SIM-014) — fully-stale belief entries are
+///    pruned. Runs after installation, so a just-installed (fresh) entry
+///    is never pruned in the turn it arrived.
+/// 6. \c generatePersonalObjectives (SIM-020) — the first producer: every
 ///    live character proposes, dedups and commits (or pools) its
 ///    self-generated objectives. Fairness follows the same rules — each
 ///    agent's generation reads its own state, own fresh beliefs and own
 ///    holdings only, writes only to that agent's set and the world's
 ///    candidate pool, and agents are processed in ascending token order;
 ///    no agent's generation can observe or influence another's. It runs
-///    after the belief prune and inherits the documented one-turn belief
-///    lag (this turn's perceptions install in phase 5, after generation
-///    has run).
-/// 6. \c runDecisionLoop (SIM-028) — the integration: every live
+///    after the belief prune and after \c resolveObservations, so it acts
+///    on **this turn's** resolution (the one-turn belief lag is gone).
+/// 7. \c runDecisionLoop (SIM-028) — the integration: every live
 ///    character's unit of work (selection + reconciliation), ascending
 ///    token order. It runs last in phase 4 so it reads the turn's
 ///    **finalized** facts (positions, door states and movement outcomes
@@ -52,15 +59,16 @@
 ///    (objectives, plans, enqueued events), never world state that
 ///    perception samples, so the fairness argument extends unchanged. A
 ///    plan engaged here starts its first step **next turn** — the
-///    one-turn engage→execute lag, consistent with the one-turn belief lag
-///    precedent.
-/// Belief *installation* is not a system: it is the \c installKnowledge
-/// bus handler, delivered in phase 5 (event resolution) — after every
-/// perception run of the turn has finished. The action executor's three
-/// stamping handlers (SIM-027 D8) and the decision loop's two discard
-/// handlers (SIM-028 D8) are delivered the same way — in phase 5. Phase 1
-/// (snapshot preparation) stays the no-op extension point SIM-004 reserved
-/// for SIM-065 (replay); this ticket adds no snapshot machinery.
+///    one-turn engage→execute lag.
+/// Belief *installation* is \c resolveObservations (system 4): it resolves
+/// only \c ObservationMade, after every perception run of the turn has
+/// finished, through \c installKnowledge's bus handler — the same handler
+/// phase 5 would have run, just one phase earlier and scoped to
+/// observations. The action executor's three stamping handlers (SIM-027
+/// D8) and the decision loop's two discard handlers (SIM-028 D8) are still
+/// delivered in phase 5 (event resolution), untouched. Phase 1 (snapshot
+/// preparation) stays the no-op extension point SIM-004 reserved for
+/// SIM-065 (replay); this ticket adds no snapshot machinery.
 ///
 /// \par Why this order is the fairness mechanism
 /// The ticket requires that one character's update order grant no other
@@ -73,11 +81,12 @@
 ///    state, so observers cannot influence each other's detections
 ///    within a turn, and the ascending-token processing order is a
 ///    determinism rule, not a fairness lever.
-/// 3. **Belief installation is deferred to phase 5** — an agent's
-///    knowledge of an observation exists only after every perception run
-///    finished; no agent's beliefs can feed another agent's perception
-///    in the same turn (and perception never reads \c KnowledgeBase
-///    anyway — the non-omniscience boundary enforces it twice over).
+/// 3. **Belief installation follows all perception** — \c
+///    resolveObservations (system 4) makes an agent's knowledge of an
+///    observation exist only after every perception run finished; no
+///    agent's beliefs can feed another agent's perception in the same turn
+///    (and perception never reads \c KnowledgeBase anyway — the
+///    non-omniscience boundary enforces it twice over).
 /// 4. **Token order everywhere** — systems process entities in ascending
 ///    token order (the SIM-012 rule), so "processing order" is canonical
 ///    and reproducible, never create/destroy-dependent.
@@ -115,7 +124,7 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all six
+/// Nothing new is introduced: the canonical order is fixed, all seven
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield
@@ -138,17 +147,18 @@ class Scheduler; ///< The installer below takes it by reference only.
 /// \brief Register the canonical simulation systems, in canonical order.
 ///
 /// Calls \c Scheduler::addSystem for \c updateMovement, \c updateActions, \c
-/// updatePerception, \c updateKnowledge, \c generatePersonalObjectives and
-/// \c runDecisionLoop, in that order — which, by SIM-004's registration-order
-/// semantics, *is* the canonical order: movement completes before any
-/// observation is sampled, the action executor runs against the finalized
-/// movement facts, perception samples the final world, the knowledge prune
-/// runs, generation reads last turn's resolution and commits, the decision
-/// loop selects, plans and reconciles against the finalized facts, and the
-/// turn's events resolve (phase 5), where \c installKnowledge's handler
-/// installs fresh beliefs, the action executor's handlers stamp the
-/// in-flight records and the decision loop's handlers discard orphaned
-/// plans. See the file-level documentation for the fairness argument.
+/// updatePerception, \c resolveObservations, \c updateKnowledge, \c
+/// generatePersonalObjectives and \c runDecisionLoop, in that order — which,
+/// by SIM-004's registration-order semantics, *is* the canonical order:
+/// movement completes before any observation is sampled, the action executor
+/// runs against the finalized movement facts, perception samples the final
+/// world, \c resolveObservations installs this turn's observations as belief,
+/// the knowledge prune runs, generation reads this turn's resolution and
+/// commits, the decision loop selects, plans and reconciles against the
+/// finalized facts, and the turn's remaining events resolve (phase 5), where
+/// the action executor's handlers stamp the in-flight records and the
+/// decision loop's handlers discard orphaned plans. See the file-level
+/// documentation for the fairness argument.
 ///
 /// The function registers systems and nothing else: it does not call \c
 /// installKnowledge, \c installActionExecutor or \c installDecisionLoop

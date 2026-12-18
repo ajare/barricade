@@ -325,19 +325,24 @@ class SimSession {
 
   // --- Turns (SIM-016) -------------------------------------------------------
 
-  /// \brief Run one canonical turn: \c Scheduler::step over the session's
-  /// scheduler — movement, perception and the knowledge prune in the
-  /// canonical order, then event resolution (the \c installSimulationSystems
-  /// recipe).
+  /// \brief Run one canonical turn: the Scheduler's step lifecycle over the
+  /// session's scheduler — movement, perception and the knowledge prune in
+  /// the canonical order, then event resolution (the \c
+  /// installSimulationSystems recipe).
   ///
-  /// Requires a compiled world (no-op otherwise). Clears the observation
-  /// collector and the turn log, runs the turn, and bumps the turn count.
-  /// Simulation time advances by one scheduler step per turn, so knowledge
-  /// ages, movement budgets and belief staleness all behave as in the core
-  /// simulation.
+  /// Requires a compiled world (no-op otherwise). This is the turn phase
+  /// walk (\c runUntilPhase(5)) run to completion: if a walk is already in
+  /// progress it **completes that turn** (the remaining phases), otherwise
+  /// it starts a fresh one — so one call is one turn's worth of work and
+  /// never two drivers on one world. A fresh turn clears the observation
+  /// collector and the turn log and bumps the turn count. Simulation time
+  /// advances by one scheduler step per turn, so knowledge ages, movement
+  /// budgets and belief staleness all behave as in the core simulation.
   void stepTurn();
 
-  /// \brief How many \c stepTurn calls have run since the last \c apply.
+  /// \brief How many turns have been started since the last \c apply. Each
+  /// \c stepTurn — and each phase-walk run method that begins a new turn —
+  /// counts once; completing an in-progress walk does not.
   int turnCount() const noexcept { return turnCount_; }
 
   /// \brief The turn log entries from the latest \c stepTurn, in delivery
@@ -353,6 +358,89 @@ class SimSession {
   const std::vector<TurnEventCollector::Entry> &turnLog() const noexcept {
     return turnLog_.entries();
   }
+
+  // --- Turn phase walk (the editor's turn-mechanics view) ------------------
+  //
+  // A canonical turn is the Scheduler's step lifecycle run to completion
+  // (\c stepTurn). These methods drive that same lifecycle **phase by
+  // phase** — the blueprint editor's turn panel — over one
+  // \c Scheduler::StepCursor: run the turn's next substep, or fast-forward
+  // to a phase (or, inside phase 4, to a single system). The walk is the
+  // same code path \c stepTurn uses (the cursor is what \c step() runs),
+  // so a fully walked turn is bit-identical to a stepped one.
+  //
+  // The walk never rewinds: a substep that has run cannot be re-run. The
+  // run methods auto-start a new turn when none is active or the last one
+  // is complete, so the UI needs no separate "start" action — clicking a
+  // phase button from the ready or complete state begins the next turn.
+
+  /// \brief The phase of the turn walk's next substep, 1-based:
+  /// 1 = snapshot preparation, 2 = time advancement, 3 = scheduled work,
+  /// 4 = system update, 5 = event resolution. \c 0 when no walk has been
+  /// started since the last \c apply (the panel's "ready" state); \c 6
+  /// when the current walk is complete (every substep ran, or a phase-2
+  /// time failure spent it).
+  ///
+  /// The UI's stepping state: with the walk active, a phase button is
+  /// *past* below \c walkPhase() (disabled — no rewind), *next* at it,
+  /// *ahead* above it (fast-forward). Inactive (0 or 6) leaves every phase
+  /// button enabled — a click starts the next turn.
+  int walkPhase() const noexcept;
+
+  /// \brief True when a turn walk is active — started and with substeps
+  /// left (not complete).
+  bool walkActive() const noexcept;
+
+  /// \brief True when the current turn walk has run every substep (or was
+  /// spent by a phase-2 time failure). False when no walk has started.
+  bool walkComplete() const noexcept;
+
+  /// \brief The phase-4 width — how many systems the system update runs
+  /// (\c installSimulationSystems registers six). The scheduler's current
+  /// registration count, so it is meaningful before the first turn too.
+  std::size_t walkSystemCount() const noexcept;
+
+  /// \brief How many phase-4 systems the current walk has run (0 ..
+  /// \c walkSystemCount()). \c 0 when no walk has started; the full count
+  /// once the walk is through (or past) phase 4.
+  std::size_t walkSystemsDone() const noexcept;
+
+  /// \brief The scheduled tasks due now — what the next phase 3 (Scheduled
+  /// work) would run, in run order. Empty without a world or scheduler, or
+  /// when nothing is due. The shipped simulation never schedules tasks (the
+  /// queue is an extension point), so this is empty in practice; it exists
+  /// so the Turn view can show phase 3's contents.
+  std::vector<Scheduler::ScheduledTaskInfo> dueScheduledTasks() const;
+
+  /// \brief Run the turn walk's next substep — one phase, or one system
+  /// when the walk is inside phase 4.
+  ///
+  /// Auto-starts a new turn when none is active or the last is complete —
+  /// the walk only ever moves forward, never back into a finished turn.
+  /// Returns \c Status::kOk when a substep ran; the phase-2 time-failure
+  /// status — which spends the walk — otherwise; \c Status::kFailure when
+  /// there is no world.
+  Status runNextSubstep();
+
+  /// \brief Run substeps until `phase` (1..5) is complete — the
+  /// fast-forward. Earlier phases run in order (phase 4 runs all of its
+  /// systems); the walk stops once `phase` is done.
+  ///
+  /// Auto-starts a new turn when none is active or complete. A no-op
+  /// (\c kOk, nothing runs) when `phase` is already past — no rewind —;
+  /// \c kFailure when `phase` is out of range or there is no world. A
+  /// phase-2 failure spends the walk and is returned.
+  Status runUntilPhase(int phase);
+
+  /// \brief Run the phase-4 systems up to and including `index`
+  /// (registration order) — the expandable system update's fast-forward.
+  /// Runs the earlier phases first when the walk has not reached phase 4.
+  ///
+  /// Auto-starts a new turn when none is active or complete. A no-op
+  /// (\c kOk) when `index` is already run (no rewind) or the walk is past
+  /// phase 4; \c kFailure when `index` is out of range or there is no
+  /// world.
+  Status runSystemThrough(int index);
 
   // --- Navigation (SIM-011): the planner's route/cost source ---------------
 
@@ -469,6 +557,13 @@ class SimSession {
   /// \brief Re-spawn every placement spec into the current world (after apply).
   void reapplyPlacements();
 
+  /// \brief Start a new turn's walk when none is active (idle or complete):
+  /// clear the collectors, begin a \c Scheduler::StepCursor, bump the turn
+  /// count. A no-op when a walk is already active, or without a world /
+  /// scheduler. The single place a turn is counted and its collectors
+  /// cleared, so \c stepTurn and the phase-walk run methods agree.
+  void ensureTurnStarted();
+
   /// \brief Per-step observation sink. Declared \em before \c world_ so it is
   /// destroyed \em after it: the collector always outlives the bus it is
   /// subscribed to (see ObservationCollector::subscribe).
@@ -494,7 +589,18 @@ class SimSession {
   std::vector<AgentPlacement> placements_; ///< Transient specs.
   AgentDefinitionId observerDef_ = invalidId<AgentDefinitionId>();
   int generation_ = 0;                ///< \c stepPerception calls since apply.
-  int turnCount_ = 0;                 ///< \c stepTurn calls since apply.
+  int turnCount_ = 0;                 ///< Turns started since apply.
+
+  /// \brief The turn phase walk's cursor. Borrows \c scheduler_ (it must
+  /// not outlive it), so it is reset to a detached, spent cursor with every
+  /// apply/reset. Default-constructed = spent.
+  Scheduler::StepCursor turnCursor_;
+
+  /// \brief True once a turn walk has been started (any run method or
+  /// \c stepTurn). Distinguishes "no walk yet" (false — the panel's ready
+  /// state) from "the current walk is complete" (true + \c turnCursor_
+  /// done). Reset with every apply/reset.
+  bool turnWalkStarted_ = false;
 };
 
 } // namespace editor

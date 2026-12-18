@@ -321,6 +321,79 @@ TEST_CASE("Scheduler: work scheduled during a step runs on the next step",
   REQUIRE(trace == std::vector<std::string>({"T1", "T2"}));
 }
 
+TEST_CASE("Scheduler: dueTasks peeks at the due batch without draining it",
+          "[scheduler]") {
+  // The Turn view's phase-3 inspection query: mirrors runScheduledWork's
+  // due condition and order, but is read-only — the tasks still run.
+  WorldState world;
+  Scheduler scheduler;
+  std::vector<std::string> trace;
+
+  // Insertion order differs from run order: "future" is scheduled first but
+  // sorts last (due time dominates). The two t=0 tasks keep insertion order.
+  scheduler.schedule(SimTimePoint{} + SimDuration{5},
+                     recorder(trace, "future"));
+  scheduler.schedule(SimTimePoint{}, recorder(trace, "first"));
+  scheduler.schedule(SimTimePoint{}, recorder(trace, "second"));
+
+  // At t=0 the two t=0 tasks are due; the t=5 task is not. Index is the
+  // run order in the (due time, insertion) queue.
+  REQUIRE(world.now() == SimTimePoint{});
+  auto due = scheduler.dueTasks(world.now());
+  REQUIRE(due.size() == 2u);
+  REQUIRE(due[0].when == SimTimePoint{});
+  REQUIRE(due[0].index == 0u); // "first"
+  REQUIRE(due[1].when == SimTimePoint{});
+  REQUIRE(due[1].index == 1u); // "second"
+
+  // Idempotent: peeking twice sees the same batch — nothing consumed.
+  due = scheduler.dueTasks(world.now());
+  REQUIRE(due.size() == 2u);
+  REQUIRE(due[0].index == 0u);
+  REQUIRE(due[1].index == 1u);
+
+  // The peek did not drain: the next step still runs the due batch.
+  REQUIRE(scheduler.step(world) == Status::kOk); // t = 1s
+  REQUIRE(trace == std::vector<std::string>({"first", "second"}));
+
+  // After the run they are gone; the future task is still not due.
+  REQUIRE(scheduler.dueTasks(world.now()).empty());
+}
+
+TEST_CASE("Scheduler: dueTasks is a pure function of the clock it is given",
+          "[scheduler]") {
+  // The scheduler owns no clock — dueTasks(now) tests due times against the
+  // caller's `now`, so the batch is inspectable at any instant without
+  // stepping the world.
+  Scheduler scheduler;
+  std::vector<std::string> trace;
+
+  scheduler.schedule(SimTimePoint{} + SimDuration{1}, recorder(trace, "t1"));
+  scheduler.schedule(SimTimePoint{} + SimDuration{2}, recorder(trace, "t2"));
+  scheduler.schedule(SimTimePoint{} + SimDuration{3}, recorder(trace, "t3"));
+
+  REQUIRE(scheduler.dueTasks(SimTimePoint{}).empty()); // none due at t=0
+  {
+    const auto due = scheduler.dueTasks(SimTimePoint{} + SimDuration{1});
+    REQUIRE(due.size() == 1u);
+    REQUIRE(due[0].index == 0u); // t1
+  }
+  {
+    const auto due = scheduler.dueTasks(SimTimePoint{} + SimDuration{2});
+    REQUIRE(due.size() == 2u); // t1, t2 in due-time order
+    REQUIRE(due[0].index == 0u);
+    REQUIRE(due[1].index == 1u);
+  }
+  {
+    const auto due = scheduler.dueTasks(SimTimePoint{} + SimDuration{3});
+    REQUIRE(due.size() == 3u); // t1, t2, t3
+    REQUIRE(due[2].index == 2u);
+  }
+
+  // Inspecting ran nothing.
+  REQUIRE(trace.empty());
+}
+
 // ---------------------------------------------------------------------------
 // Repeatable update sequences (criterion 4)
 // ---------------------------------------------------------------------------
@@ -366,4 +439,159 @@ TEST_CASE("Scheduler: identical scripts yield identical update sequences",
                         {SimTimePoint{} + SimDuration{1},
                          SimTimePoint{} + SimDuration{2},
                          SimTimePoint{} + SimDuration{3}}));
+}
+// ---------------------------------------------------------------------------
+// StepCursor: phase-by-phase driving (the editor's turn-mechanics view)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Scheduler: a fully driven cursor is bit-identical to step()",
+          "[scheduler]") {
+  auto script = [](Scheduler &scheduler, std::vector<std::string> &trace) {
+    scheduler.addSystem(recorder(trace, "alpha"));
+    scheduler.addSystem(recorder(trace, "beta"));
+    scheduler.schedule(SimTimePoint{} + SimDuration{2},
+                       recorder(trace, "gamma"));
+  };
+
+  WorldState wStep;
+  Scheduler sStep;
+  std::vector<std::string> traceStep;
+  script(sStep, traceStep);
+  for (int i = 1; i <= 3; ++i) {
+    REQUIRE(sStep.step(wStep) == Status::kOk);
+  }
+
+  WorldState wCursor;
+  Scheduler sCursor;
+  std::vector<std::string> traceCursor;
+  script(sCursor, traceCursor);
+  for (int i = 1; i <= 3; ++i) {
+    Scheduler::StepCursor cursor = sCursor.beginStep();
+    while (!cursor.done()) {
+      REQUIRE(cursor.runNext(wCursor) == Status::kOk);
+    }
+  }
+
+  // Same script, one driven by step() and one by a fully driven cursor:
+  // byte-identical update sequences and clock.
+  REQUIRE(traceCursor == traceStep);
+  REQUIRE(wCursor.now() == wStep.now());
+}
+
+TEST_CASE("Scheduler: the cursor reports its phase and system index",
+          "[scheduler]") {
+  WorldState world;
+  Scheduler scheduler;
+  std::vector<std::string> trace;
+  scheduler.addSystem(recorder(trace, "a"));
+  scheduler.addSystem(recorder(trace, "b"));
+  scheduler.schedule(SimTimePoint{}, recorder(trace, "task"));
+
+  Scheduler::StepCursor cursor = scheduler.beginStep();
+  REQUIRE(cursor.systemCount() == 2);
+
+  // Substep order: snapshot, time, scheduled, system 0, system 1, resolve.
+  REQUIRE(cursor.nextPhase() == StepPhase::kSnapshotPreparation);
+  REQUIRE(cursor.runNext(world) == Status::kOk);
+  REQUIRE(cursor.nextPhase() == StepPhase::kTimeAdvancement);
+  REQUIRE(cursor.runNext(world) == Status::kOk);
+  REQUIRE(world.now() == SimTimePoint{} + SimDuration{1}); // time advanced
+  REQUIRE(cursor.nextPhase() == StepPhase::kScheduledWork);
+  REQUIRE(cursor.runNext(world) == Status::kOk);
+  REQUIRE(cursor.nextPhase() == StepPhase::kSystemUpdate);
+  REQUIRE(cursor.nextSystemIndex() == 0);
+  REQUIRE(cursor.runNext(world) == Status::kOk);
+  REQUIRE(cursor.nextSystemIndex() == 1);
+  REQUIRE(cursor.runNext(world) == Status::kOk);
+  REQUIRE(cursor.nextPhase() == StepPhase::kEventResolution);
+  REQUIRE(cursor.nextSystemIndex() == 2); // sentinel: no system pending
+  REQUIRE(cursor.runNext(world) == Status::kOk);
+  REQUIRE(cursor.done());
+  REQUIRE(cursor.nextPhase() == StepPhase::kCount);
+  REQUIRE(cursor.nextSystemIndex() == 2); // sentinel
+
+  // The due task (phase 3) ran before the systems (phase 4).
+  REQUIRE(trace == std::vector<std::string>({"task", "a", "b"}));
+}
+
+TEST_CASE("Scheduler: a spent cursor never rewinds", "[scheduler]") {
+  WorldState world;
+  Scheduler scheduler;
+  std::vector<std::string> trace;
+  scheduler.addSystem(recorder(trace, "only"));
+
+  Scheduler::StepCursor cursor = scheduler.beginStep();
+  while (!cursor.done()) {
+    REQUIRE(cursor.runNext(world) == Status::kOk);
+  }
+  REQUIRE(cursor.done());
+
+  // Spent: runNext is a no-op failure; nothing runs; the clock is frozen.
+  const SimTimePoint frozen = world.now();
+  const std::vector<std::string> traceBefore = trace;
+  REQUIRE(cursor.runNext(world) == Status::kFailure);
+  REQUIRE(world.now() == frozen);
+  REQUIRE(trace == traceBefore);
+  REQUIRE(cursor.nextPhase() == StepPhase::kCount);
+}
+
+TEST_CASE("Scheduler: a cursor phase-2 failure spends the cursor",
+          "[scheduler]") {
+  WorldState world;
+  Scheduler scheduler(SimDuration{0}); // non-positive: the phase-2 guard
+  std::vector<std::string> trace;
+  scheduler.addSystem(recorder(trace, "system"));
+  scheduler.schedule(SimTimePoint{}, recorder(trace, "task"));
+
+  Scheduler::StepCursor cursor = scheduler.beginStep();
+  REQUIRE(cursor.runNext(world) == Status::kOk); // snapshot no-op
+  REQUIRE(cursor.nextPhase() == StepPhase::kTimeAdvancement);
+  REQUIRE(cursor.runNext(world) == Status::kFailure); // time guard fires
+  REQUIRE(cursor.done());
+  REQUIRE(world.now() == SimTimePoint{}); // time untouched
+  REQUIRE(trace.empty());                 // no task, no system ran
+  REQUIRE(cursor.runNext(world) == Status::kFailure); // still spent
+}
+
+TEST_CASE("Scheduler: the cursor captures the system count at beginStep",
+          "[scheduler]") {
+  WorldState world;
+  Scheduler scheduler;
+  std::vector<std::string> trace;
+  bool addedLate = false;
+  scheduler.addSystem([&](WorldState &) {
+    trace.push_back("base");
+    if (!addedLate) {
+      addedLate = true;
+      scheduler.addSystem(recorder(trace, "late")); // added during the step
+    }
+  });
+
+  // First cursor: "late" is added during it but must NOT run in it (the
+  // count was captured at beginStep — the anti-cascade rule).
+  Scheduler::StepCursor cursor = scheduler.beginStep();
+  REQUIRE(cursor.systemCount() == 1);
+  while (!cursor.done()) {
+    REQUIRE(cursor.runNext(world) == Status::kOk);
+  }
+  REQUIRE(trace == std::vector<std::string>({"base"}));
+
+  // Second cursor: "late" is now registered and runs (base runs again too).
+  Scheduler::StepCursor cursor2 = scheduler.beginStep();
+  REQUIRE(cursor2.systemCount() == 2);
+  while (!cursor2.done()) {
+    REQUIRE(cursor2.runNext(world) == Status::kOk);
+  }
+  REQUIRE(trace == std::vector<std::string>({"base", "base", "late"}));
+}
+
+TEST_CASE("Scheduler: a default cursor is spent and detached",
+          "[scheduler]") {
+  WorldState world;
+  Scheduler::StepCursor cursor; // default-constructed
+  REQUIRE(cursor.done());
+  REQUIRE(cursor.nextPhase() == StepPhase::kCount);
+  REQUIRE(cursor.systemCount() == 0);
+  REQUIRE(cursor.nextSystemIndex() == 0); // systemCount sentinel
+  REQUIRE(cursor.runNext(world) == Status::kFailure); // no-op
 }

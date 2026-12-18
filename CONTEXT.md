@@ -143,7 +143,7 @@ _Avoid_: layout, scheme, schedule, intention
 
 **Decision loop**:
 The per-turn composition that selects, plans, reconciles and completes —
-the sixth canonical system: over each live agent in ascending token
+the seventh canonical system: over each live agent in ascending token
 order, selection decides what is pursued, reconciliation reads the
 primary objective's plan state and acts per the reconciliation matrix
 (replan, wait on the record at hand, complete), and the discard handlers
@@ -235,7 +235,11 @@ _Avoid_: memory, intel, awareness
 
 **Turn**:
 One fixed simulation step: the unit in which time advances uniformly
-and all agents act against the same consistent snapshot. A turn is the
+and all agents act against the same consistent snapshot. A turn runs a
+defined lifecycle of five ordered phases — snapshot preparation, time
+advancement, scheduled work, the system update (every registered system,
+in registration order), and event resolution — and the phases only ever
+run forward: a phase that has run is not re-run. A turn is the
 observation and consistency boundary, not the action boundary — an order
 commits its intention within one turn, and the decision pipeline carries
 it out over the turns that follow; nothing is executed turn by turn

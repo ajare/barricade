@@ -66,7 +66,16 @@ constexpr const char *kWindowInspector = "Inspector";
 constexpr const char *kWindowPaths = "Paths";
 constexpr const char *kWindowPerception = "Perception";
 constexpr const char *kWindowDecision = "Decision";
+constexpr const char *kWindowTurn = "Turn";
 constexpr const char *kWindowStatus = "Status";
+
+// Phase-4 index of the Objectives system (generatePersonalObjectives) in
+// installSimulationSystems' registration order - keep in sync with
+// kSystemLabel in drawTurnPanel. The Decision panel stays hidden until the
+// turn walk has run every system before it (walkSystemsDone() >= this):
+// fresh beliefs exist by then, so the decision pipeline has something to
+// work from.
+constexpr std::size_t kSystemIndexObjectives = 5;
 
 /// \brief Join load errors into one status-bar message.
 std::string joinErrors(const std::vector<std::string> &errors) {
@@ -1149,6 +1158,8 @@ const char *objectiveAbandonReasonName(ObjectiveAbandonReason reason) {
       return "target invalid";
     case ObjectiveAbandonReason::kSuperseded:
       return "superseded";
+    case ObjectiveAbandonReason::kPlanFailed:
+      return "plan failed";
   }
   return "unknown"; // Fail-closed.
 }
@@ -1614,6 +1625,239 @@ const char *utilityFactorName(std::size_t factor) {
     return "unknown"; // Fail-closed.
   }
   return kFull[factor];
+}
+
+// ---------------------------------------------------------------------------
+// Turn panel: the scheduler's turn lifecycle, phase by phase (the editor's
+// turn-mechanics view). Mirrors the decision pipeline's table — one row per
+// phase, a Run button that runs up to it, past phases disabled (the walk
+// never rewinds). Phase 4 (system update) expands to its seven systems, each
+// individually runnable. Every string here is ASCII: the editor runs on
+// imgui's default font, which carries no glyph beyond it.
+// ---------------------------------------------------------------------------
+
+void drawTurnPanel(AppState &state) {
+  if (!state.compiled) {
+    ImGui::TextDisabled("Compile a blueprint, then step through a\n"
+                        "turn phase by phase (Turn view).");
+    return;
+  }
+
+  // The same staleness discipline as the decision panel and the toolbar's
+  // Step turn: stepping a stale world would show something that does not
+  // match the buffer being edited.
+  const bool canAct = !state.bufferDirty;
+
+  SimSession &session = state.session;
+  const int walkPhase = session.walkPhase(); // 0 idle, 1..5 active, 6 done.
+  const bool walkActive = session.walkActive();
+  const std::size_t systemCount = session.walkSystemCount();
+  const std::size_t systemsDone = session.walkSystemsDone();
+
+  // The status-bar message after a click: the walk's new position, plus the
+  // clock (the same readout the toolbar's Step turn gives).
+  auto statusNow = [&session]() {
+    const int phase = session.walkPhase();
+    std::string msg = "turn " + std::to_string(session.turnCount());
+    if (phase == 6) {
+      msg += ": complete";
+    } else {
+      msg += ": phase " + std::to_string(phase) + " of 5 next";
+      if (phase == 4) {
+        msg += " (" + std::to_string(session.walkSystemsDone()) + " / " +
+               std::to_string(session.walkSystemCount()) + " systems run)";
+      }
+    }
+    if (session.world() != nullptr) {
+      msg += ", t=" +
+             std::to_string(
+                 session.world()->now().time_since_epoch().count()) +
+             "s";
+    }
+    return msg;
+  };
+
+  // The canonical phase labels + what each does (docs/systems/scheduler.md).
+  static constexpr const char *kPhaseLabel[5] = {
+      "1  Snapshot prep", "2  Time advance", "3  Scheduled work",
+      "4  System update", "5  Event resolve"};
+  static constexpr const char *kPhaseDesc[5] = {
+      "no-op (the SIM-065 snapshot slot)",
+      "the world advances one step; time-driven state ages",
+      "due one-shot tasks run",
+      "the registered systems, in order",
+      "the event bus delivers the turn's queued events"};
+
+  // The phase-4 systems, in installSimulationSystems' registration order.
+  static constexpr const char *kSystemLabel[7] = {
+      "Movement", "Actions", "Perception", "Beliefs", "Knowledge",
+      "Objectives", "Decision loop"};
+  static constexpr const char *kSystemDesc[7] = {
+      "updateMovement: positions, door crossings, arrivals finalize",
+      "updateActions: start / progress / clear against final movement",
+      "updatePerception: read-only; enqueues ObservationMade",
+      "resolveObservations: this turn's observations become beliefs now",
+      "updateKnowledge: time-driven belief prune",
+      "generatePersonalObjectives: per-agent self-generated objectives",
+      "runDecisionLoop: selection + reconciliation (the M2 pipeline)"};
+
+  // --- Status line ----------------------------------------------------------
+  if (!walkActive && walkPhase == 0) {
+    ImGui::Text("Turn %d - ready; click a phase to begin",
+                session.turnCount() + 1);
+  } else if (walkPhase == 6) {
+    ImGui::Text("Turn %d - complete; click a phase to start the next",
+                session.turnCount());
+  } else {
+    ImGui::Text("Turn %d - phase %d of 5 is next", session.turnCount(),
+                walkPhase);
+  }
+  if (walkActive && walkPhase == 4) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%zu / %zu systems run)", systemsDone, systemCount);
+  }
+  ImGui::TextDisabled("one phase (or system) per click - a click runs up to "
+                      "that point; phases already run cannot be re-run");
+
+  // --- The phase table ------------------------------------------------------
+  if (ImGui::BeginTable("turn_phases", 3,
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable |
+                            ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn("Phase", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+    ImGui::TableSetupColumn("What it does", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableHeadersRow();
+
+    // Every "Run" button needs a unique ID: imgui derives a button's ID
+    // from its label, so five (or eleven) buttons labelled "Run" would
+    // collide as one conflicting ID. A per-row PushID gives each its own
+    // scope.
+    int rowId = 0;
+    for (int phase = 1; phase <= 5; ++phase) {
+      ImGui::TableNextRow();
+      ImGui::PushID(rowId++);
+
+      // Column 0: the phase label. Phase 3 carries a toggle to its due
+      // scheduled tasks; phase 4 a toggle to its systems. Phase 3's toggle
+      // is always present (the queue is usually empty - expanding then
+      // reads "none scheduled"); phase 4's only when there are systems.
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextUnformatted(kPhaseLabel[phase - 1]);
+      const bool schedExpandable = phase == 3;
+      const bool sysExpandable = phase == 4 && systemCount > 0;
+      if (schedExpandable || sysExpandable) {
+        ImGui::SameLine();
+        const bool expanded = schedExpandable ? state.turnScheduledExpanded
+                                              : state.turnPhase4Expanded;
+        if (ImGui::SmallButton(expanded ? "[-]" : "[+]")) {
+          if (schedExpandable) {
+            state.turnScheduledExpanded = !state.turnScheduledExpanded;
+          } else {
+            state.turnPhase4Expanded = !state.turnPhase4Expanded;
+          }
+        }
+      }
+
+      // Column 1: the Run button. Disabled when the phase is already past
+      // (no rewind) or the buffer is dirty (stale-world guard).
+      ImGui::TableSetColumnIndex(1);
+      const bool phasePast = walkActive && phase < walkPhase;
+      if (!canAct || phasePast) {
+        ImGui::BeginDisabled();
+      }
+      if (ImGui::Button("Run")) {
+        session.runUntilPhase(phase);
+        state.statusMessage = statusNow();
+      }
+      if (!canAct || phasePast) {
+        ImGui::EndDisabled();
+      }
+
+      // Column 2: what the phase does; a past phase is dimmed and marked.
+      ImGui::TableSetColumnIndex(2);
+      if (phasePast) {
+        ImGui::TextDisabled("%s  - done", kPhaseDesc[phase - 1]);
+      } else if (walkActive && phase == walkPhase) {
+        ImGui::TextUnformatted(kPhaseDesc[phase - 1]);
+      } else {
+        ImGui::TextDisabled("%s", kPhaseDesc[phase - 1]);
+      }
+      ImGui::PopID();
+
+      // Phase 3's due scheduled tasks, nested right under it. The queue is
+      // an extension point - nothing in the shipped sim schedules tasks -
+      // so this usually reads "none scheduled". Tasks run as one batch in
+      // phase 3, so there are no per-task Run buttons.
+      if (schedExpandable && state.turnScheduledExpanded) {
+        const std::vector<Scheduler::ScheduledTaskInfo> due =
+            session.dueScheduledTasks();
+        if (due.empty()) {
+          ImGui::TableNextRow();
+          ImGui::PushID(rowId++);
+          ImGui::TableSetColumnIndex(0);
+          ImGui::TextDisabled("    none scheduled");
+          ImGui::TableSetColumnIndex(2);
+          ImGui::TextDisabled("phase 3 runs the due batch as one substep");
+          ImGui::PopID();
+        } else {
+          for (std::size_t t = 0; t < due.size(); ++t) {
+            ImGui::TableNextRow();
+            ImGui::PushID(rowId++);
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("    - task #%zu", due[t].index);
+            // Column 1 (Action) stays empty: a task has no individual run
+            // - phase 3's Run button executes the whole due batch.
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextDisabled(
+                "due at %ss",
+                std::to_string(due[t].when.time_since_epoch().count()).c_str());
+            ImGui::PopID();
+          }
+        }
+      }
+
+      // Phase 4's expandable systems, nested right under it.
+      if (sysExpandable && state.turnPhase4Expanded) {
+        for (std::size_t sys = 0; sys < systemCount; ++sys) {
+          ImGui::TableNextRow();
+          ImGui::PushID(rowId++);
+
+          ImGui::TableSetColumnIndex(0);
+          ImGui::TextDisabled("    - %s",
+                              sys < 7 ? kSystemLabel[sys] : "System");
+
+          // A system is past when the walk is through it: already in phase
+          // 5, or in phase 4 with this system's index below the run count.
+          ImGui::TableSetColumnIndex(1);
+          const bool systemPast =
+              walkActive &&
+              (walkPhase > 4 ||
+               (walkPhase == 4 &&
+                static_cast<int>(sys) < static_cast<int>(systemsDone)));
+          if (!canAct || systemPast) {
+            ImGui::BeginDisabled();
+          }
+          if (ImGui::Button("Run")) {
+            session.runSystemThrough(static_cast<int>(sys));
+            state.statusMessage = statusNow();
+          }
+          if (!canAct || systemPast) {
+            ImGui::EndDisabled();
+          }
+
+          ImGui::TableSetColumnIndex(2);
+          const char *desc = sys < 7 ? kSystemDesc[sys] : "a registered system";
+          if (systemPast) {
+            ImGui::TextDisabled("%s  - done", desc);
+          } else {
+            ImGui::TextDisabled("%s", desc);
+          }
+          ImGui::PopID();
+        }
+      }
+    }
+    ImGui::EndTable();
+  }
 }
 
 void drawDecisionPanel(AppState &state) {
@@ -2512,9 +2756,10 @@ int runApp(const std::string &loadPath) {
                                     &pathsId, &inspectorId);
         ImGui::DockBuilderDockWindow(kWindowBlueprint, blueprintId);
         ImGui::DockBuilderDockWindow(kWindowPerception, perceptionId);
-        // Decision panel: a tab with Perception (same node = tab group),
-        // so the simulation view stays one docked region.
+        // Decision + Turn panels: tabs with Perception (same node = tab
+        // group), so the simulation views stay one docked region.
         ImGui::DockBuilderDockWindow(kWindowDecision, perceptionId);
+        ImGui::DockBuilderDockWindow(kWindowTurn, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
         ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
         ImGui::DockBuilderDockWindow(kWindowPaths, pathsId);
@@ -2566,8 +2811,19 @@ int runApp(const std::string &loadPath) {
 
     // Decision panel: wants + the decision probe + planner + action
     // vocabulary (SIM-018–025 integration; a tab with Perception).
-    ImGui::Begin(kWindowDecision);
-    drawDecisionPanel(state);
+    // Hidden until the turn walk reaches the Objectives system (Turn tab,
+    // phase 4): before that the agents hold no fresh beliefs, so the
+    // pipeline could only ever come back empty.
+    if (state.session.walkSystemsDone() >= kSystemIndexObjectives) {
+      ImGui::Begin(kWindowDecision);
+      drawDecisionPanel(state);
+      ImGui::End();
+    }
+
+    // Turn panel: the scheduler's turn lifecycle, phase by phase (a tab with
+    // Perception / Decision).
+    ImGui::Begin(kWindowTurn);
+    drawTurnPanel(state);
     ImGui::End();
 
     // Status bar.

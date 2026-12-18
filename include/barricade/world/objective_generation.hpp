@@ -392,11 +392,12 @@ private:
 /// \brief The per-turn generation system: every live character proposes,
 /// dedups and commits (or pools) its self-generated objectives.
 ///
-/// A \c SimTask (\c void(WorldState&)), registered as phase-4 system #4 —
-/// after \c updateKnowledge, before event resolution (D7; SIM-016's
-/// canonical order). It inherits the documented one-turn belief lag: this
-/// turn's perception installs beliefs in phase 5, after generation has run,
-/// so an agent acts on what it knew as of last turn's resolution.
+/// A \c SimTask (\c void(WorldState&)), registered in phase 4 after \c
+/// resolveObservations and \c updateKnowledge, before event resolution
+/// (D7; SIM-016's canonical order). The former one-turn belief lag is
+/// gone: \c resolveObservations installs this turn's perceptions as belief
+/// before generation runs, so an agent acts on what it knew as of **this
+/// turn's** resolution.
 ///
 /// Per run: the pool is cleared, then every live character is processed
 /// once in ascending token order (the SIM-012 rule — sorted walk, never entt

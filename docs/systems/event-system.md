@@ -22,13 +22,22 @@ published. They only both know `WorldState`, which owns the bus.
 
 Resolution is **queued only** (the ticket's decision point, resolved in
 favour of queued delivery): `publish()` never runs a handler, it enqueues.
-Delivery happens exclusively in **phase 5 of a simulation step** — queued
-until the phase boundary, then delivered. What queueing guarantees is that
-no handler ever observes a half-finished phase: by the time handlers run,
-time has advanced and every system of the step has run. (Handlers *may*
-observe each other's changes within one drain, in delivery order — the
-guarantee is consistency at the boundary, not a frozen snapshot.) This is
-the property gameplay interactions require.
+The ordinary resolution point is **phase 5 of a simulation step** — the
+whole queue drains at the phase boundary, after every system of the step
+has run, so a handler there never observes a half-finished phase.
+(Handlers *may* observe each other's changes within one drain, in delivery
+order — the guarantee is consistency at the boundary, not a frozen
+snapshot.) This is the property gameplay interactions require.
+
+A second, narrower seam is `resolveType<T>()`: it drains **only** the
+queued events of one type (in publication order) and leaves the rest
+queued, so a phase-4 system can resolve that type mid-phase. The canonical
+user is `resolveObservations` (system 4, right after `updatePerception`),
+which resolves this turn's `ObservationMade` into belief before generation
+and the decision loop read them — the one-turn belief lag is gone. A type
+resolved this way runs its handlers mid-phase, so its subscribers must be
+payload-only — read the event and their own component, never half-finished
+world state; `installKnowledge` is exactly that.
 
 ## Events vs scheduled tasks (the conceptual difference)
 
@@ -50,7 +59,7 @@ distinction is stated explicitly:
 |---|---|---|
 | Question | "at time T, do this" | "X happened — who cares?" |
 | Payload | none (a bare callback) | typed data struct |
-| Timing | runs when the clock reaches its due time (phase 3) | resolved at the step's phase-5 boundary; carries no time of its own |
+| Timing | runs when the clock reaches its due time (phase 3) | resolved at the bus's resolution point — the step's phase-5 boundary, or mid-phase via `resolveType<T>`; carries no time of its own |
 | Who invokes it | the scheduler, directly | the bus, dispatched by type to subscribers |
 | Audience | exactly one: the scheduler | any number of subscribers, unknown to the publisher |
 | Ownership | the scheduler's due queue | the world's bus |
@@ -144,8 +153,10 @@ snapshot of the moment of publication.
   destroyed. No history, no replay (SIM-065 owns replay, via state
   snapshots).
 - **Recursion guard (structural):** `publish()` never dispatches, and
-  phase 5 drains once per step — so a handler that republishes produces
-  exactly one delivery per step: a steady drip, never a cascade. This is
+  each resolution point drains once — phase 5's full resolve or a
+  mid-phase `resolveType<T>` — so a handler that republishes produces
+  exactly one delivery per resolution point: a steady drip, never a
+  cascade. This is
   SIM-004's anti-cascade rule extended to events; no iteration caps are
   needed because there is no recursion to bound.
 - **Drain-time mutation:** the queue and the subscriber list are

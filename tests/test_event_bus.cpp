@@ -264,6 +264,76 @@ TEST_CASE("EventBus: pending counts queued events until resolved",
   REQUIRE(bus.pending() == 0);
 }
 
+// ---------------------------------------------------------------------------
+// Subset resolution: resolveType<T> — the mid-phase resolution seam that
+// resolveObservations (phase 4, system 4) uses to install this turn's
+// observations without touching the rest of the queue.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("EventBus: resolveType delivers only the requested type, in "
+          "publication order, and keeps the rest queued",
+          "[events]") {
+  WorldState world;
+  EventBus bus;
+  std::vector<std::string> trace;
+  bus.subscribe<EntityCreated>(eventRecorder<EntityCreated>(trace, "created"));
+  bus.subscribe<ThreatDetected>(eventRecorder<ThreatDetected>(trace, "threat"));
+  bus.subscribe<EntityDestroyed>(eventRecorder<EntityDestroyed>(trace, "destroyed"));
+
+  // Interleaved publication: resolveType<EntityCreated> must deliver just
+  // the two EntityCreated, in order, and leave the rest queued untouched.
+  bus.publish(ThreatDetected{ThreatId{1}, CharacterId{2}});
+  bus.publish(EntityCreated{EntityId{3}});
+  bus.publish(EntityDestroyed{EntityId{4}});
+  bus.publish(EntityCreated{EntityId{5}});
+  REQUIRE(bus.pending() == 4);
+
+  bus.resolveType<EntityCreated>(world);
+  REQUIRE(trace == std::vector<std::string>({"created", "created"}));
+  REQUIRE(bus.pending() == 2); // threat + destroyed, still queued
+
+  // A full resolve then delivers the survivors, in their original order.
+  bus.resolve(world);
+  REQUIRE(trace == std::vector<std::string>({"created", "created", "threat",
+                                             "destroyed"}));
+  REQUIRE(bus.pending() == 0);
+}
+
+TEST_CASE("EventBus: resolveType on an empty queue is a no-op", "[events]") {
+  WorldState world;
+  EventBus bus;
+  int calls = 0;
+  bus.subscribe<EntityCreated>(
+      [&](const EntityCreated &, WorldState &) { ++calls; });
+  bus.resolveType<EntityCreated>(world);
+  REQUIRE(calls == 0);
+  REQUIRE(bus.pending() == 0);
+}
+
+TEST_CASE("EventBus: resolveType defers mid-drain publications to the next "
+          "resolution",
+          "[events]") {
+  WorldState world;
+  EventBus &bus = world.events(); // handlers publish via w.events()
+  std::vector<std::string> trace;
+  bus.subscribe<EntityCreated>([&](const EntityCreated &, WorldState &w) {
+    trace.push_back("created");
+    w.events().publish(EntityDestroyed{EntityId{7}}); // mid-drain
+  });
+  bus.subscribe<EntityDestroyed>(
+      eventRecorder<EntityDestroyed>(trace, "destroyed"));
+
+  bus.publish(EntityCreated{EntityId{1}});
+  bus.resolveType<EntityCreated>(world);
+  // The EntityCreated delivered; its mid-drain EntityDestroyed waits.
+  REQUIRE(trace == std::vector<std::string>({"created"}));
+  REQUIRE(bus.pending() == 1);
+
+  bus.resolve(world);
+  REQUIRE(trace == std::vector<std::string>({"created", "destroyed"}));
+  REQUIRE(bus.pending() == 0);
+}
+
 TEST_CASE("EventBus: copying duplicates queues and subscriptions independently",
           "[events]") {
   WorldState world;

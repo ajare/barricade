@@ -104,6 +104,28 @@ namespace barricade {
 /// every step.
 using SimTask = std::function<void(WorldState &)>;
 
+/// \brief The five phases of one \c Scheduler::step(), in order.
+///
+/// The step lifecycle made public, so a turn can be driven **phase by
+/// phase**: a \c Scheduler::StepCursor runs these in order — one
+/// \c StepCursor::runNext() per substep — and \c Scheduler::step() is the
+/// cursor run to completion, so the two cannot diverge. Phase 4
+/// (\c kSystemUpdate) contributes one cursor substep **per registered
+/// system**; \c StepCursor::nextSystemIndex() names the system a substep
+/// will run, for callers that step the systems individually (the blueprint
+/// editor's expandable system update).
+///
+/// The numeric order is the execution order; \c kCount is the sentinel
+/// (never a real phase).
+enum class StepPhase : std::uint8_t {
+  kSnapshotPreparation, ///< Phase 1 — no-op extension point (SIM-065's slot).
+  kTimeAdvancement,     ///< Phase 2 — advance the clock by one step.
+  kScheduledWork,       ///< Phase 3 — run the due one-shot tasks.
+  kSystemUpdate,        ///< Phase 4 — run the registered systems, in order.
+  kEventResolution,     ///< Phase 5 — resolve the event bus.
+  kCount                ///< Sentinel: never a real phase.
+};
+
 /// \brief Fixed-step simulation clock and system scheduler.
 ///
 /// Owns behaviour only — the ordered system list and the one-shot
@@ -113,6 +135,8 @@ using SimTask = std::function<void(WorldState &)>;
 /// independently); treat a scheduler as belonging to one simulation run.
 class Scheduler {
 public:
+  class StepCursor; // Defined below; beginStep() returns it by value.
+
   /// \brief Construct a scheduler with the given fixed step size.
   ///
   /// \param step Length of one simulation step in simulation time. Must
@@ -146,14 +170,126 @@ public:
   /// due scheduled tasks, system updates, event resolution (bus drain).
   /// See the file-level documentation.
   ///
+  /// This is \c beginStep()'s cursor run to completion — the phase logic
+  /// lives in \c StepCursor::runNext(), so \c step() and the phase-by-phase
+  /// walk are the same code and cannot diverge.
+  ///
   /// \return \c Status::kOk on a completed step; \c Status::kFailure with
   /// no side effects if the step size is non-positive, or (from phase 2)
   /// if the world's time advancement fails — in which case no scheduled
   /// task and no system runs.
   Status step(WorldState &world);
 
+  /// \brief Begin one step, driven phase by phase.
+  ///
+  /// Returns a \c StepCursor positioned at the step's first substep. The
+  /// registered-system count is captured here — the anti-cascade rule: a
+  /// system added during the step (by a task or by another system) starts
+  /// running on the next one. Drive the cursor with
+  /// \c StepCursor::runNext(); \c step() is the cursor run to completion.
+  ///
+  /// The cursor **borrows this scheduler**: it must not outlive it. A
+  /// default-constructed \c StepCursor is spent and detached (safe to
+  /// discard); only \c beginStep() produces a live cursor.
+  StepCursor beginStep();
+
   /// \brief The fixed step size this scheduler advances time by.
   SimDuration stepSize() const noexcept;
+
+  /// \brief How many systems are registered (the phase-4 width).
+  ///
+  /// The systems that will run in the next step's system update, in
+  /// registration order. A system added during a step starts on the next
+  /// one (the anti-cascade rule), so this is the *current* registration
+  /// count; a \c StepCursor captures its own copy at \c beginStep().
+  std::size_t systemCount() const noexcept { return systems_.size(); }
+
+  /// \brief A scheduled task's inspectable identity: its due time and its
+  /// position in the (due time, insertion order) queue — the run order
+  /// phase 3 gives it. The task body is an opaque \c SimTask with no name
+  /// to show, so this is all an inspection UI can render per task.
+  struct ScheduledTaskInfo {
+    SimTimePoint when; ///< Due time; runs on the first step reaching it.
+    std::size_t index; ///< Position in the due queue (0 = first to run).
+  };
+
+  /// \brief The scheduled tasks due at \c now (due time \c <= now), in the
+  /// order phase 3 runs them — a read-only peek at what the next scheduled
+  /// work substep would execute. Mirrors \c runScheduledWork's due
+  /// condition and order exactly, but **does not drain the queue**: the
+  /// tasks still run at the next phase 3. Tasks due in the future are not
+  /// included (they are not due yet).
+  ///
+  /// \param now the simulation clock to test due times against (the
+  ///   world's \c now()); the scheduler owns no clock of its own.
+  std::vector<ScheduledTaskInfo> dueTasks(SimTimePoint now) const;
+
+  /// \brief A cursor over one step, driven phase by phase.
+  ///
+  /// Created by \c beginStep(); it walks the step's substeps in order —
+  /// phase 1, 2 and 3 (one substep each), then phase 4 (one substep **per
+  /// registered system**), then phase 5 — one \c runNext() per substep,
+  /// with \c step()'s exact semantics: the system count is captured at
+  /// \c beginStep() (the anti-cascade rule), the due-task batch is fixed
+  /// when phase 3 runs, and a phase-2 failure spends the cursor (no later
+  /// substep runs). Because \c step() is this cursor run to completion, a
+  /// fully driven cursor is bit-identical to \c step().
+  ///
+  /// The cursor borrows its scheduler and must not outlive it; it holds no
+  /// simulation state of its own.
+  class StepCursor {
+  public:
+    /// \brief A spent, unattached cursor. \c runNext() is a no-op failure
+    /// and \c nextPhase() is \c StepPhase::kCount until \c beginStep()
+    /// reinitialises it.
+    StepCursor() = default;
+
+    /// \brief Run the next substep of the step.
+    ///
+    /// Phases 1 and 3–5 run exactly as \c step() runs them; phase 4 runs
+    /// exactly one registered system — the one \c nextSystemIndex() names.
+    /// A phase-2 failure spends the cursor and returns the world's status.
+    ///
+    /// \return \c Status::kOk when a substep ran; the phase-2 failure
+    /// status when the clock rejected the advance (the cursor is then
+    /// spent); \c Status::kFailure when the cursor is already spent (no
+    /// substep runs — the walk cannot rewind).
+    Status runNext(WorldState &world);
+
+    /// \brief The phase of the next substep, or \c StepPhase::kCount when
+    /// the cursor is spent.
+    StepPhase nextPhase() const noexcept;
+
+    /// \brief The registration-order index of the next system substep
+    /// (phase 4), or \c systemCount() when no system substep is pending
+    /// (the cursor is before, past, or done with the systems). Meaningful
+    /// only while \c nextPhase() is \c StepPhase::kSystemUpdate.
+    std::size_t nextSystemIndex() const noexcept;
+
+    /// \brief The phase-4 width captured at \c beginStep() — the number of
+    /// systems that will run in this step's system update.
+    std::size_t systemCount() const noexcept { return systemCount_; }
+
+    /// \brief True when every substep has run (or a phase-2 failure spent
+    /// the cursor). A spent cursor never rewinds.
+    bool done() const noexcept { return done_; }
+
+  private:
+    friend class Scheduler;
+
+    Scheduler *scheduler_ = nullptr;         ///< The owning scheduler; never
+                                             ///< null while \c !done(). The
+                                             ///< cursor borrows it and drains
+                                             ///< its due queue, so it is not
+                                             ///< const.
+    std::size_t systemCount_ = 0;          ///< Captured at beginStep().
+    std::size_t substep_ = 0;              ///< Flat position: 0 = snapshot,
+                                           ///< 1 = time, 2 = scheduled,
+                                           ///< 3 .. 3+systemCount_-1 = the
+                                           ///< systems, 3+systemCount_ =
+                                           ///< resolve.
+    bool done_ = true;                     ///< Default-constructed = spent.
+  };
 
 private:
   /// One scheduled task, kept in (due time, insertion order).
@@ -165,6 +301,13 @@ private:
 
   /// Insert \c entry into \c due_ keeping it sorted by (when, seq).
   void insertEntry(Entry entry);
+
+  /// Run phase 3: the scheduled work whose due time \c world.now() has
+  /// reached, in (due time, insertion order), then discard it (one-shot).
+  /// The run set is fixed when this is called: tasks scheduled during
+  /// phases 3–4 run on the next step. Shared by \c step() (via the cursor)
+  /// so the batch semantics live in one place.
+  void runScheduledWork(WorldState &world);
 
   SimDuration step_;            ///< Fixed step length; validated positive at every step().
   std::vector<SimTask> systems_; ///< Registration order.

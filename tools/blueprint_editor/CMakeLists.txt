@@ -30,11 +30,30 @@ target_compile_features(nlohmann_json INTERFACE cxx_std_20)
 # Found before the imgui target because imgui's GLFW backend needs
 # GLFW's headers; source-built prefixes export plain `glfw` without the
 # namespaced alias, so provide the alias ourselves.
+#
+# OPTIONAL, not REQUIRED: the app shell (imgui + GLFW + nfd) needs these,
+# but editor_lib and the [editor] tests do not — they are pure logic over
+# barricade_core. Probing (QUIET) and gating the GUI on the result keeps a
+# headless box (CI, sanitizer, a Wayland-only dev machine without the dev
+# headers) able to build and test editor_lib, while a GLFW-equipped box
+# builds the app exactly as before. See BARRICADE_EDITOR_HAS_GUI below.
 # ---------------------------------------------------------------------------
-find_package(glfw3 3.3 REQUIRED)
+find_package(glfw3 3.3 QUIET)
 if(NOT TARGET glfw3::glfw AND TARGET glfw)
   add_library(glfw3::glfw ALIAS glfw)
 endif()
+if(glfw3_FOUND OR TARGET glfw OR TARGET glfw3::glfw)
+  set(BARRICADE_EDITOR_HAS_GUI ON)
+else()
+  set(BARRICADE_EDITOR_HAS_GUI OFF)
+  message(STATUS
+    "GLFW 3.3 not found — the blueprint_editor app shell (imgui/GLFW/GL + "
+    "nfd) will NOT be built. editor_lib and the [editor] tests still build "
+    "and run (they are pure logic over barricade_core). Install libglfw3-dev "
+    "(Debian/Ubuntu) to build the GUI.")
+endif()
+
+if(BARRICADE_EDITOR_HAS_GUI)
 
 # ---------------------------------------------------------------------------
 # Vendored dear imgui, docking branch, pinned commit. See
@@ -169,8 +188,12 @@ add_subdirectory(
   ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/nfd
   ${CMAKE_CURRENT_BINARY_DIR}/nfd)
 
+endif() # BARRICADE_EDITOR_HAS_GUI — imgui + nfd (the app shell's deps)
+
 # ---------------------------------------------------------------------------
-# editor_lib: the testable core of the tool.
+# editor_lib: the testable core of the tool. Built unconditionally: pure
+# logic over barricade_core + nlohmann, no imgui/GLFW/GL. The [editor]
+# tests link this and run even where the GUI cannot build.
 # ---------------------------------------------------------------------------
 add_library(editor_lib STATIC
   src/editor_buffer.cpp
@@ -185,6 +208,8 @@ target_include_directories(editor_lib PUBLIC
 )
 target_link_libraries(editor_lib PUBLIC barricade_core nlohmann_json)
 target_compile_features(editor_lib PUBLIC cxx_std_20)
+
+if(BARRICADE_EDITOR_HAS_GUI)
 
 # ---------------------------------------------------------------------------
 # blueprint_editor: the app shell (imgui docking + GLFW + OpenGL3).
@@ -234,3 +259,5 @@ add_custom_target(check_fixtures
   DEPENDS blueprint_editor
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
+endif() # BARRICADE_EDITOR_HAS_GUI — the app shell + its fixture smoke test

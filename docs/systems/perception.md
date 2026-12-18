@@ -97,10 +97,11 @@ Properties the loop pins:
 
 `ObservationMade` carries the whole `Observation` by value (the catalog's
 three-place change: payload + `AnyEvent` + trait). Generated in the system
-phase, enqueued, delivered by type in phase 5 of the same step, consumed by
-subscribers, discarded. An agent that is not listening at generation time
-loses the observation forever — the bus is a notification channel, not a
-store. The placeholder `ThreatDetected` stays untouched for SIM-039+.
+phase, enqueued, and resolved by type into belief by `resolveObservations`
+(system 4, via the bus's `resolveType`) in the same step — right after
+perception — then discarded. An agent that is not listening at resolution
+time loses the observation forever — the bus is a notification channel, not
+a store. The placeholder `ThreatDetected` stays untouched for SIM-039+.
 
 ## Determinism
 

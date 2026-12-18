@@ -118,6 +118,19 @@ void installKnowledge(WorldState &world) {
       });
 }
 
+void resolveObservations(WorldState &world) {
+  // Deliver this turn's ObservationMade events now — not in phase 5 — so
+  // installKnowledge's handler installs them as belief before generation
+  // and the decision loop read them (the one-turn belief lag is gone).
+  // Only observations resolve here: the action executor's stamps and the
+  // decision loop's discards stay queued for phase 5, so their delivery
+  // timing is unchanged. Perception has already run this turn, so every
+  // observation of the turn is in the queue; resolving after all perception
+  // runs keeps belief from feeding perception within a turn (fairness
+  // point 3, simulation.hpp).
+  world.events().resolveType<ObservationMade>(world);
+}
+
 void updateKnowledge(WorldState &world) {
   const SimTimePoint now = world.now();
   for (const EntityId holder : knowledgeHolders(world)) {
