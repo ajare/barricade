@@ -27,6 +27,7 @@ add_executable(barricade_tests
   test_doors.cpp
   test_characters.cpp
   test_attributes.cpp
+  test_personality.cpp
   test_movement.cpp
   test_navigation.cpp
   test_orders.cpp

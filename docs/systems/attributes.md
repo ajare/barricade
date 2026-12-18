@@ -85,7 +85,8 @@ reserved for:
 
 ```cpp
 struct CharacterProperties {
-  AttributeSet attributes = AttributeSet::neutral();
+  AttributeSet attributes = AttributeSet::neutral();                     // SIM-030
+  PersonalityDefinition personality = PersonalityDefinition::neutral(); // SIM-031
 };
 ```
 
@@ -104,11 +105,14 @@ struct CharacterProperties {
   compiles unchanged and means "an average character". SIM-010's deferred
   `tryCreate` question is discharged by this placement: the definition's
   only fallible content is validate-once itself, so a definition-level
-  validation factory would be ceremony. It gets its real revisit if SIM-031's
-  personality content makes one worthwhile.
+  validation factory would be ceremony. SIM-031 exercised that revisit and
+  declined the factory again — both members are validate-once and no
+  cross-member invariant is justified — so the revisit is closed
+  ([SIM-031 proposal](../proposals/sim-031-personality-definitions.md) §5 Q4).
 - **Separation from the other M3 content is structural.**
   `CharacterProperties` gains exactly one member per content type, when
-  its ticket lands: personality (SIM-031) will be a sibling member;
+  its ticket lands: personality (SIM-031) landed as a sibling member
+  ([personality.md](personality.md));
   physical condition (SIM-032) is *current* bodily state and lands as
   runtime state beside `CharacterState`, not here; psychology (SIM-033) is
   runtime state; skills have no ticket and are deliberately absent.
@@ -186,8 +190,10 @@ can be compile-time constants where it matters. The catalog hop in
 - **No runtime attribute state** — no mutation API, no progression path
   (the plan's open question stays open; a runtime overlay would land
   there).
-- **No personality, psychology, condition or relationship content** —
-  their tickets' billing; `CharacterProperties` gains only `attributes`.
+- **No psychology, condition or relationship content** — their tickets'
+  billing; personality (SIM-031) is a sibling member of
+  `CharacterProperties` ([personality.md](personality.md)), not this
+  module's.
 - **No definition serialisation** — the codebase has none; attribute data
   rides whatever definition-loading path exists when one is needed.
 - **No editor change** — the definition shape the editor builds keeps
@@ -202,6 +208,8 @@ can be compile-time constants where it matters. The catalog hop in
 - Code: `include/barricade/world/attribute.hpp`,
   `include/barricade/world/character.hpp`, `src/world/character.cpp`
 - Tests: `tests/test_attributes.cpp` (tag `[attribute]`)
+- Related: [personality.md](personality.md) (SIM-031's tendency layer and
+  the sibling `CharacterProperties` member)
 - Precedents: [characters.md](characters.md) (the definition/runtime split
   and the catalog), [rooms.md](rooms.md) (validate-once definitions),
   [objectives.md](objectives.md) (the attribute posture, SIM-022 §3.9)

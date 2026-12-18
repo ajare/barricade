@@ -64,6 +64,24 @@ and physical condition (SIM-032) says how its body currently allows it
 to act.
 _Avoid_: skill, trait, stat, characteristic
 
+### Personality
+
+**Personality**:
+An agent's authored behavioural tendencies — risk preference, sociability,
+caution and emotional stability (SIM-031). Signed on a −100…+100 scale
+where 0 means no leaning; authored data: part of the character definition,
+validated at construction, never runtime state. Personality says how an
+agent *tends to behave*; attributes say what it *can* do, and psychology
+(SIM-033) says how it currently *feels*.
+_Avoid_: mood, emotion, attribute
+
+**Trait**:
+One behavioural tendency dimension of personality (SIM-031): risk
+preference, sociability, caution or emotional stability. A trait is always
+a personality dimension — never a capability; calling an attribute a trait
+is the conflation SIM-031 exists to prevent.
+_Avoid_: attribute, skill, stat
+
 ### Movement
 
 **Movement**:

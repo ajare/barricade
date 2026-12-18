@@ -181,4 +181,32 @@ const AttributeSet *findAttributeSet(const WorldState &world,
   return &definition->properties.attributes;
 }
 
+const PersonalityDefinition *findPersonalityDefinition(const WorldState &world,
+                                                       EntityId id) noexcept {
+  // The findAttributeSet chain: the personality lives in the definition,
+  // so the query resolves the reference and reads through it. Fail-safe at
+  // every step (the header's contract).
+  if (!world.entities().valid(id)) {
+    return nullptr;
+  }
+  entt::entity entity{};
+  if (!EntityRegistry::tokenToEntt(id, entity)) {
+    return nullptr;
+  }
+  const CharacterState *state =
+      world.entities().enttRegistry().try_get<CharacterState>(entity);
+  if (state == nullptr) {
+    return nullptr;
+  }
+  // The catalog is append-only and spawn validated the definition, so a
+  // live character's definition always resolves; the null check keeps the
+  // fail-safe posture should that ever stop holding.
+  const CharacterDefinition *definition =
+      world.catalog().get<CharacterDefinition>(state->definition);
+  if (definition == nullptr) {
+    return nullptr;
+  }
+  return &definition->properties.personality;
+}
+
 } // namespace barricade

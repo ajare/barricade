@@ -60,6 +60,7 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/attribute.hpp"
+#include "barricade/world/personality.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -87,28 +88,41 @@ class WorldState; ///< Free functions below take it by reference only.
 /// and every construction site predating SIM-030 keep compiling and mean
 /// "average across the board".
 ///
-/// Later milestones add siblings here — SIM-031 personality. Physical
-/// condition (SIM-032) is *current* bodily state and lands as runtime
-/// state beside \c CharacterState, not here; skills have no ticket and
-/// are deliberately absent (the attributes/personality/condition
+/// Personality is the second content (SIM-031): a validate-once \c
+/// PersonalityDefinition of four behavioural tendencies (risk preference,
+/// sociability, caution, emotional stability) on the signed −100…+100
+/// scale, neutral (all-0, "no leaning") until authored. Attributes say
+/// what the character *can* do; personality says how it *tends to
+/// behave* — the two are independent axes, never derived from one another
+/// (SIM-031 proposal §3.5).
+///
+/// Physical condition (SIM-032) is *current* bodily state and lands as
+/// runtime state beside \c CharacterState, not here; skills have no ticket
+/// and are deliberately absent (the attributes/personality/condition
 /// separation is structural: this struct gains exactly one member per
 /// content type, when its ticket lands).
 struct CharacterProperties {
   /// The validated attribute set; neutral until authored (SIM-030).
   AttributeSet attributes = AttributeSet::neutral();
+  /// The validated personality; neutral (no leaning) until authored
+  /// (SIM-031). Independent of the attribute set — never derived from it.
+  PersonalityDefinition personality = PersonalityDefinition::neutral();
 };
 
 /// \brief Immutable definition of a character type: name, properties.
 ///
 /// Value type: copyable, no identity, no behaviour. Unlike \c
 /// RoomDefinition there is no \c tryCreate: the definition's only
-/// fallible content — the attribute set — is validate-once itself
-/// (attribute.hpp), so a definition built from any \c CharacterProperties
-/// already satisfies its invariants and a definition-level validation
-/// factory would be ceremony. That is SIM-010's deferred revisit question,
-/// discharged by SIM-030 (proposal §5 Q2); it gets its real revisit if
-/// SIM-031's personality content makes a definition-level factory
-/// worthwhile.
+/// fallible content — the attribute set and the personality — is
+/// validate-once itself (attribute.hpp, personality.hpp), so a definition
+/// built from any \c CharacterProperties already satisfies its invariants
+/// and a definition-level validation factory would be ceremony. That is
+/// SIM-010's deferred revisit question, discharged by SIM-030 (proposal
+/// §5 Q2); SIM-031 exercised the real revisit it reserved and declined
+/// the factory again — both members are validate-once and no cross-member
+/// invariant is justified (attributes↔personality independence is exactly
+/// what SIM-031's ticket demands), so the revisit is closed
+/// (SIM-031 proposal §5 Q4).
 ///
 /// \c name describes the **type**, not the instance ("Guard"): two spawned
 /// characters share one definition id. It is never used for identity or
@@ -304,5 +318,25 @@ const AgentState *findAgent(const WorldState &world, EntityId id) noexcept;
 /// signature change. Only \c CharacterState resolves for now.
 const AttributeSet *findAttributeSet(const WorldState &world,
                                      EntityId id) noexcept;
+
+/// \brief The personality of the agent's definition, or \c nullptr.
+///
+/// The single resolution path for personality access (SIM-031's
+/// counterpart of \c findAttributeSet): token validity → live entity → \c
+/// CharacterState → catalog definition → \c properties.personality. Null
+/// at any step — invalid, stale, foreign or garbage tokens, dead entities,
+/// and live entities without a \c CharacterState — the \c
+/// findCharacter/\c findAgent/\c findAttributeSet safety posture (never
+/// throws, never UB). Consumers (SIM-033's fear, SIM-035's relationships,
+/// SIM-036/037's modifiers) go through here instead of re-deriving the
+/// component → catalog → definition chain at every call site.
+///
+/// The parameter is \c EntityId per the \c findAgent/\c findAttributeSet
+/// precedent: a \c CharacterId converts implicitly (SIM-001 upcast), and
+/// future agent kinds resolve through the same signature once their state
+/// components exist — no signature change. Only \c CharacterState resolves
+/// for now.
+const PersonalityDefinition *findPersonalityDefinition(const WorldState &world,
+                                                       EntityId id) noexcept;
 
 } // namespace barricade

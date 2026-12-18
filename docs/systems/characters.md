@@ -30,9 +30,9 @@ Character *types* are authored data, never entities:
 - **`CharacterDefinition`** — immutable value: a diagnostic `name`
   (describes the type, not the instance; duplicates allowed) and
   `CharacterProperties` — SIM-010's deliberately empty placeholder, now
-  carrying its first content: the validate-once `AttributeSet` of SIM-030
-  (see [attributes.md](attributes.md)); SIM-031 personality will land as a
-  sibling member.
+  carrying its content: the validate-once `AttributeSet` of SIM-030 (see
+  [attributes.md](attributes.md)) and the validate-once
+  `PersonalityDefinition` of SIM-031 (see [personality.md](personality.md)).
 - **`AgentCatalog`** — owned by `WorldState` (`world.catalog()`), the
   character-side analogue of the `Blueprint` for rooms. `add<Def>` moves
   the definition in and issues an `AgentDefinitionId` from 1; `get<Def>`
@@ -99,6 +99,7 @@ not an orchestrator):
 | `findCharacter(world, id)` | The `CharacterState`, or `nullptr` for invalid/stale/foreign/garbage tokens and non-characters — the `EntityRegistry::valid` safety posture; never throws, never UB. |
 | `findAgent(world, id)` | Cross-kind read for systems that treat characters and threats alike (SIM-013): resolves a character's composed `AgentState`, or a standalone `AgentState` component for future agent kinds. |
 | `findAttributeSet(world, id)` | The attributes of the agent's definition (SIM-030): resolves character → definition → `properties.attributes`, or null under the same fail-safe semantics. The single resolution path for attribute access; `EntityId`-typed so SIM-039's threats resolve through the same signature. See [attributes.md](attributes.md). |
+| `findPersonalityDefinition(world, id)` | The personality of the agent's definition (SIM-031): resolves character → definition → `properties.personality`, or null under the same fail-safe semantics. The single resolution path for personality access; `EntityId`-typed so future agent kinds resolve through the same signature. See [personality.md](personality.md). |
 
 The `definition` field is immutable for life: an agent's kind does not
 change mid-simulation, and no API exposes it for mutation.
@@ -121,11 +122,18 @@ change mid-simulation, and no API exposes it for mutation.
   the member level, so `CharacterDefinition` stays an aggregate and the
   definition-level factory was declined as ceremony (the revisit is
   recorded in the [SIM-030 proposal](../proposals/sim-030-character-attributes.md)
-  §5 Q2, with its real revisit reserved for SIM-031's content).
-- **SIM-031/032** add personality (a sibling `CharacterProperties` member)
-  and physical condition (runtime state beside `CharacterState`) —
-  [attributes.md](attributes.md) records where each lands and why the
-  separation is structural.
+  §5 Q2). SIM-031 exercised that revisit and declined the factory again —
+  both members are validate-once and no cross-member invariant is
+  justified, so the revisit is closed ([SIM-031 proposal](../proposals/sim-031-personality-definitions.md)
+  §5 Q4).
+- **SIM-031 (personality)** must fill a sibling `CharacterProperties`
+  member with validated content. **Discharged**: SIM-031 shipped the
+  validate-once `PersonalityDefinition` — attributes and personality are
+  independent axes, never derived from one another (see
+  [personality.md](personality.md)).
+- **SIM-032 (physical condition)** adds *current* bodily state as runtime
+  state beside `CharacterState` — [attributes.md](attributes.md) records
+  where each lands and why the separation is structural.
 
 ## Determinism
 
@@ -151,6 +159,9 @@ worlds yields identical ids and state (pinned by
 - No attribute effects or runtime attribute state — attributes are
   definition-side data (SIM-030, see [attributes.md](attributes.md));
   wiring them into systems is SIM-036's.
+- No personality effects or runtime personality state — personality is
+  definition-side data (SIM-031, see [personality.md](personality.md));
+  wiring it into decisions is SIM-036/037's.
 
 ## References
 
@@ -159,7 +170,8 @@ worlds yields identical ids and state (pinned by
 - Code: `include/barricade/world/character.hpp`, `src/world/character.cpp`
 - Tests: `tests/test_characters.cpp` (tag `[character]`)
 - Related: [attributes.md](attributes.md) (SIM-030's attribute layer and
-  the `CharacterProperties` content it fills)
+  the `CharacterProperties` content it fills), [personality.md](personality.md)
+  (SIM-031's tendency layer and its sibling member)
 - Precedents: [entity-system.md](entity-system.md) (identity and the
   seam), [doors.md](doors.md) (the definition/runtime split pattern),
   [rooms.md](rooms.md) (validate-once definitions)
