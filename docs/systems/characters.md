@@ -28,9 +28,11 @@ is the identity, and the components attach to it through the documented
 Character *types* are authored data, never entities:
 
 - **`CharacterDefinition`** — immutable value: a diagnostic `name`
-  (describes the type, not the instance; duplicates allowed) and a
-  deliberately empty `CharacterProperties` placeholder (the named home for
-  SIM-030 attributes, SIM-031 personality, …).
+  (describes the type, not the instance; duplicates allowed) and
+  `CharacterProperties` — SIM-010's deliberately empty placeholder, now
+  carrying its first content: the validate-once `AttributeSet` of SIM-030
+  (see [attributes.md](attributes.md)); SIM-031 personality will land as a
+  sibling member.
 - **`AgentCatalog`** — owned by `WorldState` (`world.catalog()`), the
   character-side analogue of the `Blueprint` for rooms. `add<Def>` moves
   the definition in and issues an `AgentDefinitionId` from 1; `get<Def>`
@@ -96,6 +98,7 @@ not an orchestrator):
 | `setLocation(world, id, room, pos)` | The only mutation path for `AgentState`. Same validation (definition irrelevant); atomic swap on success, nothing on failure. Rejects invalid/stale/foreign tokens and live entities without a `CharacterState` (kind confusion is rejected by the component check). |
 | `findCharacter(world, id)` | The `CharacterState`, or `nullptr` for invalid/stale/foreign/garbage tokens and non-characters — the `EntityRegistry::valid` safety posture; never throws, never UB. |
 | `findAgent(world, id)` | Cross-kind read for systems that treat characters and threats alike (SIM-013): resolves a character's composed `AgentState`, or a standalone `AgentState` component for future agent kinds. |
+| `findAttributeSet(world, id)` | The attributes of the agent's definition (SIM-030): resolves character → definition → `properties.attributes`, or null under the same fail-safe semantics. The single resolution path for attribute access; `EntityId`-typed so SIM-039's threats resolve through the same signature. See [attributes.md](attributes.md). |
 
 The `definition` field is immutable for life: an agent's kind does not
 change mid-simulation, and no API exposes it for mutation.
@@ -110,9 +113,19 @@ change mid-simulation, and no API exposes it for mutation.
 - **SIM-039 (threats)** adds `ThreatDefinition` to the catalog variant,
   `ThreatState` beside `CharacterState`, and `spawnThreat` beside
   `spawnCharacter` — sharing the id domain, catalog and `AgentState`.
-- **SIM-030/031/032** fill `CharacterProperties` with validated content;
-  a `tryCreate`-style validation factory becomes worth adding then (the
-  name-plus-empty-struct present has nothing to validate).
+- **SIM-030 (attributes)** must fill `CharacterProperties` with validated
+  content, and a `tryCreate`-style validation factory on the definition
+  becomes worth considering then (the name-plus-empty-struct present has
+  nothing to validate). **Discharged**: SIM-030 shipped the validate-once
+  `AttributeSet` inside `CharacterProperties` — validation is structural at
+  the member level, so `CharacterDefinition` stays an aggregate and the
+  definition-level factory was declined as ceremony (the revisit is
+  recorded in the [SIM-030 proposal](../proposals/sim-030-character-attributes.md)
+  §5 Q2, with its real revisit reserved for SIM-031's content).
+- **SIM-031/032** add personality (a sibling `CharacterProperties` member)
+  and physical condition (runtime state beside `CharacterState`) —
+  [attributes.md](attributes.md) records where each lands and why the
+  separation is structural.
 
 ## Determinism
 
@@ -135,6 +148,9 @@ worlds yields identical ids and state (pinned by
   publisher — SIM-012's movement system is it
   ([movement.md](movement.md)).
 - No per-instance naming, no definition removal, no definition mutation.
+- No attribute effects or runtime attribute state — attributes are
+  definition-side data (SIM-030, see [attributes.md](attributes.md));
+  wiring them into systems is SIM-036's.
 
 ## References
 
@@ -142,6 +158,8 @@ worlds yields identical ids and state (pinned by
 - Ticket: [#10 — SIM-010](https://github.com/ajare/barricade/issues/10)
 - Code: `include/barricade/world/character.hpp`, `src/world/character.cpp`
 - Tests: `tests/test_characters.cpp` (tag `[character]`)
+- Related: [attributes.md](attributes.md) (SIM-030's attribute layer and
+  the `CharacterProperties` content it fills)
 - Precedents: [entity-system.md](entity-system.md) (identity and the
   seam), [doors.md](doors.md) (the definition/runtime split pattern),
   [rooms.md](rooms.md) (validate-once definitions)

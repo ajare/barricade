@@ -59,6 +59,7 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/status.hpp"
 #include "barricade/core/vec2.hpp"
+#include "barricade/world/attribute.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -75,29 +76,46 @@ class WorldState; ///< Free functions below take it by reference only.
 // Definitions (authored, immutable)
 // ---------------------------------------------------------------------------
 
-/// \brief Character properties — deliberately empty placeholder (SIM-010).
+/// \brief Character properties: the authored content of a character
+/// definition (SIM-030 fills SIM-010's placeholder).
 ///
-/// Exists so later milestones have a named, typed home for character
-/// content (SIM-030 attributes, SIM-031 personality, SIM-032 physical
-/// condition, …) without changing the definition's shape. No content is
-/// defined here: nothing consumes character properties yet. Precedent:
-/// \c RoomProperties.
-struct CharacterProperties {};
+/// Attributes are the first content: a validate-once \c AttributeSet (see
+/// attribute.hpp — every instance holds seven values in the 0--100 range,
+/// so no invalid set can exist here), neutral (all-50, "an average
+/// character") until authored. The neutral member default keeps the
+/// aggregate's default construction meaningful: \c CharacterProperties{}
+/// and every construction site predating SIM-030 keep compiling and mean
+/// "average across the board".
+///
+/// Later milestones add siblings here — SIM-031 personality. Physical
+/// condition (SIM-032) is *current* bodily state and lands as runtime
+/// state beside \c CharacterState, not here; skills have no ticket and
+/// are deliberately absent (the attributes/personality/condition
+/// separation is structural: this struct gains exactly one member per
+/// content type, when its ticket lands).
+struct CharacterProperties {
+  /// The validated attribute set; neutral until authored (SIM-030).
+  AttributeSet attributes = AttributeSet::neutral();
+};
 
 /// \brief Immutable definition of a character type: name, properties.
 ///
 /// Value type: copyable, no identity, no behaviour. Unlike \c
-/// RoomDefinition there is no \c tryCreate — a name and an empty struct
-/// cannot be invalid; a validation factory would be ceremony. Revisit when
-/// \c CharacterProperties grows validated content (e.g. SIM-030's 0–100
-/// attribute range).
+/// RoomDefinition there is no \c tryCreate: the definition's only
+/// fallible content — the attribute set — is validate-once itself
+/// (attribute.hpp), so a definition built from any \c CharacterProperties
+/// already satisfies its invariants and a definition-level validation
+/// factory would be ceremony. That is SIM-010's deferred revisit question,
+/// discharged by SIM-030 (proposal §5 Q2); it gets its real revisit if
+/// SIM-031's personality content makes a definition-level factory
+/// worthwhile.
 ///
 /// \c name describes the **type**, not the instance ("Guard"): two spawned
 /// characters share one definition id. It is never used for identity or
 /// lookup; duplicates are allowed (precedent: \c RoomDefinition::name).
 struct CharacterDefinition {
   std::string name;              ///< Diagnostic label; not an identity.
-  CharacterProperties properties; ///< The (currently empty) properties.
+  CharacterProperties properties; ///< The authored properties (SIM-030).
 };
 
 /// \brief Store of authored agent definitions; issues \c AgentDefinitionIds.
@@ -268,5 +286,23 @@ const CharacterState *findCharacter(const WorldState &world,
 /// semantics as \c findCharacter. A \c CharacterId converts to \c
 /// EntityId implicitly (SIM-001 upcast).
 const AgentState *findAgent(const WorldState &world, EntityId id) noexcept;
+
+/// \brief The attributes of the agent's definition, or \c nullptr.
+///
+/// The single resolution path for attribute access (SIM-030's
+/// centralised access): token validity → live entity → \c CharacterState →
+/// catalog definition → \c properties.attributes. Null at any step —
+/// invalid, stale, foreign or garbage tokens, dead entities, and live
+/// entities without a \c CharacterState — the \c findCharacter/\c findAgent
+/// safety posture (never throws, never UB). Consumers (SIM-033's fear,
+/// SIM-036's modifiers) go through here instead of re-deriving the
+/// component → catalog → definition chain at every call site.
+///
+/// The parameter is \c EntityId per the \c findAgent precedent: a \c
+/// CharacterId converts implicitly (SIM-001 upcast), and SIM-039's threats
+/// resolve through the same signature once \c ThreatState exists — no
+/// signature change. Only \c CharacterState resolves for now.
+const AttributeSet *findAttributeSet(const WorldState &world,
+                                     EntityId id) noexcept;
 
 } // namespace barricade

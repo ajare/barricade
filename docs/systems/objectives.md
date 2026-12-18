@@ -687,12 +687,13 @@ configured by one terms aggregate.
 ### The six factors and where they come from
 
 The ticket names six factors; each produces one normalised raw in [0, 1]
-per candidate. The honest constraint shaping every choice: M2 has no
-attributes (`CharacterProperties` is empty), no threat facts (knowledge
-is `kPosition`/`kRoom` only), no actions or plans — and the decision
-context is the set alone. So the world-dynamic versions of benefit/risk/
-effort cannot be computed, and what ships are **type-level priors**:
-authored expectations, centralised in the terms table, replaceable when
+per candidate. The honest constraint shaping every choice: M2 had no
+attributes (`CharacterProperties` stayed empty until SIM-030), no threat
+facts (knowledge is `kPosition`/`kRoom` only), no actions or plans — and
+the decision context is the set alone. So the world-dynamic versions of
+benefit/risk/effort cannot be computed, and what ships are **type-level
+priors**: authored expectations, centralised in the terms table,
+replaceable when
 the input tickets land.
 
 | Factor | Raw input (M2) | Source |

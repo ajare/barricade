@@ -52,6 +52,18 @@ immutable character definition rather than copying definition data; the
 definition describes the character's type and is authored once.
 _Avoid_: person, survivor, unit
 
+### Attributes
+
+**Attribute**:
+An agent's enduring capability on one dimension — bravery, intelligence,
+awareness, strength, agility, stealth, leadership (SIM-030). Authored
+data: part of the character definition, validated to the 0–100 scale,
+never runtime state and never a probability. Capability says what an
+agent *can* do well; personality (SIM-031) says how it tends to behave,
+and physical condition (SIM-032) says how its body currently allows it
+to act.
+_Avoid_: skill, trait, stat, characteristic
+
 ### Movement
 
 **Movement**:

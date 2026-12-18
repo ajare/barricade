@@ -153,4 +153,32 @@ const AgentState *findAgent(const WorldState &world, EntityId id) noexcept {
   return registry.try_get<AgentState>(entity);
 }
 
+const AttributeSet *findAttributeSet(const WorldState &world,
+                                     EntityId id) noexcept {
+  // The findCharacter chain, plus the catalog hop: the attributes live in
+  // the definition, so the query resolves the reference and reads through
+  // it. Fail-safe at every step (the header's contract).
+  if (!world.entities().valid(id)) {
+    return nullptr;
+  }
+  entt::entity entity{};
+  if (!EntityRegistry::tokenToEntt(id, entity)) {
+    return nullptr;
+  }
+  const CharacterState *state =
+      world.entities().enttRegistry().try_get<CharacterState>(entity);
+  if (state == nullptr) {
+    return nullptr;
+  }
+  // The catalog is append-only and spawn validated the definition, so a
+  // live character's definition always resolves; the null check keeps the
+  // fail-safe posture should that ever stop holding.
+  const CharacterDefinition *definition =
+      world.catalog().get<CharacterDefinition>(state->definition);
+  if (definition == nullptr) {
+    return nullptr;
+  }
+  return &definition->properties.attributes;
+}
+
 } // namespace barricade
