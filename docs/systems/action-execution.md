@@ -114,17 +114,27 @@ bad input always reports the same reason):
    public `doorStatus` query — `nullopt` is "no door", fail-closed).
 4. **Preconditions**: the kind's declared preconditions, grounded with the
    step's parameter (D6's surface), evaluated against **authoritative** state.
-5. **Route** (delegated kinds): a route exists — navigation's query under the
+5. **Capability** (SIM-032): `actionPossibleNow` — the kind is permitted
+   for this body right now (the live condition component through the
+   single rule). A refusal fails the step closed through the same bridge
+   **and reason** as a precondition failure — the existing
+   `kPreconditionFailed` (Q8: a dedicated reason member is append-only and
+   arrives only if diagnostics demand it). The condition changed since the
+   plan was made — the mid-route bite.
+6. **Route** (delegated kinds): a route exists — navigation's query under the
    *live* door state; a missing route is its own failure class.
-6. **Commit**: run the kind's mapped start operation, create the record,
+7. **Commit**: run the kind's mapped start operation, create the record,
    publish `ActionStarted` (after the state is populated — the house publish
    order).
 
-**Any failure at 2–5 → `ActionFailed{reason}` + `failPlan(kExecutionFailed)`.**
+**Any failure at 2–6 → `ActionFailed{reason}` + `failPlan(kExecutionFailed)`.**
 No silent retries: the world changed under the plan and the sequence broke —
 that is the honest signal, and the persistence differential (SIM-026 D9) plus
 SIM-028's reconsideration handle what happens to the objective. The check
-order is fixed so the same bad input always reports the same reason.
+order is fixed so the same bad input always reports the same reason. (The
+code's comments keep SIM-027's numbering with the SIM-032 check inserted as
+**(4b)** — between (4) Preconditions and (5) Route — so the two numbering
+schemes refer to the same checks.)
 
 ## The per-kind contract (D7)
 
@@ -295,6 +305,15 @@ and `kActionFailed` records **from these events**
 ([decision-diagnostics.md](decision-diagnostics.md)). The event remains
 the only channel; the store is a reader of it.
 
+SIM-032 amendment: successful completions also announce the action's
+bodily consequence — `finishComplete` applies the per-kind effect table
+(`applyActionConditionEffects`) after `ActionCompleted` and before the
+plan bridge, so `PhysicalConditionChanged` events follow completions in
+the stream (empty table entries — wait, stop — announce nothing; failed
+and interrupted steps apply nothing). The event and its rules belong to
+the condition module; the executor is its caller
+([physical-condition.md](physical-condition.md)).
+
 ## The validation surface (D6)
 
 The executor must not re-derive the `kAtDoor` wall-in-ring rule, the door
@@ -338,8 +357,8 @@ suite's twin-world determinism test).
   `(ActionId, CharacterId)` unambiguous.
 - **No full follow-tracking** — `kFollow` walks to the target's known room at
   step start; full tracking is SIM-028's decision loop (D12).
-- **No threat execution, no resource actions** — dated to SIM-039 / SIM-032+
-  (§3.16's recipes).
+- **No threat execution, no resource actions** — dated to SIM-039 / SIM-052
+  and friends (§3.16's recipes).
 - **Order wiring** landed with SIM-028 (no longer absent):
   `interpretOrder` commits intentions (objectives), never routes — the
   route belongs to the move action, and the decision loop executes what

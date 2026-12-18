@@ -136,7 +136,13 @@ and `ActionCompleted` (declared here from SIM-005) are **published by the
 executor**, and `ActionInterrupted` (with its `ActionInterruptReason`)
 and `ActionFailed` (with its `ActionFailureReason`) join the catalog —
 the reason rides the event and is stored nowhere else
-([action-execution.md](action-execution.md)).
+([action-execution.md](action-execution.md)). The physical-condition
+payload (SIM-032) extends the catalog: `PhysicalConditionChanged` carries
+`{agent, dimension, before, after}` — published by the condition module's
+mutation path on each delta that actually moved a value (a boundary-clamped
+no-op publishes nothing), cause-agnostic: an action's exertion, an attack's
+damage (SIM-044) and a scenario author's adjustment are indistinguishable
+here ([physical-condition.md](physical-condition.md)).
 
 Payload ids are **data, not live tokens**: an `EntityDestroyed` payload's
 id no longer resolves in the registry. Handlers treat every field as a

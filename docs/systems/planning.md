@@ -174,12 +174,27 @@ loop:
   if the state satisfies every goal predicate -> reconstruct, kSuccess
   if steps == maxSteps -> the node settles but expands no further (cap)
   for each registry definition in ActionId order:
+    capability check (SIM-032): the kind is permitted for this body
+      (snapshot condition, read once at entry) — a refusal skips the
+      kind entirely, before any binding work
     for each binding candidate in the kind's fixed order:
       ground; drop if preconditions fail in the state
       successor = apply effects; cost' = cost + step cost
       relax into visited if unseen or cheaper; push
 frontier exhausted -> kNoPlan (kGoalUnsatisfiable, or kDepthLimit if capped)
 ```
+
+**The SIM-032 capability gate** runs before the binding loop: each
+definition is checked against the planner's physical-condition snapshot —
+`conditionPermitsAction(snapshot, kind)` — and a refusal produces zero
+candidate steps for that kind and skips its whole candidate work (move's
+Dijkstra included). The snapshot is read exactly once at `plan()` entry
+(the world-read-once posture); condition is a fixed input, **not** a
+`SimState` member — the search never simulates condition changing (a
+plan's steps' own exertion is not predicted). The check is a direct call
+into `physical_condition.hpp`, **not** a predicate (SIM-032 D12/Q7 — the
+recorded deviation from SIM-024 D7's reserved shape): the lens table is
+untouched. See [physical-condition.md](physical-condition.md).
 
 Two details worth naming. **Closed doors are never absorbed.** Navigation
 charges a closed door base +1 meaning "an opening operation must happen
@@ -428,5 +443,7 @@ and identical event streams (the `[plan-manager]` suite pins this).
   above, neither built until a consumer demands them.
 - **No `kAvoidArea` goal predicate, no lock mechanics, no resource
   predicates**: vocabulary extensions that arrive with their first
-  consumers (SIM-032/052 and friends) and slot into the lens table and
-  grounding rule without search changes.
+  consumers (SIM-052 and friends) and slot into the lens table and
+  grounding rule without search changes. SIM-032's capability gate shipped
+  **without** extending the vocabulary — a direct call at the expansion
+  check (D12/Q7, recorded deviation; items keep D7's predicate shape).

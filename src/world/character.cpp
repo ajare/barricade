@@ -10,6 +10,7 @@
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -81,6 +82,14 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   // installed knowledge subscriber (installKnowledge) — perception
   // publishes observations, this component is where they become belief.
   world.entities().enttRegistry().emplace<KnowledgeBase>(entity);
+  // SIM-032: the uninjured, fresh PhysicalCondition is attached here and
+  // never detached (the same family). It is the character's *current*
+  // bodily state — runtime data, not authored definition content — and
+  // moves only through applyConditionDelta (the module's single write
+  // path). Condition is independent of attributes and personality: no
+  // derivation runs here or anywhere (SIM-032 proposal §1.2).
+  world.entities().enttRegistry().emplace<PhysicalCondition>(
+      entity, PhysicalCondition::healthy());
 
   // CharacterId <- EntityId: the raw values are identical, but the
   // conversion must be explicit — only the CharacterId -> EntityId

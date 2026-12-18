@@ -116,11 +116,15 @@ Two structural rules carry the declarations:
   door is passable, so close-door's precondition holds — but the
   executor's validated transition rejects closing it.
 
-Missing on purpose: resource/item predicates (SIM-032/052 — the first
-resource consumers; requirements are preconditions, consumption and
+Missing on purpose: resource/item predicates (SIM-052 and friends — the
+first resource consumers; requirements are preconditions, consumption and
 production are `kRemove`/`kAdd` effects — no parallel resource machinery,
 proposal D7), position/visibility predicates (if SIM-025's lens design
 needs them), door-status-precision predicates (the broken-door edge).
+SIM-032's capability gate shipped **without** extending this vocabulary —
+a direct call at the planner's expansion check and the executor's start
+pipeline (D12/Q7, recorded deviation; items keep D7's predicate shape).
+See [physical-condition.md](physical-condition.md).
 
 ## Declarations, grounding and the binding rule
 
@@ -194,8 +198,10 @@ Install once per registry: caller discipline, documented, not policed (the
   `interpretOrder` commits intentions (objectives), never routes — the
   decision loop executes what the order committed. See
   [orders.md](orders.md) and [decision-loop.md](decision-loop.md).
-- **No resource vocabulary** — predicate extensions arrive with SIM-032/
-  052, the first consumers (D7).
+- **No resource vocabulary** — predicate extensions arrive with SIM-052
+  and friends, the first consumers (D7); SIM-032's capability gate
+  shipped as a direct call instead (D12/Q7 —
+  [physical-condition.md](physical-condition.md)).
 - **No authored-action serialisation** — the builtins are engine data; the
   blueprint file format does not grow.
 

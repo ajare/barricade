@@ -27,6 +27,7 @@
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/predicate_eval.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -373,9 +374,17 @@ void ActionExecutor::finishComplete(WorldState &world, CharacterId character,
                                     bool bridgeToPlan) {
   const ActionId action = record.action;
   const ObjectiveId objective = record.objective;
+  const ActionKind kind = record.kind; // Copy: the record is erased below.
   records_.erase(character); // State first: the record is gone before the
                              // event describes it (the house order).
   world.events().publish(ActionCompleted{action, character});
+  // SIM-032: the action's exertion lands at completion — the per-kind
+  // table (physical_condition.hpp), applied after ActionCompleted (the
+  // completion is recorded, then its bodily consequence) and before the
+  // plan bridge. Empty table entries (wait, stop) are no-ops. The record
+  // guaranteed a live character with the component, so the call cannot
+  // fail validation.
+  static_cast<void>(applyActionConditionEffects(world, character, kind));
   if (bridgeToPlan) {
     // The action event precedes the plan-layer event (ordering rule);
     // advanceStep's guard no-ops for a non-engaged plan (index preserved).
@@ -614,6 +623,22 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
     }
   }
 
+  // (4b) Capability (SIM-032): the single execution question — may this
+  // body attempt this kind right now? The executor's only contact with
+  // physical condition (actionPossibleNow resolves the live component and
+  // consults the one rule). A refusal fails the step closed through the
+  // same bridge as a precondition failure: the condition changed since the
+  // plan was made — the mid-route bite (SIM-032 proposal §3.7: the leg in
+  // flight ran to completion; this is the next boundary).
+  if (!actionPossibleNow(world, character, kind)) {
+    world.events().publish(
+        ActionFailed{step.action, character,
+                     ActionFailureReason::kPreconditionFailed});
+    world.plans().failPlan(
+        world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
+    return;
+  }
+
   // (5) Route (delegated kinds): the caller-side route selection movement.hpp
   // R5 names; the edge list startMovement consumes.
   std::vector<NavigationEdge> route;
@@ -635,6 +660,10 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
     cancelMovement(world, character); // Publishes kCancelled iff moving (the
                                       // satisfaction check guaranteed moving).
     world.events().publish(ActionCompleted{step.action, character});
+    // SIM-032: kStop's table entry is empty today; the call keeps every
+    // completion path uniform (a no-op until the table says otherwise),
+    // in the same relative order as finishComplete.
+    static_cast<void>(applyActionConditionEffects(world, character, kind));
     world.plans().advanceStep(world, objective);
     writeProgressFromPlan(world, objective);
     return;

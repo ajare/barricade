@@ -44,6 +44,7 @@
 #include "barricade/world/objective_selection.hpp"
 #include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/plan.hpp"
 
 #include <variant>
@@ -347,6 +348,23 @@ struct PlanReplanned {
   CharacterId agent;     ///< Whose plan it is.
 };
 
+/// \brief A character's physical condition changed (SIM-032).
+///
+/// Published by the mutation path (\c applyConditionDelta) — one per delta
+/// that actually moved a value; a delta clamped at a boundary the character
+/// already sits at publishes nothing (the event's name is a promise that
+/// something changed). The payload is cause-agnostic: an action's exertion,
+/// an attack's damage (SIM-044) and a scenario author's adjustment are
+/// indistinguishable here — the producer knows, and diagnostics read the
+/// stream. \c before/\c after are the in-range values straddling the
+/// change (post-clamp).
+struct PhysicalConditionChanged {
+  EntityId agent;              ///< Whose condition changed.
+  PhysicalDimension dimension; ///< Which axis moved.
+  ConditionValue before;       ///< The value pre-delta.
+  ConditionValue after;        ///< The value post-delta.
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -381,6 +399,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<PlanResumed> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<PlanCompleted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<PlanFailed> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<PlanReplanned> = true;
+template <> inline constexpr bool
+kIsAnyEventAlternative<PhysicalConditionChanged> = true;
 
 /// \brief The closed union of all event types.
 ///
@@ -397,6 +417,7 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               ObjectiveCompleted, ObjectiveAbandoned,
                               ObjectiveSelected, PlanEngaged,
                               PlanInterrupted, PlanResumed, PlanCompleted,
-                              PlanFailed, PlanReplanned>;
+                              PlanFailed, PlanReplanned,
+                              PhysicalConditionChanged>;
 
 } // namespace barricade

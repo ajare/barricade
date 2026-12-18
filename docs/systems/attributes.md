@@ -113,8 +113,9 @@ struct CharacterProperties {
   `CharacterProperties` gains exactly one member per content type, when
   its ticket lands: personality (SIM-031) landed as a sibling member
   ([personality.md](personality.md));
-  physical condition (SIM-032) is *current* bodily state and lands as
-  runtime state beside `CharacterState`, not here; psychology (SIM-033) is
+  physical condition (SIM-032) is *current* bodily state and **did** land
+  as runtime state beside `CharacterState`, not here
+  ([physical-condition.md](physical-condition.md)); psychology (SIM-033) is
   runtime state; skills have no ticket and are deliberately absent.
 
 ## Access: `findAttributeSet`

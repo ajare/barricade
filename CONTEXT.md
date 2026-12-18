@@ -82,6 +82,29 @@ a personality dimension — never a capability; calling an attribute a trait
 is the conflation SIM-031 exists to prevent.
 _Avoid_: attribute, skill, stat
 
+### Physical Condition
+
+**Physical Condition**:
+An agent's *current* bodily state — health and fatigue (SIM-032). Runtime
+state: attached at spawn beside `CharacterState`, changed only through
+controlled operations; never authored data, never part of the character
+definition. Physical condition says how the body *currently allows* the
+agent to act; attributes say what it *can* do, and personality says how it
+*tends to* behave.
+_Avoid_: attribute, personality, injury
+
+**Health**:
+The uninjured axis of physical condition (SIM-032): 0–100, 100 unhurt,
+0 incapacitated. Damaged by attacks (SIM-044); low health makes physical
+actions infeasible.
+_Avoid_: hit points, life, stat
+
+**Fatigue**:
+The exertion axis of physical condition (SIM-032): 0–100, 0 fresh, 100
+exhausted. Raised by physical actions; high fatigue makes physical actions
+infeasible.
+_Avoid_: energy, stamina
+
 ### Movement
 
 **Movement**:

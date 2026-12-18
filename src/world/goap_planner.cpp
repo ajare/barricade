@@ -21,6 +21,7 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/predicate_eval.hpp"
 
 #include <algorithm>
@@ -422,6 +423,14 @@ struct Search {
   bool haveFollowEntity = false;
   EntityId followEntity{};
   RoomId followBelievedRoom{};
+  /// SIM-032: the planner's physical-condition snapshot — read exactly
+  /// once at entry (the purity posture: the search writes nothing, so the
+  /// value is constant for the whole search). Null only for an agent
+  /// without the component (unreachable for spawned characters; SIM-039's
+  /// threats resolve through the same signature) — the nullable rule
+  /// overload fails closed. Not a \c SimState member: condition is not
+  /// simulated state, it is a fixed input (the snapshot reading).
+  const PhysicalCondition *condition = nullptr;
 
   explicit Search(const PlanningContext &c) : ctx(c) {}
 
@@ -456,6 +465,14 @@ struct Search {
 /// equal-cost choices a function of the context alone.
 PlanResult runSearch(Search &search) {
   const PlanningContext &ctx = search.ctx;
+
+  // SIM-032: the condition snapshot — the planner's only contact with
+  // physical condition. Read at entry (the world-read-once posture; the
+  // search writes nothing, so the value is constant). The rule is
+  // consulted per expansion below; nothing else in the search reads
+  // condition (no cost pricing — SIM-032 D11 defers it to a consumer).
+  search.condition = findPhysicalCondition(ctx.world, ctx.planner);
+
   std::map<SimState, float> best; // visited: canonical state -> best cost
   std::priority_queue<Node, std::vector<Node>, NodeWorse> frontier;
 
@@ -514,6 +531,16 @@ PlanResult runSearch(Search &search) {
     // each, the kind's fixed binding-candidate order (§3.3).
     for (const auto &[actionId, def] : ctx.world.actions().definitions()) {
       const ActionKind kind = def.kind;
+
+      // SIM-032: the single GOAP-side question — may this body attempt
+      // this kind? A refusal produces zero candidate steps and skips the
+      // kind's whole candidate work (move's Dijkstra included). The rule
+      // is the planner's only condition contact (snapshot: set once at
+      // entry); the predicate vocabulary is untouched (SIM-032 D12).
+      if (!conditionPermitsAction(search.condition, kind)) {
+        continue;
+      }
+
       const ActionParameterKind paramKind =
           kActionParameterKinds[static_cast<std::size_t>(kind)];
 

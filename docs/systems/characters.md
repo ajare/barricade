@@ -133,7 +133,11 @@ change mid-simulation, and no API exposes it for mutation.
   [personality.md](personality.md)).
 - **SIM-032 (physical condition)** adds *current* bodily state as runtime
   state beside `CharacterState` — [attributes.md](attributes.md) records
-  where each lands and why the separation is structural.
+  where each lands and why the separation is structural. **Discharged**:
+  SIM-032 shipped the `PhysicalCondition` component, attached at spawn
+  beside `CharacterState` in the runtime-state family and never part of
+  `CharacterDefinition` (see
+  [physical-condition.md](physical-condition.md)).
 
 ## Determinism
 
@@ -162,6 +166,11 @@ worlds yields identical ids and state (pinned by
 - No personality effects or runtime personality state — personality is
   definition-side data (SIM-031, see [personality.md](personality.md));
   wiring it into decisions is SIM-036/037's.
+- No physical-condition content on the definition side — condition is
+  runtime state, attached at spawn beside `CharacterState` and never part
+  of `CharacterDefinition` (SIM-032, see
+  [physical-condition.md](physical-condition.md)); the mutation path and
+  the rule live in the condition module.
 
 ## References
 

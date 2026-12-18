@@ -159,9 +159,9 @@ struct CharacterProperties {
 - **Separation from the other M3 content is structural.**
   `CharacterProperties` gains exactly one member per content type, when its
   ticket lands: physical condition (SIM-032) is *current* bodily state and
-  lands as runtime state beside `CharacterState`, not here; psychology
-  (SIM-033) is runtime state; skills have no ticket and are deliberately
-  absent.
+  **did** land as runtime state beside `CharacterState`, not here
+  ([physical-condition.md](physical-condition.md)); psychology (SIM-033) is
+  runtime state; skills have no ticket and are deliberately absent.
 
 ## Access: `findPersonalityDefinition`
 
