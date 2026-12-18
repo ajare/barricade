@@ -634,7 +634,7 @@ cascade all come from the manager's wrappers. This is SIM-019 §5.1's "as
 planned" composition and SIM-018's holder-side validity policy made
 callable: **nothing auto-terminates**. Collect-then-end (two passes)
 makes the sweep cascade-immune; it is idempotent; per-agent entry only —
-the world-wide sorted walk lands with the wiring.
+the world-wide sorted walk is the decision loop's (SIM-028, landed).
 
 ### What the set is not
 
@@ -653,11 +653,12 @@ of its states, not an absence-of-entry fact.
 Under the ticket's wiring ruling (proposal D1, option A) neither function
 is a turn system: `collectObjectiveCandidates` is callable on demand
 (diagnostics, the selector — SIM-023), and the sweep's no-op-in-runs
-status is a pinned property, not dormant machinery — no destruction path
-runs in a turn today, so the sweep is provably a no-op inside simulation
-runs. The decision chain — collect → score → select — composes at
-SIM-023's `runDecisionSelection`, the set's first consumer (library-only;
-the turn wiring is SIM-028's).
+status is a pinned property, not dormant machinery. The decision chain —
+collect → score → select — composes at SIM-023's `runDecisionSelection`,
+the set's first consumer; the turn wiring landed with SIM-028: the
+decision loop ([decision-loop.md](decision-loop.md)) runs
+`runDecisionSelection` per live character every turn, sixth in the
+canonical order.
 
 ## Scoring: the utility evaluation
 
@@ -909,16 +910,18 @@ decision event per run — billed, not optimised.
 Under the wiring ruling (proposal D1): selection is a library.
 `selectObjective`, `commitSelection` and `runDecisionSelection` (the
 chain composition — sweep → collect → score → select → commit) are
-callable on demand; nothing wires them into a turn. The reconsider
-cadence and the world-wide sweep walk are SIM-028's.
+callable on demand. The turn wiring landed with SIM-028: the decision
+loop ([decision-loop.md](decision-loop.md)) runs the chain per live
+character every turn, in ascending token order — the reconsider cadence
+and the world-wide sweep walk are the loop's.
 
 ## What is deliberately absent
 
-From this layer even after SIM-023: no per-tick **decision chain** —
-selection exists (SIM-023 ships the selector, the commit composition and
-the chain composition `runDecisionSelection`), but nothing wires any of
-them into a turn; the reconsider cadence is SIM-028's, as is the
-world-wide sweep walk (SIM-021's billing). No **temporal hysteresis**:
+From this layer even after SIM-023: the per-tick **decision chain** is no
+longer absent — SIM-028's decision loop
+([decision-loop.md](decision-loop.md)) wires selection into every turn
+(the reconsider cadence and the world-wide sweep walk are the loop's).
+What remains absent from this layer: no **temporal hysteresis**:
 the margin is stateless — no switching history is stored, and
 stickiness derives from the scores plus the commitment bias alone. No
 **demote** API: `promoteObjective` landed with SIM-023 because
@@ -1059,6 +1062,7 @@ sequence.
 - Proposal (SIM-021): [sim-021-objective-candidate-generation.md](../proposals/sim-021-objective-candidate-generation.md)
 - Proposal (SIM-022): [sim-022-objective-utility-evaluation.md](../proposals/sim-022-objective-utility-evaluation.md)
 - Proposal (SIM-023): [sim-023-decision-selection.md](../proposals/sim-023-decision-selection.md)
+- Proposal (SIM-028 — integration): [sim-028-integration.md](../proposals/sim-028-integration.md)
 - Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21), [SIM-022 — #22](https://github.com/ajare/barricade/issues/22), [SIM-023 — #23](https://github.com/ajare/barricade/issues/23)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
 - Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`, `include/barricade/world/objective_selection.hpp`

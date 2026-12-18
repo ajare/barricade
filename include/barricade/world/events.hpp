@@ -165,9 +165,11 @@ struct ObservationMade {
 /// "report unreachable destinations"): the same \c OrderResult value the
 /// interpreter returned travels in the payload, so report and return
 /// value can never disagree. Fired for \c kInvalidTarget, \c
-/// kUnreachable and \c kRouteRejected only — never for \c
-/// kInvalidCharacter (the issuing caller holds the invalid token anyway)
-/// and never for the successes.
+/// kUnreachable and \c kSlotsFull — never for \c kInvalidCharacter (the
+/// issuing caller holds the invalid token anyway) and never for the
+/// successes. (\c kRouteRejected has had no order-path producer since
+/// SIM-028 — the order path commits intentions, never routes; geometry
+/// failures surface at execution.)
 struct OrderRejected {
   CharacterId character; ///< Who was ordered.
   OrderResult reason;    ///< Which failure (orders.hpp).

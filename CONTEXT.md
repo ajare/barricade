@@ -66,8 +66,9 @@ _Avoid_: travel, transit
 **Order**:
 A player-intent instruction issued to a character: a request for a
 state of affairs — reaching a room, holding position. An order is
-translated into movement intentions (an explicit route for the movement
-system to execute) and never prescribes low-level path steps.
+translated into an **objective** — the agent's durable *why* — and never
+prescribes low-level actions; routing, planning and execution are the
+decision pipeline's (SIM-028).
 _Avoid_: command, directive
 
 ### Objectives
@@ -135,9 +136,22 @@ plan ends only a `kTransient` objective (through its persistence policy,
 never by itself); and a plan whose assumed beliefs have gone stale is
 replanned, not discarded with the objective. Plans are produced by the
 planner (SIM-025) as inert data and managed by the plan manager
-(SIM-026); execution of a plan's steps (SIM-027) and the decision loop
-that composes it all (SIM-028) are deliberately not here.
+(SIM-026); execution of a plan's steps is the executor's (SIM-027), and
+the decision loop that composes planner, selection and execution into
+the canonical turn is SIM-028's.
 _Avoid_: layout, scheme, schedule, intention
+
+**Decision loop**:
+The per-turn composition that selects, plans, reconciles and completes —
+the sixth canonical system: over each live agent in ascending token
+order, selection decides what is pursued, reconciliation reads the
+primary objective's plan state and acts per the reconciliation matrix
+(replan, wait on the record at hand, complete), and the discard handlers
+retire the plans of ended objectives (SIM-028). It is policy over
+shipped surfaces, never a system above the managers: every surface it
+calls — selection, planner, plan manager, objective manager, executor —
+ships and is tested on its own.
+_Avoid_: decision engine
 
 ### Actions
 
@@ -215,7 +229,8 @@ _Avoid_: memory, intel, awareness
 **Turn**:
 One fixed simulation step: the unit in which time advances uniformly
 and all agents act against the same consistent snapshot. A turn is the
-observation and consistency boundary, not the action boundary — orders
-are consumed over turns as distance budgets, never executed turn by
-turn.
+observation and consistency boundary, not the action boundary — an order
+commits its intention within one turn, and the decision pipeline carries
+it out over the turns that follow; nothing is executed turn by turn
+(SIM-028).
 _Avoid_: tick, frame, round

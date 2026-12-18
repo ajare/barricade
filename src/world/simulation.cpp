@@ -7,6 +7,7 @@
 #include "barricade/world/simulation.hpp"
 
 #include "barricade/world/action_executor.hpp"
+#include "barricade/world/decision_loop.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/objective_generation.hpp"
@@ -57,6 +58,18 @@ void installSimulationSystems(Scheduler &scheduler) {
   // two, so the registration names the world-wide form explicitly.
   scheduler.addSystem(
       [](WorldState &world) { generatePersonalObjectives(world); });
+  // 6. Decision loop sixth (SIM-028): the integration — the per-agent unit
+  //    of work (selection + reconciliation) that connects the whole M2
+  //    decision pipeline. It runs last in phase 4 so it reads the turn's
+  //    finalized facts (positions, door states and movement outcomes after
+  //    updateMovement and updateActions) and feeds on the current turn's
+  //    generation output; it writes only decision state (objectives, plans,
+  //    enqueued events), never world state that perception samples, so the
+  //    fairness argument extends unchanged. Ascending token order; one
+  //    agent at a time (principle 9's snapshot fairness). A plan engaged
+  //    here starts its first step next turn (the one-turn engage→execute
+  //    lag — simulation.hpp).
+  scheduler.addSystem(runDecisionLoop);
 }
 
 } // namespace barricade

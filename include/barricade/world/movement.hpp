@@ -200,7 +200,9 @@ struct MovementState {
 ///   \c Environment::findPath's edge-returning overload outputs. The
 ///   caller hands over the door choices navigation made (R5); movement
 ///   validates them but never re-picks. **Initial** route selection is the
-///   caller's job (SIM-015's order interpreter, SIM-024's move action).
+///   caller's job (SIM-024's move action — since SIM-028 the order channel
+///   no longer commits a route: it commits an objective, and its only
+///   movement operation is \c cancelMovement).
 ///
 /// Validate-first: nothing mutates on failure — no events, no component
 /// change, the existing movement (if any) untouched. Validation covers:
@@ -232,6 +234,11 @@ Status startMovement(WorldState &world, CharacterId id,
 /// **successful no-op** (the \c openDoor-on-open-door precedent —
 /// idempotent-cancel ergonomics; no event). Fails (no state change) for
 /// invalid/foreign tokens and for live non-character entities.
+///
+/// Authorised callers beyond the executor's own kStop: the order channel
+/// (SIM-028) — \c StayPut's hold, and the replace path's immediate
+/// supersession of a prior move order (the objective pipeline's committed
+/// walk is then re-routed from the live position by the new plan).
 ///
 /// \return \c Status::kOk on success; \c Status::kFailure otherwise.
 Status cancelMovement(WorldState &world, CharacterId id);

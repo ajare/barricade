@@ -190,8 +190,10 @@ Install once per registry: caller discipline, documented, not policed (the
   `ActionCompleted` (declared here from SIM-005) are now published;
   `ActionInterrupted` / `ActionFailed` were added via SIM-005's three-place
   extension rule.
-- **No order wiring** — SIM-028. `interpretOrder` keeps creating
-  objectives/movement as today.
+- **Order wiring** landed with SIM-028 (no longer absent):
+  `interpretOrder` commits intentions (objectives), never routes — the
+  decision loop executes what the order committed. See
+  [orders.md](orders.md) and [decision-loop.md](decision-loop.md).
 - **No resource vocabulary** — predicate extensions arrive with SIM-032/
   052, the first consumers (D7).
 - **No authored-action serialisation** — the builtins are engine data; the

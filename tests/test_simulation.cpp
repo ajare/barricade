@@ -7,20 +7,31 @@
 // token order grants no information advantage and beliefs never feed
 // perception within a turn (AC3); identical setups and inputs produce
 // bit-identical outcomes (AC4). Also pins the installer semantics (D2) and
-// the phase-3 visibility of scheduled order issuance. Every test drives
-// the canonical installation (installKnowledge + installSimulationSystems)
-// — the suite tests the installed order, not hand-registration. See
+// the phase-3 visibility of scheduled order issuance. Every test drives the
+// FULL canonical installation (installKnowledge + installActionExecutor +
+// installDecisionLoop + installSimulationSystems — SIM-028's recipe): the
+// suite tests the installed order and the composed pipeline, not
+// hand-registration. Under the composed pipeline, orders commit intentions
+// and generated wants execute, so the arrival-pinning tests snapshot at
+// the arrival turn instead of a fixed run length (SIM-028 §7.2). See
 // docs/systems/turn-resolution.md.
 
 #include "barricade/world/simulation.hpp"
 
+#include "barricade/world/action_executor.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_loop.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/navigation.hpp"
 #include "barricade/world/orders.hpp"
+#include "barricade/world/objective.hpp"
+#include "barricade/world/objective_instance.hpp"
+#include "barricade/world/objective_manager.hpp"
+#include "barricade/world/plan_manager.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -172,9 +183,11 @@ bool hasCompleted(const EventRecorder &recorder, CharacterId id, RoomId room) {
 
 /// Two 10×10 rooms sharing an edge, one door at t = 0.5 (the
 /// two_rooms_door.json geometry, programmatic), with the FULL canonical
-/// installation: installKnowledge (once per world, before first resolve)
-/// and installSimulationSystems (the canonical order — D1/D2). No system
-/// is hand-registered by tests using this fixture.
+/// installation: installKnowledge, installActionExecutor and
+/// installDecisionLoop (the world-level bus subscriptions, once per world,
+/// before first resolve) and installSimulationSystems (the canonical order
+/// — D1/D2, now six systems). No system is hand-registered by tests using
+/// this fixture.
 struct CanonicalTwoRooms {
   SimHarness harness;
   RoomId roomA; // [0,10]×[0,10]
@@ -189,6 +202,8 @@ struct CanonicalTwoRooms {
     world.environment().compile(world.blueprint());
     guard = addDefinition(world);
     installKnowledge(world);
+    installActionExecutor(world);
+    installDecisionLoop(world);
     installSimulationSystems(harness.scheduler());
   }
 
@@ -229,8 +244,8 @@ struct BareTwoRooms {
   }
 };
 
-/// Chain A-B-C (doors at t = 0.5 on both shared walls) with the canonical
-/// installation — the multi-character integration fixture.
+/// Chain A-B-C (doors at t = 0.5 on both shared walls) with the FULL
+/// canonical installation — the multi-character integration fixture.
 struct CanonicalChain {
   SimHarness harness;
   RoomId roomA;
@@ -248,6 +263,8 @@ struct CanonicalChain {
     world.environment().compile(world.blueprint());
     guard = addDefinition(world);
     installKnowledge(world);
+    installActionExecutor(world);
+    installDecisionLoop(world);
     installSimulationSystems(harness.scheduler());
   }
 
@@ -286,17 +303,46 @@ TEST_CASE("Simulation: three characters move, perceive and learn in one "
   REQUIRE(interpretOrder(world, b, MoveToRoom{fx.roomB}) == OrderResult::kOk);
   REQUIRE(interpretOrder(world, c, StayPut{}) == OrderResult::kOk);
 
-  // a's journey (7.75 m leg + 0.5 m crossing + 9.5 m leg + 0.5 m crossing)
-  // completes around step 19 at 1 m/s; 40 steps leaves ample margin.
-  REQUIRE(fx.harness.runSteps(40) == Status::kOk);
+  // Drive the simulation turn by turn and snapshot each ordered character
+  // on the turn its movement completes. Under the composed pipeline
+  // (SIM-028) the characters keep acting after an ordered move completes —
+  // generated wants execute — so the arrival facts are pinned at the
+  // arrival turn, not at the end of a fixed-length run. The chain journey
+  // takes ~27 turns at the decision pipeline's cadence (plan, door action,
+  // move leg); 40 steps leaves ample margin.
+  struct Arrival {
+    bool seen = false;
+    RoomId room{};
+    MovementStatus status = MovementStatus::kIdle;
+  };
+  Arrival arrivedA;
+  Arrival arrivedB;
+  for (int step = 1; step <= 40; ++step) {
+    REQUIRE(fx.harness.step() == Status::kOk);
+    if (!arrivedA.seen && hasCompleted(fx.harness.recorder(), a, fx.roomC)) {
+      arrivedA.seen = true;
+      arrivedA.room = findCharacter(world, a)->agent.room;
+      arrivedA.status = findMovement(world, a)->status;
+    }
+    if (!arrivedB.seen && hasCompleted(fx.harness.recorder(), b, fx.roomB)) {
+      arrivedB.seen = true;
+      arrivedB.room = findCharacter(world, b)->agent.room;
+      arrivedB.status = findMovement(world, b)->status;
+    }
+    if (arrivedA.seen && arrivedB.seen) {
+      break;
+    }
+  }
+  REQUIRE(arrivedA.seen);
+  REQUIRE(arrivedB.seen);
 
-  // a arrived in C, b in B; both plans are idle.
+  // a arrived in C, b in B; both movements idle at their arrival turns.
+  REQUIRE(arrivedA.room == fx.roomC);
+  REQUIRE(arrivedA.status == MovementStatus::kIdle);
+  REQUIRE(arrivedB.room == fx.roomB);
+  REQUIRE(arrivedB.status == MovementStatus::kIdle);
   REQUIRE(hasCompleted(fx.harness.recorder(), a, fx.roomC));
   REQUIRE(hasCompleted(fx.harness.recorder(), b, fx.roomB));
-  REQUIRE(findCharacter(world, a)->agent.room == fx.roomC);
-  REQUIRE(findCharacter(world, b)->agent.room == fx.roomB);
-  REQUIRE(findMovement(world, a)->status == MovementStatus::kIdle);
-  REQUIRE(findMovement(world, b)->status == MovementStatus::kIdle);
 
   // c never moved: idle at its spawn point, no movement events.
   REQUIRE(findMovement(world, c)->status == MovementStatus::kIdle);
@@ -520,13 +566,13 @@ TEST_CASE("Simulation: beliefs install after the turn's perception, never "
 }
 
 // ---------------------------------------------------------------------------
-// 5. Phase-3 visibility: an order issued by a scheduled task becomes a
-//    committed plan the SAME turn's movement sees (its elapsed-time budget
-//    starts at the commit instant, so consumption begins the next turn)
+// 5. Phase-3 visibility: an order issued by a scheduled task is committed as
+//    an intention the SAME turn, and the composed pipeline then executes it
+//    on its own (SIM-028: orders commit intentions, never routes)
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Simulation: an order issued by a scheduled task is a committed "
-          "plan the same turn",
+TEST_CASE("Simulation: an order issued by a scheduled task is committed as "
+          "an intention the same turn",
           "[simulation]") {
   CanonicalTwoRooms fx;
   SIM_HARNESS_CONTEXT(fx.harness);
@@ -547,22 +593,37 @@ TEST_CASE("Simulation: an order issued by a scheduled task is a committed "
 
   REQUIRE(fx.harness.runSteps(1) == Status::kOk);
 
-  // Phase 3 issued the order and phase 4's updateMovement SAW the
-  // committed plan in the SAME turn — but a plan's budget counts elapsed
-  // time from its commit instant (MovementState::lastUpdateAt, set by
-  // startMovement), so zero time had elapsed at the commit instant: the
-  // plan is live, the walker has not moved yet.
+  // Phase 3 issued the order and the SAME turn's pipeline saw it: the
+  // intention is committed — a kMoveToLocation objective targeting room B,
+  // active — and the decision loop's first reconciliation already laid its
+  // plan. Movement has NOT started: the move action issues from a later
+  // turn's updateActions (the decision pipeline's cadence), so the walker
+  // stands at its spawn point.
   REQUIRE(issued);
-  REQUIRE(findMovement(world, walker)->status == MovementStatus::kMoving);
-  REQUIRE(findMovement(world, walker)->destination == roomB);
+  const ObjectiveSet *set = world.objectives().findSet(world, walker);
+  REQUIRE(set != nullptr);
+  REQUIRE(set->primary.has_value());
+  REQUIRE(set->primary->instance.definition.type ==
+          ObjectiveType::kMoveToLocation);
+  REQUIRE(set->primary->instance.status == ObjectiveStatus::kActive);
+  const RoomTarget *target =
+      std::get_if<RoomTarget>(&set->primary->instance.target);
+  REQUIRE(target != nullptr);
+  REQUIRE(target->room == roomB);
+  REQUIRE(world.plans().find(world, set->primary->instance.id) != nullptr);
+  REQUIRE(findMovement(world, walker)->status == MovementStatus::kIdle);
   REQUIRE(findCharacter(world, walker)->agent.position.x == Approx(5.0f));
   REQUIRE(findCharacter(world, walker)->agent.position.y == Approx(5.0f));
 
-  // The next turn advances time: the plan's first budget (1 m) is
-  // consumed — the scheduled order is now visibly executing.
-  REQUIRE(fx.harness.runSteps(1) == Status::kOk);
-  REQUIRE(findCharacter(world, walker)->agent.position.x == Approx(6.0f));
-  REQUIRE(findCharacter(world, walker)->agent.position.y == Approx(5.0f));
+  // The pipeline then executes the intention on its own — the door action
+  // first, then the move leg — and the walker arrives in room B by itself.
+  bool arrived = false;
+  for (int step = 2; step <= 25 && !arrived; ++step) {
+    REQUIRE(fx.harness.step() == Status::kOk);
+    arrived = hasCompleted(fx.harness.recorder(), walker, roomB);
+  }
+  REQUIRE(arrived);
+  REQUIRE(findCharacter(world, walker)->agent.room == roomB);
 }
 
 // ---------------------------------------------------------------------------
@@ -573,24 +634,41 @@ TEST_CASE("Simulation: an order issued by a scheduled task is a committed "
 TEST_CASE("Simulation: stale beliefs age out under the canonical order while "
           "freshly observed ones survive",
           "[simulation]") {
-  CanonicalTwoRooms fx;
+  CanonicalChain fx;
   SIM_HARNESS_CONTEXT(fx.harness);
   WorldState &world = fx.world();
 
-  const CharacterId watcher = fx.spawnGuard(fx.roomA, {2.0f, 5.0f});
-  const CharacterId leaver = fx.spawnGuard(fx.roomA, {7.0f, 5.0f});
-  const CharacterId stay = fx.spawnGuard(fx.roomA, {5.0f, 3.0f});
+  // Spawn order pins the token order (the generation rule's tie-break):
+  // the two travellers hold each other as their follow target — the
+  // lowest-token character they freshly believe is in their room — so
+  // once ordered to the far room they stay there, and the watcher's
+  // belief about the leaver is never refreshed again. (Under the composed
+  // pipeline a lone departing character would chase its own group back
+  // home and re-enter the watcher's sight just before the belief pruned;
+  // the mutual-follow pair keeps both out of room A for good. SIM-028
+  // §7.2.)
+  const CharacterId w2 = fx.spawnGuard(fx.roomA, {3.0f, 7.0f});     // token 0
+  const CharacterId leaver = fx.spawnGuard(fx.roomA, {7.0f, 5.0f}); // token 1
+  const CharacterId watcher = fx.spawnGuard(fx.roomA, {2.0f, 5.0f}); // token 2
+  const CharacterId stay = fx.spawnGuard(fx.roomA, {5.0f, 3.0f});   // token 3
   world.events().resolve(world);
   fx.harness.recorder().clear();
 
-  REQUIRE(interpretOrder(world, leaver, MoveToRoom{fx.roomB}) ==
+  REQUIRE(interpretOrder(world, w2, MoveToRoom{fx.roomC}) ==
+          OrderResult::kOk);
+  REQUIRE(interpretOrder(world, leaver, MoveToRoom{fx.roomC}) ==
           OrderResult::kOk);
 
-  // The leaver is observed through step 3 (t = 3 s) and crosses during
-  // step 4; from then on it is out of sight. Its belief goes stale when
-  // age > kKnowledgeStaleDuration (30 s): pruned at step 34 (t = 34 s).
-  // The stay never leaves the watcher's sight: observed every step.
-  REQUIRE(fx.harness.runSteps(40) == Status::kOk);
+  // The leaver is observed until it crosses into room B (~step 8-11);
+  // from then on it is out of sight for good. Its belief goes stale when
+  // age > kKnowledgeStaleDuration (30 s) and is pruned — well inside the
+  // 44-step run. The stay never leaves the watcher's sight: observed
+  // every step.
+  REQUIRE(fx.harness.runSteps(44) == Status::kOk);
+
+  // Sanity: the leaver really made the journey (the pruning below is not
+  // vacuous — it was observed, then aged out).
+  REQUIRE(hasCompleted(fx.harness.recorder(), leaver, fx.roomB));
 
   REQUIRE(findKnownEntity(world, watcher, leaver) == nullptr);
 
@@ -665,8 +743,8 @@ TEST_CASE("Simulation: identical setups and inputs produce bit-identical "
 TEST_CASE("Simulation: the installer's registrations alone drive the "
           "canonical simulation",
           "[simulation]") {
-  // 8a: no hand-registered systems — the three the installer registered
-  // are the whole simulation: a character moves to arrival by itself.
+  // 8a: no hand-registered systems — the six the installer registered are
+  // the whole simulation: a character moves to arrival by itself.
   {
     CanonicalTwoRooms fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -688,7 +766,11 @@ TEST_CASE("Simulation: the installer's registrations alone drive the "
   // 8b: registration order is execution order — the mechanism the
   // installer relies on (SIM-004). Probes interleaved around
   // updateMovement see the mover's pre- and post-movement positions within
-  // the SAME turn.
+  // the SAME turn. The walk is seeded directly (findPath + startMovement,
+  // the pre-SIM-028 order semantics): this bare fixture carries no
+  // decision pipeline, and under SIM-028 an order commits an intention,
+  // never a route — movement begins only when the pipeline issues the
+  // move action.
   {
     BareTwoRooms fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -713,8 +795,14 @@ TEST_CASE("Simulation: the installer's registrations alone drive the "
       afterMovement.x = findCharacter(w, walker)->agent.position.x;
     });
 
-    REQUIRE(interpretOrder(world, walker, MoveToRoom{fx.roomB}) ==
-            OrderResult::kOk);
+    const AgentState *start = findAgent(world, walker);
+    REQUIRE(start != nullptr);
+    std::vector<RoomId> path;
+    std::vector<NavigationEdge> route;
+    REQUIRE(world.environment().findPath(start->room, fx.roomB, path,
+                                         route) == PathResult::kOk);
+    REQUIRE(startMovement(world, walker, std::move(route)) == Status::kOk);
+
     REQUIRE(fx.harness.runSteps(1) == Status::kOk);
 
     REQUIRE(beforeMovement.ran);
@@ -723,3 +811,4 @@ TEST_CASE("Simulation: the installer's registrations alone drive the "
     REQUIRE(afterMovement.x == Approx(6.0f)); // movement ran: 1 m consumed
   }
 }
+

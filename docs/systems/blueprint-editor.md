@@ -241,8 +241,13 @@ remains a pure consumer of the public core API (`barricade_core` was not
 modified): agents, orders, turns, objectives and decisions are **transient**
 session state (never serialised — the file format is untouched), there is
 **no auto-play**, and the world advances only on a manual **Step turn** —
-the decision chain is driven explicitly, stage by stage, never automatically
-(integration is SIM-028's).
+each Step turn runs the full canonical pipeline, the decision loop
+included: `SimSession`'s apply installs the full world-level recipe
+(`installKnowledge`, `installActionExecutor`, `installDecisionLoop`) and
+`installSimulationSystems`, so SIM-028's loop — systems *and* discard
+handlers — is fully adopted (SIM-028 D12; the handler install was added
+during SIM-028's bug hunt — without it the loop's terminated objectives
+would orphan their plans for the applied world's lifetime).
 
 ### The simulation session
 
@@ -253,10 +258,12 @@ grow, so the session rebuilds rather than mutates. It replays the report's
 rooms and doors into the world's blueprint in ascending id order (so the
 re-issued `RoomId`s match `RebuildReport.roomIds`), compiles the environment,
 adds the shared **Observer** character definition, subscribes the observation
-collector *and* the turn event collector to the new bus, installs the
-**knowledge subscriber** (`installKnowledge`, SIM-014 — so each turn's
-observations also become the observing agents' durable beliefs), builds a
-fresh **`Scheduler`** with the canonical systems installed
+collector *and* the turn event collector to the new bus, installs the world-
+level recipe — the **knowledge subscriber** (`installKnowledge`, SIM-014 —
+so each turn's observations also become the observing agents' durable
+beliefs), the **action executor's stamps** (`installActionExecutor`,
+SIM-027) and the **decision loop's discard handlers** (`installDecisionLoop`,
+SIM-028) — builds a fresh **`Scheduler`** with the canonical systems installed
 (`installSimulationSystems`, SIM-016 — the session adopts the documented
 setup recipe), and re-applies transient placements. A re-compile is a fresh
 run: every agent is back at its spec position, idle, with the counters
@@ -329,9 +336,11 @@ invalidation, observable right in the panel.
 
 The dockable **Decision** panel (tabbed with Perception) answers two
 questions about the selected agent: **which objectives it holds**, and **how
-it comes to decide**. All of it is the shipped M2 chain, driven explicitly — the
-simulation runs none of it automatically (that is SIM-028's integration),
-and nothing *executes* a decision (SIM-026–029's billing).
+it comes to decide**. All of it is the shipped M2 chain — and since SIM-028
+the session's Step turns run it automatically (the decision loop is
+adopted via `installSimulationSystems`); the panel stays a read-only view
+of what the pipeline decided, and the editor itself never issues or
+overrides a decision.
 
 - **Objectives** — the agent's live holdings (the `ObjectiveSet`): per entry,
   slot, type, id, priority, status, source and target, queried per frame

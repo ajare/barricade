@@ -337,7 +337,20 @@ struct CandidatesWorld {
   /// system manually; REQUIREs arrival within a generous bound (1 m per
   /// turn at kDefaultMovementSpeed; the bound absorbs the bound geometry).
   void walkTo(CharacterId who, RoomId room) {
-    REQUIRE(interpretOrder(world(), who, MoveToRoom{room}) == OrderResult::kOk);
+    // SIM-028: interpretOrder now commits an intention (objective), not a
+    // route — this setup helper commits the movement directly (the same
+    // findPath + startMovement the order path used to do inline; initial
+    // route selection is now the move action's job, SIM-024/SIM-028).
+    const AgentState *start = findAgent(world(), who);
+    REQUIRE(start != nullptr);
+    if (start->room == room) {
+      return; // Already there — the kAlreadyTrue no-op, preserved.
+    }
+    std::vector<RoomId> path;
+    std::vector<NavigationEdge> route;
+    REQUIRE(world().environment().findPath(start->room, room, path, route) ==
+            PathResult::kOk);
+    REQUIRE(startMovement(world(), who, std::move(route)) == Status::kOk);
     for (int i = 0; i < 200; ++i) {
       // Time must advance for the movement budget to exist (the movement
       // system's elapsed-time accounting): the harness has no systems

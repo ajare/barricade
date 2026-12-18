@@ -75,6 +75,7 @@
 
 #include "barricade/world/action_executor.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_loop.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/goap_planner.hpp"

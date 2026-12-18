@@ -333,5 +333,8 @@ suite's twin-world determinism test).
   step start; full tracking is SIM-028's decision loop (D12).
 - **No threat execution, no resource actions** — dated to SIM-039 / SIM-032+
   (§3.16's recipes).
-- **No order wiring** — SIM-028. `interpretOrder` keeps creating
-  objectives/movement as today.
+- **Order wiring** landed with SIM-028 (no longer absent):
+  `interpretOrder` commits intentions (objectives), never routes — the
+  route belongs to the move action, and the decision loop executes what
+  the order committed. See [orders.md](orders.md) and
+  [decision-loop.md](decision-loop.md).

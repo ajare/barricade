@@ -127,6 +127,14 @@ void SimSession::apply(const EditBuffer &buffer) {
   // action's movement outcome is never stamped and its record waits forever.
   installActionExecutor(*world_);
 
+  // Install the decision loop's discard handlers (SIM-028) on the fresh
+  // bus, before the first resolve — the same recipe. The systems join the
+  // session automatically (installSimulationSystems registers the loop as
+  // the sixth system); without this the loop's completed/abandoned
+  // objectives would leave their plans orphaned in the plan manager for
+  // the lifetime of the applied world.
+  installDecisionLoop(*world_);
+
   // The navigation graph of the fresh world (SIM-011): the planner's
   // route/cost source. Built from the compiled environment, exactly like
   // every other world-derived view; rebuilt per apply, never stale.

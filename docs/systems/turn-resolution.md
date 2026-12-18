@@ -2,9 +2,10 @@
 
 SIM-016 (M1 — Core simulation, the last M1 ticket) integrates movement,
 perception and instruction execution under consistent simulation timing.
-It answers the question every system header defers here: *in what order
-do the systems run each turn, and why is that order fair?* The answer is
-one function — `installSimulationSystems` — and the model below.
+SIM-028 grows the list to the full decision pipeline. It answers the
+question every system header defers here: *in what order do the systems
+run each turn, and why is that order fair?* The answer is one function —
+`installSimulationSystems` — and the model below.
 
 ## The turn model
 
@@ -19,25 +20,26 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the five
-installed systems in the canonical order:
+Phase 4 of the step lifecycle (the system update) runs the six installed
+systems in the canonical order:
 
 | Phase | What runs | Fairness role |
 |---|---|---|
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
-| 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed plan is visible to this turn's movement |
-| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `updateKnowledge` → `generatePersonalObjectives`** | see below |
+| 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed intention is selected and planned by *this* turn's decision loop |
+| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `updateKnowledge` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
 | 5. Event resolution | `EventBus::resolve()` — `ObservationMade` reaches the `installKnowledge` handler | beliefs update *after* every perception run finished |
 
 Two timeline properties:
 
 - **Phase-3 visibility.** A scheduled task that issues an order in phase
-  3 leaves the plan committed and visible to *this* turn's
-  `updateMovement`. The plan's elapsed-time budget counts from its
-  commit instant (`MovementState::lastUpdateAt`, set by `startMovement`),
-  so consumption begins with the next time advancement — zero time has
-  elapsed at the commit instant.
+  3 commits the intention before phase 4 runs, so this turn's decision
+  loop selects and plans it — the intention is live the same turn. Its
+  first action step starts the *next* turn: the decision phase writes
+  decision state, never world state, so engage and execution do not
+  share a turn (the one-turn engage→execute lag, SIM-028 D1 — the
+  documented rhythm of the model).
 - **Prune-before-resolve.** `updateKnowledge` prunes fully-stale entries
   in phase 4; the turn's fresh observations install afterwards (phase 5)
   stamped with the current step's time, so a belief can never be
@@ -47,7 +49,7 @@ Two timeline properties:
 
 The ticket requires that one character's update order grant no other
 character unfair access to newly generated information. The guarantee is
-structural, in six points:
+structural, in seven points:
 
 1. **Movement completes before any observation is sampled.** Every
    position write, door crossing and arrival of the turn is final before
@@ -81,6 +83,17 @@ structural, in six points:
    belief. The fairness concern is *newly generated information* reaching
    another character's perception early, and the executor generates none:
    that domain is perception's (point 2) and knowledge's (point 3).
+7. **The decision phase reads finalized facts and writes decision state
+   only.** `runDecisionLoop` (SIM-028) runs last in phase 4, after
+   movement, execution, perception, knowledge and generation — so its
+   selection and planning read the turn's *finalized* positions, door
+   states and movement outcomes, and its output feeds selection the same
+   turn (generate → decide needs no extra beat). It writes objectives,
+   plans and enqueued events — never world state that perception samples,
+   and never an observation or a belief — so SIM-016's fairness argument
+   extends unchanged. Agents walk in ascending token order (the SIM-012
+   rule, explicit sort) and every agent's plan sees the same physical
+   snapshot.
 
 Candidates considered and dismissed: an earlier-processed observer sees
 more (no — point 2); an observer sees a mover's stale position (no —
@@ -88,29 +101,38 @@ point 1); a door left open mid-update helps another character (no —
 point 5); fresh knowledge biases another's detection (no — point 3);
 re-plans change others' routes (no — re-plans are per-character,
 triggered only by that character's own leg/crossing infeasibility);
-execution biases perception (no — it publishes no observations, point 6).
+execution biases perception (no — it publishes no observations, point 6);
+the decision loop biases perception (no — it writes decision state only,
+point 7).
 
 ## Orders across turns
 
-An order is **not** decomposed into turns. At issue time it becomes a
-distance-budget plan (SIM-012's legs and crossings, committed once by
-`startMovement`) consumed against a per-turn movement budget
-(`kDefaultMovementSpeed × stepSize` = 1.0 m per turn at defaults):
+An order is **not** decomposed into turns. At issue time it commits an
+intention — a `kMoveToLocation` objective toward the target room
+([orders.md](orders.md)); the decision pipeline then plans it and the
+move action carries it out. The movement itself is still consumed
+against a per-turn distance budget (`kDefaultMovementSpeed × stepSize` =
+1.0 m per turn at defaults) — but the budget belongs to the movement
+layer, not the order channel:
 
 ```
 Order MoveToRoom{D}, character in room A, route A→B→C→D (3 edges = 3 doors)
-  └─ committed plan: leg(A) → crossing(d1) → leg(B) → crossing(d2)
-                     → leg(C) → crossing(d3)
+  └─ committed intention: objective kMoveToLocation{RoomTarget{D}}
+       └─ decision pipeline: plan → move action → route committed to movement
+            legs/crossings: leg(A) → crossing(d1) → leg(B) → crossing(d2)
+                            → leg(C) → crossing(d3)
 ```
 
 One leg per room traversed, one crossing per door. A doorway crossing
 costs a fixed 2 × `kDoorwayClearance` = 0.5 m; legs cost what their
 geometry costs (~1–10 m in the 10×10 m fixture rooms). So the three-door
-trip costs 1.5 m of doors plus its legs — roughly **15–25 turns**:
-*door count sets the floor, path length sets the duration*. Turn count
-≈ ⌈total metres ÷ budget per turn⌉, with the caveat that a crossing paid
-mid-turn leaves the character parked at the waypoint until the next turn
-finishes it.
+trip costs 1.5 m of doors plus its legs — roughly **15–25 turns** once
+movement starts: *door count sets the floor, path length sets the
+duration*. Turn count ≈ ⌈total metres ÷ budget per turn⌉, plus the
+decision pipeline's cadence (intention committed one turn, plan next,
+first action the turn after — SIM-028 D1), with the caveat that a
+crossing paid mid-turn leaves the character parked at the waypoint until
+the next turn finishes it.
 
 **Per-agent work per turn:**
 
@@ -122,29 +144,42 @@ finishes it.
 | Perceiving | O(observables) per observer per turn — range + line-of-sight per candidate |
 | Knowledge | handler work only when observations resolve (phase 5); prune is O(entries) |
 
-Supersession is cheap and total: a new order replaces the whole
-committed plan (`MovementInterrupted{kSuperseded}`), re-expanding from
-the character's current position — no residual per-turn work survives.
+Supersession is cheap and total: a new move order replaces the in-flight
+intention (the displaced objective abandons `kSuperseded`;
+`MovementInterrupted{kSuperseded}` stops the old walk), and the pipeline
+re-plans from the character's current position — no residual per-turn
+work survives.
 
 ## The installer and the setup recipe
 
 `installSimulationSystems(Scheduler&)` makes the canonical order
-executable rather than conventional: four `addSystem` calls in the
+executable rather than conventional: six `addSystem` calls in the
 documented sequence — which, by SIM-004's registration-order semantics,
-*are* the order. It registers systems and nothing else: no
-`installKnowledge` (a world-level bus subscription with its own
-precondition), no tasks, no time. Call it **once per scheduler**;
+*are* the order. It registers systems and nothing else: no world-level
+bus subscriptions, no tasks, no time. Call it **once per scheduler**;
 double-installing duplicates systems (the `addSystem` posture — caller
 discipline, not policed).
+
+The world-level installs have their own once-per-world, before-first-
+resolve preconditions and are **not** part of the scheduler recipe —
+the full setup is:
 
 ```
 WorldState world(seed);              // seeded world
 installKnowledge(world);             // once per world, before first resolve
+installActionExecutor(world);        // movement-outcome stamps (SIM-027)
+installDecisionLoop(world);          // objective-end -> discardPlan (SIM-028)
 Scheduler scheduler;                 // fixed step, default 1 s
-installSimulationSystems(scheduler); // the canonical order
+installSimulationSystems(scheduler); // the canonical order (six systems)
 // ... author rooms, spawn characters, issue orders ...
 scheduler.step(world);               // the canonical turn
 ```
+
+Without the executor's stamps a delegated action's movement outcome is
+never stamped and its record waits forever — and the decision loop's
+reconciliation defers an objective's completion while a record is in
+flight, so a missing stamp install silently freezes objective
+completion. The three installs are one recipe, not three options.
 
 ## Boundaries
 
@@ -152,34 +187,40 @@ scheduler.step(world);               // the canonical turn
   concern; SIM-004's five phases, registration-order semantics and
   next-step rules already host it. Phase 1 stays the no-op extension
   point SIM-065 reserved — no snapshot machinery is added: the ordering
-  plus the phase-5 deferral *is* the consistency guarantee in M1.
-- **M2 decision systems** will join the list as their tickets land:
-  generation (`generatePersonalObjectives`, SIM-020) joined after the
-  belief prune — it reads each agent's own state, own *fresh* beliefs and
-  own holdings only, writes only to that agent's set and the world's
-  candidate pool, and walks agents in ascending token order. Because
-  belief installation lives in phase 5, generation sees beliefs one turn
-  old — the one-turn belief lag it inherits is an open question for
-  SIM-028 (accept it, or extend the scheduler with a deliberate
-  mid-step resolution point). Scoring, selection and the rest of the
-  decision pipeline (SIM-021 onward) join in the same way. Execution
-  (`updateActions`, SIM-027) has joined the list — second, directly after
-  movement, so it consumes finalized movement facts and publishes no
-  observations ([action-execution.md](action-execution.md)). Recorded in
-  the proposals §5.1, not decided here.
+  plus the phase-5 deferral *is* the consistency guarantee.
+- **The M2 decision pipeline has joined the list** (SIM-028): generation
+  (`generatePersonalObjectives`, SIM-020) runs after the belief prune —
+  it reads each agent's own state, own *fresh* beliefs and own holdings
+  only, writes only to that agent's set and the world's candidate pool,
+  and walks agents in ascending token order — and the decision loop
+  (`runDecisionLoop`, SIM-028) runs last, sixth. Because belief
+  installation lives in phase 5, both see beliefs one turn old — the
+  one-turn belief lag is **accepted** (SIM-028 D2: decisions act on
+  knowledge at most one turn old; "arguably realistic", SIM-016 §5.1's
+  option A — no scheduler change). Execution (`updateActions`, SIM-027)
+  sits second, directly after movement, so it consumes finalized
+  movement facts and publishes no observations
+  ([action-execution.md](action-execution.md)); the decision loop's
+  composition is [decision-loop.md](decision-loop.md).
 - **No new events, types or constants.** The ticket's surface is a
   function and a documented order.
-- **Editor:** `SimSession` keeps its perception-only stepping; adopting
-  the installer is the deferred editor-observation issue.
+- **Editor:** `SimSession` runs the canonical pipeline — its apply
+  installs the world-level subscribers and `installSimulationSystems`,
+  so its Step turns adopt the decision loop automatically (SIM-028 D12);
+  see [blueprint-editor.md](blueprint-editor.md).
 
 ## References
 
-- Ticket: [#16 — SIM-016](https://github.com/ajare/barricade/issues/16)
-- Proposal and decisions: `docs/proposals/sim-016-turn-and-time-resolution.md`
+- Ticket: [#16 — SIM-016](https://github.com/ajare/barricade/issues/16);
+  SIM-028 (the six-system expansion)
+- Proposals: `docs/proposals/sim-016-turn-and-time-resolution.md`;
+  `docs/proposals/sim-028-integration.md`
 - Tests: `tests/test_simulation.cpp` (tag `[simulation]`)
 - Related: [scheduler.md](scheduler.md) (the step lifecycle this fills),
   [movement.md](movement.md) (the first canonical system),
-  [perception.md](perception.md) (the second),
-  [knowledge.md](knowledge.md) (the third, plus the phase-5 installer),
-  [orders.md](orders.md) (issue-time orders the turns consume),
+  [action-execution.md](action-execution.md) (the second),
+  [perception.md](perception.md) (the third),
+  [knowledge.md](knowledge.md) (the fourth, plus the phase-5 installer),
+  [orders.md](orders.md) (issue-time intentions the turns execute),
+  [decision-loop.md](decision-loop.md) (the sixth — the composition),
   `CONTEXT.md` (Turn glossary)

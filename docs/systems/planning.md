@@ -300,7 +300,8 @@ query. It is storage and rules only: it does not execute steps — SIM-027's
 executor does, and bridges back here on completion (`advanceStep`) and on
 start-validation failure (`failPlan`)
 ([action-execution.md](action-execution.md)) — and does not decide when to
-replan (the decision loop, SIM-028). The
+replan — that is the decision loop's (SIM-028;
+[decision-loop.md](decision-loop.md)). The
 design record is
 [docs/proposals/sim-026-plan-management.md](../proposals/sim-026-plan-management.md);
 the `[plan-manager]` suite (`tests/test_plan_manager.cpp`) pins every
@@ -415,8 +416,6 @@ and identical event streams (the `[plan-manager]` suite pins this).
   stays one — validity tracking, interruption, resumption and replanning
   live in `PlanManager` (the section above), which decides *when* to call
   the planner again; the planner never calls itself.
-- **No decision-chain integration** (SIM-028): composing selection →
-  planning → plan management into the turn is the end-to-end ticket.
 - **No diagnostic records** (SIM-029): the result carries structured reason
   codes; writing records/events from them is SIM-029's.
 - **No backward-chaining registry index**: SIM-024's pre-authorised

@@ -19,8 +19,10 @@
 
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/core/vec2.hpp"
+#include "barricade/world/action_executor.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_loop.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
@@ -194,6 +196,24 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> startedDigest(
   return out;
 }
 
+/// True when \c who currently holds, as its PRIMARY objective, a generated
+/// (kInternal-source) kFollow targeting \c target — the AC1 holding shape.
+/// Sampled per turn in the end-to-end case: under the composed pipeline
+/// (SIM-028) a same-room follow's already-satisfied empty plan completes
+/// and the generator regenerates it, so a fixed turn count would sample
+/// the holding at an arbitrary phase of that cycle.
+bool holdsGeneratedFollow(const WorldState &world, CharacterId who,
+                          CharacterId target) {
+  const ObjectiveSet *set = world.objectives().findSet(world, who);
+  if (set == nullptr || !set->primary.has_value()) {
+    return false;
+  }
+  const ObjectiveInstance &inst = set->primary->instance;
+  return inst.definition.type == ObjectiveType::kFollow &&
+         inst.source == ObjectiveSource::kInternal &&
+         std::get<EntityTarget>(inst.target).entity == EntityId(target);
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -282,7 +302,20 @@ struct GenerationWorld {
   /// system manually; REQUIREs arrival within a generous bound (1 m per
   /// turn at kDefaultMovementSpeed; the bound absorbs the bound geometry).
   void walkTo(CharacterId who, RoomId room) {
-    REQUIRE(interpretOrder(world(), who, MoveToRoom{room}) == OrderResult::kOk);
+    // SIM-028: interpretOrder now commits an intention (objective), not a
+    // route — this setup helper commits the movement directly (the same
+    // findPath + startMovement the order path used to do inline; initial
+    // route selection is now the move action's job, SIM-024/SIM-028).
+    const AgentState *start = findAgent(world(), who);
+    REQUIRE(start != nullptr);
+    if (start->room == room) {
+      return; // Already there — the kAlreadyTrue no-op, preserved.
+    }
+    std::vector<RoomId> path;
+    std::vector<NavigationEdge> route;
+    REQUIRE(world().environment().findPath(start->room, room, path, route) ==
+            PathResult::kOk);
+    REQUIRE(startMovement(world(), who, std::move(route)) == Status::kOk);
     for (int i = 0; i < 200; ++i) {
       // Time must advance for the movement budget to exist (the movement
       // system's elapsed-time accounting): the harness has no systems
@@ -901,8 +934,12 @@ TEST_CASE("generation: end to end — a character who sees a companion "
           "arriving starts holding a follow objective, zero player input "
           "to the generating agent (AC1)",
           "[generation]") {
-  // A dedicated, fully wired harness: the canonical order (movement ->
-  // perception -> knowledge -> generation) plus the belief installer.
+  // A dedicated, fully wired harness: the FULL canonical recipe (SIM-028)
+  // — the world-level installs (belief installer, action-executor event
+  // stamps, decision-loop plan discard) plus the six scheduled systems
+  // (movement -> actions -> perception -> knowledge -> generation ->
+  // decision loop). Without the executor's stamps an arrival record never
+  // drains and the decision loop defers the completing objective forever.
   SimHarness harness(kGenerationSeed);
   SIM_HARNESS_CONTEXT(harness);
   WorldState &world = harness.world();
@@ -912,6 +949,8 @@ TEST_CASE("generation: end to end — a character who sees a companion "
   world.environment().compile(world.blueprint());
   const AgentDefinitionId guard = addDefinition(world);
   installKnowledge(world);
+  installActionExecutor(world);
+  installDecisionLoop(world);
   installSimulationSystems(harness.scheduler());
 
   CharacterId alpha;
@@ -941,26 +980,22 @@ TEST_CASE("generation: end to end — a character who sees a companion "
     }
   }
   REQUIRE(steps < 100); // beta arrived.
-  // A few more turns for the pipeline: perceive -> believe (phase 5) ->
-  // generate (the next turn's phase 4) -> commit.
-  for (int i = 0; i < 3; ++i) {
+  // Within a bounded number of turns, BOTH characters hold the generated
+  // follow as their primary objective, each targeting the other — alpha
+  // self-generates it with zero player input (AC1), and beta (whose set
+  // still holds the ordered move at commit time) gets the follow via the
+  // promotion cascade once the move completes. Sampled per turn: the
+  // composed pipeline completes a same-room follow's already-satisfied
+  // empty plan and the generator regenerates it, so the holding cycles.
+  bool alphaFollows = false;
+  bool betaFollows = false;
+  for (int i = 0; i < 8 && !(alphaFollows && betaFollows); ++i) {
     REQUIRE(harness.step() == Status::kOk);
+    alphaFollows = holdsGeneratedFollow(world, alpha, beta);
+    betaFollows = holdsGeneratedFollow(world, beta, alpha);
   }
-
-  const ObjectiveSet *alphaSet = world.objectives().findSet(world, alpha);
-  REQUIRE(alphaSet != nullptr);
-  REQUIRE(alphaSet->primary.has_value());
-  REQUIRE(alphaSet->primary->instance.definition.type ==
-          ObjectiveType::kFollow);
-  REQUIRE(alphaSet->primary->instance.source == ObjectiveSource::kInternal);
-  REQUIRE(std::get<EntityTarget>(alphaSet->primary->instance.target).entity ==
-          EntityId(beta));
-  // And symmetrically: beta, now in the room with alpha, holds the mirror.
-  const ObjectiveSet *betaSet = world.objectives().findSet(world, beta);
-  REQUIRE(betaSet != nullptr);
-  REQUIRE(betaSet->primary.has_value());
-  REQUIRE(std::get<EntityTarget>(betaSet->primary->instance.target).entity ==
-          EntityId(alpha));
+  REQUIRE(alphaFollows);
+  REQUIRE(betaFollows);
 }
 
 // ---------------------------------------------------------------------------

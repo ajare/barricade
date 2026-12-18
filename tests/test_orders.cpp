@@ -1,14 +1,22 @@
-// SIM-015: Player movement order tests.
+// SIM-015: Player movement order tests (rewired by SIM-028).
 //
 // Covers the ticket's acceptance criteria and the §6 verification plan of
 // docs/proposals/sim-015-player-movement-orders.md: orders are assigned
-// per character (issue-time commands, R1); a move order results in route
-// selection and movement (the findPath edge overload handed to
-// startMovement); stay has clear, idempotent semantics; invalid and
-// unreachable destinations are handled explicitly (the OrderResult
-// outcomes plus the OrderRejected report); the model is extensible (the
-// fail-closed visit). Also pins the decisions D1-D6 and the determinism
-// guarantee. See docs/systems/orders.md.
+// per character (issue-time commands, R1); stay has clear, idempotent
+// semantics; invalid and unreachable destinations are handled explicitly
+// (the OrderResult outcomes plus the OrderRejected report); the model is
+// extensible (the fail-closed visit). Also pins the decisions D1-D6 and
+// the determinism guarantee. See docs/systems/orders.md.
+//
+// SIM-028 rewires the move happy path: a move order now commits an
+// *intention* (a kMoveToLocation objective through the manager), not a
+// route — initial route selection is the move action's job, and the
+// end-to-end "order → plan → walk → arrival" pipeline is pinned in
+// test_decision_loop.cpp. These tests therefore pin the order channel's
+// own contract: the committed intention, the issue-time reports, the
+// replace-or-insert supersession, and StayPut's set-aside; the setup
+// conveniences that need an in-flight movement commit it directly
+// (commitWalk), as the order path used to do inline.
 
 #include "barricade/world/orders.hpp"
 
@@ -19,6 +27,9 @@
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/objective.hpp"
+#include "barricade/world/objective_instance.hpp"
+#include "barricade/world/objective_manager.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -75,6 +86,24 @@ AgentDefinitionId addDefinition(WorldState &world,
   return id;
 }
 
+/// Commit a walk directly (findPath + startMovement) — the setup
+/// convenience the order path used to provide inline. SIM-028:
+/// interpretOrder now commits an intention (objective), not a route, so a
+/// test that needs an in-flight movement for its setup commits it here;
+/// the order-driven pipeline is test_decision_loop.cpp's subject.
+void commitWalk(WorldState &world, CharacterId who, RoomId dest) {
+  const AgentState *start = findAgent(world, who);
+  REQUIRE(start != nullptr);
+  if (start->room == dest) {
+    return; // Already there — the kAlreadyTrue no-op, preserved.
+  }
+  std::vector<RoomId> path;
+  std::vector<NavigationEdge> route;
+  REQUIRE(world.environment().findPath(start->room, dest, path, route) ==
+          PathResult::kOk);
+  REQUIRE(startMovement(world, who, std::move(route)) == Status::kOk);
+}
+
 /// One line per recorded event, for run comparison (the movement suite's
 /// describe, extended with OrderRejected).
 std::string describe(const AnyEvent &event) {
@@ -108,6 +137,19 @@ std::string describe(const AnyEvent &event) {
         } else if constexpr (std::is_same_v<T, OrderRejected>) {
           return "OrderRejected(" + std::to_string(e.character.raw()) + "," +
                  std::to_string(static_cast<int>(e.reason)) + ")";
+        } else if constexpr (std::is_same_v<T, ObjectiveStarted>) {
+          return "ObjStarted(" + std::to_string(e.objective.raw()) + "," +
+                 std::to_string(e.owner.raw()) + ")";
+        } else if constexpr (std::is_same_v<T, ObjectiveCompleted>) {
+          return "ObjCompleted(" + std::to_string(e.objective.raw()) + "," +
+                 std::to_string(e.owner.raw()) + ")";
+        } else if constexpr (std::is_same_v<T, ObjectiveAbandoned>) {
+          return "ObjAbandoned(" + std::to_string(e.objective.raw()) + "," +
+                 std::to_string(e.owner.raw()) + "," +
+                 std::to_string(static_cast<int>(e.reason)) + ")";
+        } else if constexpr (std::is_same_v<T, ObjectiveSuspended>) {
+          return "ObjSuspended(" + std::to_string(e.objective.raw()) + "," +
+                 std::to_string(e.owner.raw()) + ")";
         } else {
           return "Other"; // Any other catalog event.
         }
@@ -228,9 +270,9 @@ TEST_CASE("Orders: invalid character tokens are rejected fail-safe with no "
 
   // Give the valid character an in-flight movement so "untouched" is a
   // real property: every failed attempt below must leave it running.
-  REQUIRE(interpretOrder(world, id, MoveToRoom{fx.roomB}) ==
-          OrderResult::kOk);
-  world.events().resolve(world);
+  // (SIM-028: the order path now commits an intention, not a route, so the
+  // walk is committed directly here.)
+  commitWalk(world, id, fx.roomB);
   const Vec2 movingFrom = findCharacter(world, id)->agent.position;
   fx.harness.recorder().clear();
 
@@ -265,11 +307,11 @@ TEST_CASE("Orders: invalid character tokens are rejected fail-safe with no "
 }
 
 // ---------------------------------------------------------------------------
-// Move happy path: route selection then movement (AC)
+// Move happy path: the order commits an intention (SIM-028)
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Orders: a move order results in route selection and movement to "
-          "arrival",
+TEST_CASE("Orders: a move order commits a move intention; issue time touches "
+          "no movement",
           "[orders]") {
   TwoRooms fx;
   SIM_HARNESS_CONTEXT(fx.harness);
@@ -277,30 +319,31 @@ TEST_CASE("Orders: a move order results in route selection and movement to "
 
   const CharacterId id = fx.spawnGuard(fx.roomA, {5.0f, 5.0f});
   world.events().resolve(world);
+  fx.harness.recorder().clear();
 
   REQUIRE(interpretOrder(world, id, MoveToRoom{fx.roomB}) ==
           OrderResult::kOk);
 
-  // The order committed a movement plan: the route navigation chose.
-  const MovementState *mv = findMovement(world, id);
-  REQUIRE(mv->status == MovementStatus::kMoving);
-  REQUIRE(mv->destination == fx.roomB);
-  REQUIRE(mv->path.size() == 2u);
-  REQUIRE(mv->path.front() == fx.roomA);
-  REQUIRE(mv->path.back() == fx.roomB);
-
-  // Movement executes over steps; arrival completes the order's purpose.
-  REQUIRE(fx.harness.runSteps(15) == Status::kOk);
-
-  const std::vector<MovementCompleted> completed =
-      ofTypeFor<MovementCompleted>(fx.harness.recorder(), id);
-  REQUIRE(completed.size() == 1u);
-  REQUIRE(completed[0].destination == fx.roomB);
+  // SIM-028: the order committed an intention — a kMoveToLocation objective
+  // toward B, player-sourced at the player priority — and touched no
+  // movement (initial route selection is the move action's job now; the
+  // end-to-end walk is test_decision_loop.cpp's subject).
+  const ObjectiveSet *set = world.objectives().findSet(world, id);
+  REQUIRE(set != nullptr);
+  REQUIRE(set->primary.has_value());
+  const ObjectiveEntry &entry = *set->primary;
+  REQUIRE(entry.instance.definition.type == ObjectiveType::kMoveToLocation);
+  REQUIRE(std::get<RoomTarget>(entry.instance.target).room == fx.roomB);
+  REQUIRE(entry.instance.source == ObjectiveSource::kPlayer);
+  REQUIRE(entry.priority == kPlayerOrderPriority);
+  REQUIRE(entry.instance.definition.persistence ==
+          ObjectivePersistence::kPersistent);
   REQUIRE(findMovement(world, id)->status == MovementStatus::kIdle);
-  REQUIRE(findCharacter(world, id)->agent.room == fx.roomB);
-  REQUIRE(pointInPolygon(
-      findCharacter(world, id)->agent.position,
-      world.blueprint().room(fx.roomB)->vertices()));
+
+  // The commit is recorded (the objective's lifecycle event).
+  REQUIRE(world.events().pending() == 1u);
+  world.events().resolve(world);
+  REQUIRE(fx.harness.recorder().ofType<ObjectiveStarted>().size() == 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -326,9 +369,9 @@ TEST_CASE("Orders: move to the current room is kAlreadyTrue and touches "
 
   // A character already moving toward another room: the order is still
   // answered kAlreadyTrue (its current room is the target) and the
-  // in-flight movement stays untouched.
-  REQUIRE(interpretOrder(world, id, MoveToRoom{fx.roomB}) ==
-          OrderResult::kOk);
+  // in-flight movement stays untouched. (SIM-028: the walk is committed
+  // directly — the order path no longer commits movement.)
+  commitWalk(world, id, fx.roomB);
   REQUIRE(fx.harness.runSteps(2) == Status::kOk);
   REQUIRE(findMovement(world, id)->status == MovementStatus::kMoving);
 
@@ -386,12 +429,16 @@ TEST_CASE("Orders: an unknown room is kInvalidTarget and reported; an "
   REQUIRE(findCharacter(world, id)->agent.room == fx.roomA);
 }
 
-TEST_CASE("Orders: a route navigation found but movement rejects reports "
-          "kRouteRejected, not kUnreachable (D5)",
+TEST_CASE("Orders: a route found on a corner-door geometry commits an "
+          "intention — route rejection is deferred to the move action "
+          "(SIM-028)",
           "[orders]") {
-  // A door authored exactly at a ring corner: navigation has an edge
-  // (the wall is shared), but the doorway waypoints cannot be placed, so
-  // startMovement rejects the route — a geometry failure on a found route.
+  // A door authored exactly at a ring corner: navigation has an edge (the
+  // wall is shared), so the order path's validation-only findPath succeeds
+  // and the order commits an intention. SIM-015's kRouteRejected (the
+  // startMovement geometry rejection surfacing at issue time) is retired
+  // from the order path: the move action now hits that rejection at
+  // execution time, not the order channel at issue time.
   SimHarness harness(kOrdersSeed);
   SIM_HARNESS_CONTEXT(harness);
   WorldState &world = harness.world();
@@ -408,13 +455,12 @@ TEST_CASE("Orders: a route navigation found but movement rejects reports "
   world.events().resolve(world);
 
   REQUIRE(interpretOrder(world, id, MoveToRoom{roomB}) ==
-          OrderResult::kRouteRejected);
-  REQUIRE(world.events().pending() == 1u);
-  world.events().resolve(world);
-  const std::vector<OrderRejected> rejected =
-      ofTypeFor<OrderRejected>(harness.recorder(), id);
-  REQUIRE(rejected.size() == 1u);
-  REQUIRE(rejected[0].reason == OrderResult::kRouteRejected);
+          OrderResult::kOk);
+  const ObjectiveSet *set = world.objectives().findSet(world, id);
+  REQUIRE(set != nullptr);
+  REQUIRE(set->primary.has_value());
+  REQUIRE(std::get<RoomTarget>(set->primary->instance.target).room == roomB);
+  // Issue time still touched no movement.
   REQUIRE(findMovement(world, id)->status == MovementStatus::kIdle);
 }
 
@@ -440,8 +486,11 @@ TEST_CASE("Orders: StayPut cancels in-flight movement and is idempotent",
   REQUIRE(world.events().pending() == 0u);
 
   // Moving character: StayPut stops it at its last validated position.
-  REQUIRE(interpretOrder(world, id, MoveToRoom{fx.roomB}) ==
-          OrderResult::kOk);
+  // (SIM-028: the walk is committed directly — the order path no longer
+  // commits movement; and with no objective held, StayPut here exercises
+  // the cancel half of its set-aside, the suspend half being
+  // test_decision_loop.cpp's subject.)
+  commitWalk(world, id, fx.roomB);
   REQUIRE(fx.harness.runSteps(2) == Status::kOk);
   REQUIRE(findMovement(world, id)->status == MovementStatus::kMoving);
   const Vec2 stoppedAt = findCharacter(world, id)->agent.position;
@@ -463,10 +512,10 @@ TEST_CASE("Orders: StayPut cancels in-flight movement and is idempotent",
 }
 
 // ---------------------------------------------------------------------------
-// Supersession through orders (movement's existing rule, pinned here)
+// Supersession through orders (the intention layer, pinned here)
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Orders: a newer move order supersedes the in-flight movement",
+TEST_CASE("Orders: a newer move order supersedes the committed intention",
           "[orders]") {
   ChainWithIsolated fx;
   SIM_HARNESS_CONTEXT(fx.harness);
@@ -474,29 +523,45 @@ TEST_CASE("Orders: a newer move order supersedes the in-flight movement",
 
   const CharacterId id = fx.spawnGuard(fx.roomA, {5.0f, 5.0f});
   world.events().resolve(world);
+  fx.harness.recorder().clear();
 
-  // Head for C (through B), then change the order to B mid-leg.
+  // Head for C, then change the order to B: the replace path takes the
+  // primary (a same-type kMoveToLocation), abandoning the old intention
+  // (kSuperseded) and committing the new one. (SIM-028: supersession now
+  // lives at the intention layer; the cancelMovement half of the replace
+  // path — superseding an in-flight walk — is exercised end to end in
+  // test_decision_loop.cpp.)
   REQUIRE(interpretOrder(world, id, MoveToRoom{fx.roomC}) ==
           OrderResult::kOk);
-  REQUIRE(fx.harness.runSteps(1) == Status::kOk);
-  REQUIRE(findMovement(world, id)->destination == fx.roomC);
+  const ObjectiveSet *setC = world.objectives().findSet(world, id);
+  REQUIRE(setC != nullptr);
+  REQUIRE(setC->primary.has_value());
+  const ObjectiveId objC = setC->primary->instance.id;
 
   REQUIRE(interpretOrder(world, id, MoveToRoom{fx.roomB}) ==
           OrderResult::kOk);
   world.events().resolve(world);
-  const std::vector<MovementInterrupted> interrupted =
-      ofTypeFor<MovementInterrupted>(fx.harness.recorder(), id);
-  REQUIRE(interrupted.size() == 1u);
-  REQUIRE(interrupted[0].reason == MovementInterruptReason::kSuperseded);
-  REQUIRE(findMovement(world, id)->destination == fx.roomB);
 
-  // The new plan executes to arrival; the old destination never happens.
-  REQUIRE(fx.harness.runSteps(15) == Status::kOk);
-  const std::vector<MovementCompleted> completed =
-      ofTypeFor<MovementCompleted>(fx.harness.recorder(), id);
-  REQUIRE(completed.size() == 1u);
-  REQUIRE(completed[0].destination == fx.roomB);
-  REQUIRE(findCharacter(world, id)->agent.room == fx.roomB);
+  // The old intention is abandoned (superseded) and gone; the new one is
+  // the primary, toward B, under a fresh id.
+  REQUIRE(world.objectives().find(world, objC) == nullptr);
+  const ObjectiveSet *setB = world.objectives().findSet(world, id);
+  REQUIRE(setB != nullptr);
+  REQUIRE(setB->primary.has_value());
+  REQUIRE(std::get<RoomTarget>(setB->primary->instance.target).room ==
+          fx.roomB);
+  REQUIRE(setB->primary->instance.id != objC);
+
+  // The supersession is recorded.
+  bool sawSuperseded = false;
+  for (const ObjectiveAbandoned &event :
+       fx.harness.recorder().ofType<ObjectiveAbandoned>()) {
+    if (event.objective == objC &&
+        event.reason == ObjectiveAbandonReason::kSuperseded) {
+      sawSuperseded = true;
+    }
+  }
+  REQUIRE(sawSuperseded);
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +569,7 @@ TEST_CASE("Orders: a newer move order supersedes the in-flight movement",
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Orders: orders are assigned per character; the unordered "
-          "character does not move",
+          "character is untouched",
           "[orders]") {
   TwoRooms fx;
   SIM_HARNESS_CONTEXT(fx.harness);
@@ -520,25 +585,21 @@ TEST_CASE("Orders: orders are assigned per character; the unordered "
           OrderResult::kOk);
   REQUIRE(interpretOrder(world, still, StayPut{}) == OrderResult::kOk);
 
-  REQUIRE(fx.harness.runSteps(15) == Status::kOk);
-
-  // Every movement event names the mover only.
-  for (const auto &entry : fx.harness.recorder().entries()) {
-    std::visit(
-        [&](const auto &e) {
-          using T = std::decay_t<decltype(e)>;
-          if constexpr (std::is_same_v<T, CharacterMoved> ||
-                        std::is_same_v<T, CharacterEnteredRoom> ||
-                        std::is_same_v<T, MovementCompleted> ||
-                        std::is_same_v<T, MovementInterrupted>) {
-            REQUIRE(e.character == mover);
-          }
-        },
-        entry.event);
-  }
-  REQUIRE(findCharacter(world, mover)->agent.room == fx.roomB);
+  // SIM-028: the order channel binds intentions per character — the mover
+  // holds the move intention; `still` (holding nothing, and StayPut is a
+  // no-op on a character with no objective) holds nothing and moved
+  // nowhere. (The mover actually walking there is the decision pipeline's
+  // subject — test_decision_loop.cpp.)
+  REQUIRE(world.objectives().findSet(world, mover) != nullptr);
+  REQUIRE(world.objectives().findSet(world, still) == nullptr);
   REQUIRE(findCharacter(world, still)->agent.position == stillAt);
   REQUIRE(findMovement(world, still)->status == MovementStatus::kIdle);
+
+  // Every committed intention names the mover only.
+  for (const ObjectiveStarted &event :
+       fx.harness.recorder().ofType<ObjectiveStarted>()) {
+    REQUIRE(event.owner == mover);
+  }
 }
 
 // ---------------------------------------------------------------------------

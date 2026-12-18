@@ -43,11 +43,22 @@
 ///    after the belief prune and inherits the documented one-turn belief
 ///    lag (this turn's perceptions install in phase 5, after generation
 ///    has run).
+/// 6. \c runDecisionLoop (SIM-028) — the integration: every live
+///    character's unit of work (selection + reconciliation), ascending
+///    token order. It runs last in phase 4 so it reads the turn's
+///    **finalized** facts (positions, door states and movement outcomes
+///    after \c updateMovement and \c updateActions) and feeds on the
+///    current turn's generation output; it writes only decision state
+///    (objectives, plans, enqueued events), never world state that
+///    perception samples, so the fairness argument extends unchanged. A
+///    plan engaged here starts its first step **next turn** — the
+///    one-turn engage→execute lag, consistent with the one-turn belief lag
+///    precedent.
 /// Belief *installation* is not a system: it is the \c installKnowledge
 /// bus handler, delivered in phase 5 (event resolution) — after every
 /// perception run of the turn has finished. The action executor's three
-/// stamping handlers (SIM-027 D8) are delivered the same way — in phase 5 —
-/// stamping the in-flight records for \c updateActions to consume. Phase 1
+/// stamping handlers (SIM-027 D8) and the decision loop's two discard
+/// handlers (SIM-028 D8) are delivered the same way — in phase 5. Phase 1
 /// (snapshot preparation) stays the no-op extension point SIM-004 reserved
 /// for SIM-065 (replay); this ticket adds no snapshot machinery.
 ///
@@ -89,13 +100,14 @@
 ///
 /// \par The setup recipe
 /// The installer is scheduler-only by design: the world-level bus
-/// subscriptions (\c installKnowledge and \c installActionExecutor) have
-/// their own precondition (once per world, before the first resolve), so the
-/// documented recipe is:
+/// subscriptions (\c installKnowledge, \c installActionExecutor and \c
+/// installDecisionLoop) have their own precondition (once per world, before
+/// the first resolve), so the documented recipe is:
 /// \code
 /// WorldState world(seed);              // seeded world
 /// installKnowledge(world);             // once per world, before first resolve
 /// installActionExecutor(world);        // once per world, before first resolve
+/// installDecisionLoop(world);          // once per world, before first resolve
 /// Scheduler scheduler;                 // fixed step, default 1 s
 /// installSimulationSystems(scheduler); // the canonical order
 /// // ... author rooms, spawn characters, issue orders ...
@@ -103,7 +115,7 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all five
+/// Nothing new is introduced: the canonical order is fixed, all six
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield
@@ -114,10 +126,10 @@
 /// \c addSystem posture — the list is not a set), and \c updatePerception
 /// run twice per turn would publish twice. No variable time slices, no
 /// agent initiative, no per-turn action scripting (the M1 turn model is
-/// fixed-step and uniform). M2 decision systems (SIM-021+) will join the
-/// list; the one-turn belief lag their phase-4 placement implies for
-/// SIM-028 is recorded in docs/proposals/sim-016-turn-and-time-resolution.md
-/// §5.1. See docs/systems/turn-resolution.md.
+/// fixed-step and uniform). The decision loop is character-scoped this
+/// milestone (the movement system's scope rule): threat decisioning
+/// (SIM-039/043) generalises the walk as its first step. See
+/// docs/systems/turn-resolution.md and docs/systems/decision-loop.md.
 
 namespace barricade {
 
@@ -126,22 +138,24 @@ class Scheduler; ///< The installer below takes it by reference only.
 /// \brief Register the canonical simulation systems, in canonical order.
 ///
 /// Calls \c Scheduler::addSystem for \c updateMovement, \c updateActions, \c
-/// updatePerception, \c updateKnowledge and \c generatePersonalObjectives,
-/// in that order — which, by SIM-004's registration-order semantics, *is*
-/// the canonical order: movement completes before any observation is
-/// sampled, the action executor runs against the finalized movement facts,
-/// perception samples the final world, the knowledge prune runs, generation
-/// reads last turn's resolution and commits, and the turn's events resolve
-/// (phase 5), where \c installKnowledge's handler installs fresh beliefs and
-/// the action executor's handlers stamp the in-flight records. See the
-/// file-level documentation for the fairness argument.
+/// updatePerception, \c updateKnowledge, \c generatePersonalObjectives and
+/// \c runDecisionLoop, in that order — which, by SIM-004's registration-order
+/// semantics, *is* the canonical order: movement completes before any
+/// observation is sampled, the action executor runs against the finalized
+/// movement facts, perception samples the final world, the knowledge prune
+/// runs, generation reads last turn's resolution and commits, the decision
+/// loop selects, plans and reconciles against the finalized facts, and the
+/// turn's events resolve (phase 5), where \c installKnowledge's handler
+/// installs fresh beliefs, the action executor's handlers stamp the
+/// in-flight records and the decision loop's handlers discard orphaned
+/// plans. See the file-level documentation for the fairness argument.
 ///
 /// The function registers systems and nothing else: it does not call \c
-/// installKnowledge or \c installActionExecutor (world-level concerns with
-/// their own precondition), does not schedule tasks, does not touch time and
-/// registers no other work. Call it **once per scheduler**; double-installing
-/// duplicates the systems (the \c addSystem posture — caller discipline,
-/// documented, not policed).
+/// installKnowledge, \c installActionExecutor or \c installDecisionLoop
+/// (world-level concerns with their own precondition), does not schedule
+/// tasks, does not touch time and registers no other work. Call it **once
+/// per scheduler**; double-installing duplicates the systems (the \c
+/// addSystem posture — caller discipline, documented, not policed).
 ///
 /// Does not throw and has no failure mode: registration cannot fail.
 void installSimulationSystems(Scheduler &scheduler);
