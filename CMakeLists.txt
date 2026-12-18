@@ -51,6 +51,7 @@ add_library(barricade_core STATIC
   src/world/blueprint.cpp
   src/world/character.cpp
   src/world/decision_loop.cpp
+  src/world/decision_diagnostics.cpp
   src/world/environment.cpp
   src/world/goap_planner.cpp
   src/world/knowledge.cpp

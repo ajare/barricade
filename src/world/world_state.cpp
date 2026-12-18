@@ -56,6 +56,12 @@ const ActionExecutor &WorldState::executions() const noexcept {
   return executions_;
 }
 
+DiagnosticsStore &WorldState::diagnostics() noexcept { return diagnostics_; }
+
+const DiagnosticsStore &WorldState::diagnostics() const noexcept {
+  return diagnostics_;
+}
+
 ObjectiveCandidatePool &WorldState::candidatePool() noexcept {
   return candidatePool_;
 }

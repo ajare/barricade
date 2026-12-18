@@ -427,10 +427,65 @@ SelectionCommitResult commitSelection(WorldState &world, CharacterId agent,
 ///   \c kDefaultEvaluationTerms)
 /// \param selTerms the selection terms (default:
 ///   \c kDefaultSelectionTerms)
+///
+/// \note SIM-029: this entry delegates to \c runDecisionSelectionTraced and
+/// takes its \c .decision — the chain lives in one place; the behaviour is
+/// bit-identical (the shipped selection tests pin it untouched).
 SelectionDecision runDecisionSelection(WorldState &world, CharacterId agent,
                                        const EvaluationTerms &evalTerms =
                                            kDefaultEvaluationTerms,
                                        const SelectionTerms &selTerms =
                                            kDefaultSelectionTerms);
+
+// ---------------------------------------------------------------------------
+// The traced chain (SIM-029)
+// ---------------------------------------------------------------------------
+
+/// \brief The decision chain's record shape — defined in
+/// \c decision_diagnostics.hpp (the diagnostics layer owns it; that header
+/// includes this one for \c SelectionDecision, so the cycle is broken by
+/// this forward declaration). A by-value return with an incomplete type is
+/// legal at declaration; every call site and the definition see the
+/// complete type.
+struct SelectionDiagnostics;
+
+/// \brief \c runDecisionSelection **plus the pipeline record** — the same
+/// chain, in the same fixed order (sweep → collect → score → select →
+/// commit), assembled into one value (SIM-029 D3).
+///
+/// The record is built from the intermediates the chain already holds —
+/// nothing is recomputed, nothing is re-derived, and the pure layers are
+/// not instrumented (their omniscience-free signatures are untouched):
+/// - the pre-collection sweep's ended ids (a read-only snapshot diff —
+///   SIM-026 D8's "every discard is a decision" extended to the loop's own
+///   pre-collection step);
+/// - the evaluated entries with their identity, the exclusions with their
+///   filter reasons (\c collectObjectiveCandidatesDetailed — the plain
+///   collection entry delegates to it, one walk, two outputs);
+/// - every score with its per-factor breakdown (the SIM-022 mirror
+///   contract, flattened to the evaluated order);
+/// - the same-type suppressions (SIM-023 §3.6's policy predicate
+///   re-applied at this composition tier — the pure selector is not
+///   instrumented);
+/// - the \c SelectionDecision itself, by value.
+///
+/// \c runDecisionSelection delegates here and takes \c .decision — its
+/// behaviour is bit-identical (the shipped selection tests pin it
+/// untouched). The loop (SIM-028's \c runDecisionLoop) calls this form and
+/// appends the record; direct callers may call either — only the loop
+/// appends, and any caller that wants the record can have it without one.
+///
+/// \param world the world state
+/// \param agent whose decision to run
+/// \param evalTerms the scoring terms (default:
+///   \c kDefaultEvaluationTerms)
+/// \param selTerms the selection terms (default:
+///   \c kDefaultSelectionTerms)
+SelectionDiagnostics runDecisionSelectionTraced(WorldState &world,
+                                                CharacterId agent,
+                                                const EvaluationTerms &evalTerms =
+                                                    kDefaultEvaluationTerms,
+                                                const SelectionTerms &selTerms =
+                                                    kDefaultSelectionTerms);
 
 } // namespace barricade

@@ -288,6 +288,13 @@ vocabulary home keeps the event catalog's include graph one-way):
   `kDoorTransitionRejected`, `kMovementInterrupted`. The failure signal that
   bridges to `PlanFailureReason::kExecutionFailed`.
 
+SIM-029 amendment: "stored nowhere else" still holds for the executor —
+it stays uninstrumented — but the reasons now have a second home: the
+decision loop's diagnostics subscriptions append `kActionInterrupted`
+and `kActionFailed` records **from these events**
+([decision-diagnostics.md](decision-diagnostics.md)). The event remains
+the only channel; the store is a reader of it.
+
 ## The validation surface (D6)
 
 The executor must not re-derive the `kAtDoor` wall-in-ring rule, the door

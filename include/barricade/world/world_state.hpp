@@ -33,6 +33,9 @@
 /// - per-character action execution -> \c ActionExecutor (SIM-027; the
 ///   in-flight records and the lifecycle of running planned actions — one
 ///   slot per character, no ids issued);
+/// - the per-agent diagnostic record timeline -> \c DiagnosticsStore
+///   (SIM-029; the decision pipeline's bounded why-log — write-only with
+///   respect to the simulation, no decision function reads it);
 /// - generated-but-uncommitted objective candidates -> \c
 ///   ObjectiveCandidatePool (SIM-020; the generator's hand-off to SIM-021,
 ///   never the manager's — it holds accepted objectives only);
@@ -72,6 +75,7 @@
 #include "barricade/world/action_executor.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/objective_generation.hpp"
@@ -173,6 +177,17 @@ public:
   ActionExecutor &executions() noexcept;
   const ActionExecutor &executions() const noexcept;
 
+  /// \brief The world's diagnostic record timeline (SIM-029).
+  ///
+  /// The decision pipeline's bounded, append-only, per-agent record store —
+  /// what a decision *was*, with its candidates, scores and reasons,
+  /// queryable after the turn. The event stream stays the decision log;
+  /// diagnostics are the why-log. Write-only with respect to the
+  /// simulation: nothing in the decision pipeline reads it. See
+  /// decision_diagnostics.hpp and docs/systems/decision-diagnostics.md.
+  DiagnosticsStore &diagnostics() noexcept;
+  const DiagnosticsStore &diagnostics() const noexcept;
+
   /// \brief The world's generated-but-uncommitted candidate pool (SIM-020).
   ///
   /// The generator's per-turn hand-off: candidates a full set rejected,
@@ -259,6 +274,9 @@ private:
   ActionExecutor
       executions_; ///< Per-character action execution + in-flight records
                    ///< (SIM-027). One slot per character; no ids issued.
+  DiagnosticsStore
+      diagnostics_; ///< The per-agent diagnostic record timeline (SIM-029;
+                    ///< write-only with respect to the simulation).
   ObjectiveCandidatePool
       candidatePool_; ///< Generated-but-uncommitted candidates (SIM-020).
   Environment environment_; ///< Runtime environment; compiled from blueprint_.

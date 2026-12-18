@@ -14,6 +14,7 @@
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/world/action_executor.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/objective_instance.hpp"
 #include "barricade/world/objective_manager.hpp"
@@ -25,6 +26,7 @@
 #include <entt/entity/registry.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 namespace barricade {
@@ -66,15 +68,21 @@ bool hasInFlightRecord(const WorldState &world, CharacterId agent) {
 // ---------------------------------------------------------------------------
 
 /// Reconcile one agent's **primary** objective: read its plan state, act
-/// per the matrix (decision_loop.hpp's table). Secondaries are never
+/// per the matrix (decision_loop.hpp's table), and return the row's record
+/// (SIM-029 D5 — the matrix is now observable: one value per row, with the
+/// payloads the row ran — the validity verdict and the replan result). The
+/// behaviour is unchanged; the recording is additive. Secondaries are never
 /// reconciled (they never execute — SIM-027 D3's ruling; their plans stay
 /// inert). The matrix is total over the plan states and the objective
 /// statuses; every row either composes a shipped manager call or does
 /// nothing.
-void reconcilePrimary(WorldState &world, CharacterId agent) {
+PlanReconciliationRecord reconcilePrimary(WorldState &world,
+                                          CharacterId agent) {
   const ObjectiveSet *set = world.objectives().findSet(world, agent);
   if (set == nullptr || !set->primary.has_value()) {
-    return; // No holdings — nothing to reconcile.
+    // No holdings — nothing to reconcile.
+    return {std::nullopt, ReconciliationOutcome::kNoHoldings, std::nullopt,
+            std::nullopt};
   }
 
   const ObjectiveId primaryId = set->primary->instance.id;
@@ -82,7 +90,12 @@ void reconcilePrimary(WorldState &world, CharacterId agent) {
     // Suspended: the plan was set aside with it by StayPut's composition
     // (D9); nothing auto-suspends in M2. A terminal status cannot be held
     // (the holding invariant), so this is the suspend case only.
-    return;
+    // Defensive totality (SIM-029 D5): the hold guard precedes this row in
+    // the loop, so the row is unreachable from the automatic loop — the
+    // record exists for the matrix's totality (the kInterruptedReplan
+    // precedent).
+    return {primaryId, ReconciliationOutcome::kSuspendedPrimary, std::nullopt,
+            std::nullopt};
   }
 
   const ManagedPlan *plan = world.plans().find(world, primaryId);
@@ -90,36 +103,55 @@ void reconcilePrimary(WorldState &world, CharacterId agent) {
     // No plan: the initial-plan row. A record implies a plan, so the
     // in-flight guard is defensive totality (unreachable in practice).
     if (!hasInFlightRecord(world, agent)) {
-      (void)world.plans().replan(world, primaryId);
+      const PlanReplanResult result = world.plans().replan(world, primaryId);
+      return {primaryId, ReconciliationOutcome::kInitialPlan, std::nullopt,
+              result};
     }
-    return;
+    return {primaryId, ReconciliationOutcome::kInFlightSkip, std::nullopt,
+            std::nullopt};
   }
 
   switch (plan->state) {
     case PlanState::kEngaged: {
       if (hasInFlightRecord(world, agent)) {
-        return; // SIM-027 §3.10: the record at hand is being consumed.
+        // SIM-027 §3.10: the record at hand is being consumed.
+        return {primaryId, ReconciliationOutcome::kInFlightSkip, std::nullopt,
+                std::nullopt};
       }
       // Staleness is exactly what replanning fixes — this is also full
       // follow-tracking (SIM-027 D12's deferral): a follow objective whose
       // target moved goes stale → replan → fresh plan to the new known
-      // room. kObjectiveInvalid cannot arise here: the chain's sweep ended
-      // invalid holdings before selection ran (defensive totality — do
-      // nothing).
+      // room. kObjectiveInvalid gets its own defensive row below (the
+      // sweep ended invalid holdings before selection ran — unreachable
+      // via the loop, recorded rather than mislabelled).
       const PlanValidityCheck check =
           checkPlanValidity(world, agent, *plan);
       if (check.validity == PlanValidity::kStaleAssumption) {
-        (void)world.plans().replan(world, primaryId);
+        const PlanReplanResult result = world.plans().replan(world, primaryId);
+        return {primaryId, ReconciliationOutcome::kStaleReplan, check,
+                result};
       }
-      return;
+      if (check.validity == PlanValidity::kObjectiveInvalid) {
+        // Defensive totality (bug hunt round 2, F4): unreachable via the
+        // loop — the chain's sweep ended invalid holdings before selection
+        // ran. Recorded rather than mislabelled kEngagedValid: a future
+        // invariant break stays visible in the why-log. No replan: the
+        // objective is invalid; the next iteration's sweep ends it.
+        return {primaryId, ReconciliationOutcome::kObjectiveInvalid, check,
+                std::nullopt};
+      }
+      return {primaryId, ReconciliationOutcome::kEngagedValid, check,
+              std::nullopt};
     }
-    case PlanState::kInterrupted:
+    case PlanState::kInterrupted: {
       // Defensive totality: unreachable from the automatic loop (nothing
       // auto-interrupts in M2; StayPut suspends *and* interrupts as a pair,
       // and a suspended objective exited above).
-      (void)world.plans().replan(world, primaryId);
-      return;
-    case PlanState::kFailed:
+      const PlanReplanResult result = world.plans().replan(world, primaryId);
+      return {primaryId, ReconciliationOutcome::kInterruptedReplan,
+              std::nullopt, result};
+    }
+    case PlanState::kFailed: {
       // The recovery path: the world may have changed (a door opened).
       // Well-typed: the transient objectives' plan failures already ended
       // them through the differential (SIM-026 D9), so held + kActive +
@@ -128,9 +160,13 @@ void reconcilePrimary(WorldState &world, CharacterId agent) {
       // plan is already failed) — rejections publish nothing — so a
       // persistently unattainable goal's retry loop is event-quiet.
       if (!hasInFlightRecord(world, agent)) {
-        (void)world.plans().replan(world, primaryId);
+        const PlanReplanResult result = world.plans().replan(world, primaryId);
+        return {primaryId, ReconciliationOutcome::kFailedRetry, std::nullopt,
+                result};
       }
-      return;
+      return {primaryId, ReconciliationOutcome::kInFlightSkip, std::nullopt,
+              std::nullopt};
+    }
     case PlanState::kCompleted:
       // The done-judgement composition (SIM-027 D13): the executor wrote
       // progress 1.0 and minted nothing; the loop composes the
@@ -139,8 +175,20 @@ void reconcilePrimary(WorldState &world, CharacterId agent) {
       // advanceStep (SIM-027's clear-then-advance ordering), so a record
       // can never coexist with a completed plan.
       (void)world.objectives().completeObjective(world, primaryId);
-      return;
+      return {primaryId, ReconciliationOutcome::kCompleted, std::nullopt,
+              std::nullopt};
   }
+  // Fail-closed totality (unreachable): PlanState is a closed enum and
+  // every enumerator is handled above (and -Wswitch fails the build if the
+  // enum ever grows without a row); the guard keeps the return total. The
+  // engaged primary is deliberate: kNoHoldings documents "no holding set,
+  // or no primary", so this pairing is a shape the record's own docs
+  // declare impossible — a canary flagging "the enum grew, a row is
+  // missing — re-examine" in the data itself, rather than a silently
+  // consistent-looking no-op. The SIM-028 D7 precedent: a defensive row is
+  // recorded, not hidden.
+  return {primaryId, ReconciliationOutcome::kNoHoldings, std::nullopt,
+          std::nullopt};
 }
 
 } // namespace
@@ -149,9 +197,13 @@ void runDecisionLoop(WorldState &world) {
   // The canonical per-agent unit of work (D3): selection (the shipped
   // chain — sweep → collect → score → select → commit, atomic; the
   // decision's record is its events) followed by reconciliation (the
-  // matrix). Ascending token order (the SIM-012 rule); cross-agent
-  // isolation is structural — no agent's unit of work reads another's
-  // holdings, pool entries, plans or knowledge.
+  // matrix), with SIM-029's recording layered on: every agent the loop
+  // visits produces exactly one kSelection or kHold record, and every
+  // reconciliation row produces one kPlanReconciliation record (the
+  // outcome records — plan failure, action interruption/failure — arrive
+  // event-derived in phase 5, D6). Ascending token order (the SIM-012
+  // rule); cross-agent isolation is structural — no agent's unit of work
+  // reads another's holdings, pool entries, plans or knowledge.
   for (const CharacterId agent : liveCharacters(world)) {
     // The hold (D9): a suspended primary is set aside, and the agent is
     // out of the loop's reconsideration while it stands. The selection
@@ -167,18 +219,35 @@ void runDecisionLoop(WorldState &world) {
     // different-type order inserts into the free slots. The sweep is the
     // one thing a held agent forgoes — acceptable for a hold (the
     // suspended holding is inert; the bug hunt's recorded limitation).
+    // SIM-029: the guard records *why* the turn was a no-op (the kHold
+    // record) — its semantics are unchanged.
     const ObjectiveSet *set = world.objectives().findSet(world, agent);
+    // The predicate is the hold's own shape (`== kSuspended`);
+    // reconcilePrimary's suspended row uses `!= kActive`. Under the
+    // holding invariant the two coincide — a terminal status cannot be
+    // held — and the asymmetry is visible only in states the invariant
+    // forbids (bug hunt round 2, F6): commenting it here is the honest
+    // fix; unifying would make the guard hold states it was never scoped
+    // to (a terminal holding is the manager's to reclaim, not a hold).
     if (set != nullptr && set->primary.has_value() &&
         set->primary->instance.status == ObjectiveStatus::kSuspended) {
+      world.diagnostics().appendHold(
+          agent, world.now(),
+          HoldRecord{set->primary->instance.id});
       continue;
     }
-    (void)runDecisionSelection(world, agent);
-    reconcilePrimary(world, agent);
+    const SelectionDiagnostics pipeline =
+        runDecisionSelectionTraced(world, agent);
+    world.diagnostics().appendSelection(agent, world.now(), pipeline);
+    const PlanReconciliationRecord reconciliation =
+        reconcilePrimary(world, agent);
+    world.diagnostics().appendPlanReconciliation(agent, world.now(),
+                                                 reconciliation);
   }
 }
 
 void installDecisionLoop(WorldState &world) {
-  // The two thin handlers (D8): the orphan reclamation. They stamp the
+  // The two reclamation handlers (D8). They stamp the
   // plan's discard and leave all judgement to the manager. Once per world,
   // before the first resolve (the bus has no unsubscribe API — the
   // installKnowledge precondition). The discard publishes nothing (the
@@ -190,6 +259,33 @@ void installDecisionLoop(WorldState &world) {
   world.events().subscribe<ObjectiveAbandoned>(
       [](const ObjectiveAbandoned &event, WorldState &target) {
         target.plans().discardPlan(event.objective);
+      });
+
+  // SIM-029 D6: the outcome records — event-derived. The events already
+  // carry the complete structured payloads (the closed reason enums); the
+  // subscriptions give them history in the store (the bus keeps none —
+  // SIM-005). Delivery is phase 5, after every agent's phase-4 loop
+  // records (the ordering is recorded in decision_diagnostics.hpp, not
+  // hidden). The records mirror the payloads by value — this file includes
+  // events.hpp; the diagnostics header deliberately does not.
+  world.events().subscribe<PlanFailed>(
+      [](const PlanFailed &event, WorldState &target) {
+        target.diagnostics().appendPlanFailure(
+            event.agent, target.now(),
+            PlanFailureRecord{event.objective, event.reason, event.noPlan,
+                              event.invalidContext});
+      });
+  world.events().subscribe<ActionInterrupted>(
+      [](const ActionInterrupted &event, WorldState &target) {
+        target.diagnostics().appendActionInterrupted(
+            event.actor, target.now(),
+            ActionInterruptRecord{event.action, event.reason});
+      });
+  world.events().subscribe<ActionFailed>(
+      [](const ActionFailed &event, WorldState &target) {
+        target.diagnostics().appendActionFailed(
+            event.actor, target.now(),
+            ActionFailedRecord{event.action, event.reason});
       });
 }
 

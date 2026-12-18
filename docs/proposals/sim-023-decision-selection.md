@@ -82,6 +82,12 @@ D2 and D6:
   reason, winner (id and/or payload), and the arithmetic that produced
   the reason. A returned value and the event stream's record; stored
   nowhere else (guarantee 6).
+  - *SIM-029 amendment:* the guarantee stands for the selector — it
+    returns the value and stores nothing, and stays uninstrumented. The
+    loop tier records the decision (and the chain's intermediates) into
+    the diagnostics store; the same-type suppression the record shows is
+    re-applied at the composition tier, not instrumented into the
+    selector (see `docs/systems/decision-diagnostics.md`).
 - **Commit** — applying a decision through the manager: insert, replace
   or promote, with `ObjectiveSelected` published on success (§3.7).
 - **Selection layer** — this ticket's home: `objective_selection.hpp/.cpp`,

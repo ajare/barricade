@@ -9,8 +9,11 @@
 
 #include "barricade/world/objective_selection.hpp"
 
+#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/objective_candidates.hpp"
 #include "barricade/world/world_state.hpp"
+
+#include <algorithm>
 
 namespace barricade {
 
@@ -20,6 +23,82 @@ namespace {
 /// entry's slot field (never by position: the suspended-primary case
 /// makes held[0] unreliable), so a scan miss is the no-incumbent state.
 constexpr std::size_t kNoIncumbent = static_cast<std::size_t>(-1);
+
+// ---------------------------------------------------------------------------
+// SIM-029: the traced chain's record assembly helpers (D3/D4)
+// ---------------------------------------------------------------------------
+
+/// The agent's current holding ids, slot order (primary, then secondaries
+/// in insertion order — the manager's documented determinism facts) — the
+/// sweep-diff snapshot. Deterministic and cascade-immune by construction
+/// (the diff is over id sets, not entries).
+std::vector<ObjectiveId> heldIds(const WorldState &world, CharacterId agent) {
+  std::vector<ObjectiveId> ids;
+  const ObjectiveSet *set = world.objectives().findSet(world, agent);
+  if (set == nullptr) {
+    return ids;
+  }
+  if (set->primary.has_value()) {
+    ids.push_back(set->primary->instance.id);
+  }
+  for (const std::optional<ObjectiveEntry> &secondary : set->secondaries) {
+    if (secondary.has_value()) {
+      ids.push_back(secondary->instance.id);
+    }
+  }
+  return ids;
+}
+
+/// The set's evaluated entries — the identity half of the pipeline record's
+/// mirror: held first in slot order, then generated in production order
+/// (set order verbatim, the SIM-022 mirror contract).
+std::vector<EvaluatedEntry>
+evaluatedEntries(const ObjectiveCandidateSet &set) {
+  std::vector<EvaluatedEntry> entries;
+  entries.reserve(set.held.size() + set.generated.size());
+  for (const ObjectiveEntry &entry : set.held) {
+    entries.push_back(
+        EvaluatedEntry{false, entry.instance.id, entry.slot, std::nullopt});
+  }
+  for (const ObjectiveCandidate &candidate : set.generated) {
+    entries.push_back(
+        EvaluatedEntry{true, std::nullopt, std::nullopt, candidate});
+  }
+  return entries;
+}
+
+/// The scored set flattened to the evaluated order (held, then generated) —
+/// index-aligned by construction (SIM-022's mirror contract, set order
+/// preserved verbatim on both halves).
+std::vector<UtilityScore> flattenedScores(const ObjectiveScoreSet &scored) {
+  std::vector<UtilityScore> scores;
+  scores.reserve(scored.held.size() + scored.generated.size());
+  scores.insert(scores.end(), scored.held.begin(), scored.held.end());
+  scores.insert(scores.end(), scored.generated.begin(),
+                scored.generated.end());
+  return scores;
+}
+
+/// The same-type suppression list — SIM-023 §3.6's policy predicate (a
+/// generated candidate whose \c definition.type matches an eligible held
+/// entry's type is excluded from the challenger pool), re-applied at this
+/// composition tier: the set's held entries are eligible by construction
+/// (collection is the gate), so the derivation is exact, and the pure
+/// selector is not instrumented. Order: generated production order, first
+/// matching held entry.
+std::vector<SuppressedCandidate>
+deriveSuppressions(const ObjectiveCandidateSet &set) {
+  std::vector<SuppressedCandidate> out;
+  for (const ObjectiveCandidate &candidate : set.generated) {
+    for (const ObjectiveEntry &entry : set.held) {
+      if (candidate.definition.type == entry.instance.definition.type) {
+        out.push_back(SuppressedCandidate{candidate, entry.instance.id});
+        break;
+      }
+    }
+  }
+  return out;
+}
 
 } // namespace
 
@@ -247,20 +326,65 @@ SelectionCommitResult commitSelection(WorldState &world, CharacterId agent,
   return SelectionCommitResult::kFailed;
 }
 
-SelectionDecision runDecisionSelection(WorldState &world, CharacterId agent,
-                                       const EvaluationTerms &evalTerms,
-                                       const SelectionTerms &selTerms) {
+SelectionDiagnostics runDecisionSelectionTraced(
+    WorldState &world, CharacterId agent, const EvaluationTerms &evalTerms,
+    const SelectionTerms &selTerms) {
   // The chain, in fixed order (proposal §3.7): the sweep runs FIRST so
   // collection snapshots what remains (SIM-021's collect-then-end
   // discipline, one step earlier in the chain); then collect → score →
   // select → commit. Per agent only — the world-wide sweep walk and the
-  // reconsider cadence stay SIM-028's.
+  // reconsider cadence stay SIM-028's. SIM-029: the record is assembled
+  // from the intermediates the chain already holds — nothing is recomputed,
+  // nothing is re-derived, and the pure layers are not instrumented.
+  //
+  // The sweep diff (SIM-029 D4): ids present before the sweep minus ids
+  // present after it — the holdings the pre-collection step ended. The
+  // *reason* rides the existing record channel (each ending publishes
+  // ObjectiveAbandoned::kTargetInvalid — SIM-026's differential); the
+  // record correlates by objective id.
+  const std::vector<ObjectiveId> beforeSweep = heldIds(world, agent);
   sweepInvalidObjectives(world, agent);
-  const ObjectiveCandidateSet set = collectObjectiveCandidates(world, agent);
-  const ObjectiveScoreSet scored = scoreObjectiveSet(set, evalTerms);
-  const SelectionDecision decision = selectObjective(set, scored, selTerms);
-  commitSelection(world, agent, decision);
-  return decision;
+  const std::vector<ObjectiveId> afterSweep = heldIds(world, agent);
+  std::vector<ObjectiveId> sweptInvalid;
+  for (const ObjectiveId id : beforeSweep) {
+    if (std::find(afterSweep.begin(), afterSweep.end(), id) ==
+        afterSweep.end()) {
+      sweptInvalid.push_back(id);
+    }
+  }
+
+  const CollectionResult collected =
+      collectObjectiveCandidatesDetailed(world, agent);
+  const ObjectiveScoreSet scored = scoreObjectiveSet(collected.set, evalTerms);
+  const std::vector<SuppressedCandidate> suppressed =
+      deriveSuppressions(collected.set);
+  const SelectionDecision decision =
+      selectObjective(collected.set, scored, selTerms);
+  // The commit's outcome rides the record: a rejected commit (the direct
+  // tier's full set — kSlotsFull) must not be claimed as kCommitNew with
+  // no trace (bug hunt round 2, F1).
+  const SelectionCommitResult commit = commitSelection(world, agent, decision);
+
+  SelectionDiagnostics diagnostics;
+  diagnostics.collection.sweptInvalid = std::move(sweptInvalid);
+  diagnostics.collection.evaluated = evaluatedEntries(collected.set);
+  diagnostics.collection.excludedHeld = std::move(collected.excludedHeld);
+  diagnostics.collection.excludedGenerated =
+      std::move(collected.excludedGenerated);
+  diagnostics.scores = flattenedScores(scored);
+  diagnostics.suppressed = std::move(suppressed);
+  diagnostics.decision = decision;
+  diagnostics.commit = commit;
+  return diagnostics;
+}
+
+SelectionDecision runDecisionSelection(WorldState &world, CharacterId agent,
+                                       const EvaluationTerms &evalTerms,
+                                       const SelectionTerms &selTerms) {
+  // SIM-029: delegation — the chain lives in the traced form; this entry
+  // takes the decision. Bit-identical behaviour (the shipped selection
+  // tests pin it untouched).
+  return runDecisionSelectionTraced(world, agent, evalTerms, selTerms).decision;
 }
 
 } // namespace barricade

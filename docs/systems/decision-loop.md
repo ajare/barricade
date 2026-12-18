@@ -20,9 +20,10 @@ Two free functions, no components, no state of their own:
   ([turn-resolution.md](turn-resolution.md)'s order): the per-turn walk
   over live characters, in ascending token order (the SIM-012 rule,
   explicit sort), running each agent's unit of work.
-- **`installDecisionLoop(WorldState&)`** — the loop's two thin bus
-  handlers (the orphan reclamation): once per world, before the first
-  resolve — the `installActionExecutor` precondition verbatim.
+- **`installDecisionLoop(WorldState&)`** — the loop's thin bus
+  handlers: the orphan reclamation pair (SIM-026) and, since SIM-029,
+  the three diagnostics subscriptions (below) — once per world, before
+  the first resolve — the `installActionExecutor` precondition verbatim.
 
 ## The unit of work
 
@@ -33,18 +34,27 @@ Per agent, in order:
    suspended entries out of its collection, so with no eligible incumbent
    it would promote a held or generated challenger over the hold —
    SIM-023's promote-over-suspended behaviour is unchanged at the API,
-   the loop simply does not consult it during a hold. Exits from the hold
-   all work through the order path (a same-type order replaces; a
-   different-type order inserts); the one thing a held agent forgoes is
-   the sweep — acceptable for a hold (the suspended holding is inert).
-1. **Selection** — `runDecisionSelection(world, agent)` with the default
-   terms: the shipped chain (sweep → collect → score → select → commit),
-   atomic. The decision it returns is not consumed — the events are the
-   record (`ObjectiveSelected` and the commit's manager events); the loop
-   has no use for the value (the first-consumer rule).
+   the loop simply does not consult it during a hold. The skip is
+   recorded (SIM-029): a `kHold` diagnostic carrying the suspended
+   primary is appended before the skip — the hold's *why*, beside the
+   guard itself. Exits from the hold all work through the order path (a
+   same-type order replaces; a different-type order inserts); the one
+   thing a held agent forgoes is the sweep — acceptable for a hold (the
+   suspended holding is inert).
+1. **Selection** — `runDecisionSelectionTraced(world, agent)` with the
+   default terms: the shipped chain (sweep → collect → score → select →
+   commit), atomic, with the record assembled from the intermediates
+   (SIM-029 — `runDecisionSelection` itself delegates to the traced
+   variant and stays bit-identical). The decision is not consumed as a
+   value: the events are the decision log (`ObjectiveSelected` and the
+   commit's manager events), the traced record is the why-log beside
+   them ([decision-diagnostics.md](decision-diagnostics.md)), and the
+   loop has no other use for the value (the first-consumer rule).
 2. **Reconciliation** — the matrix below, over the agent's **primary**
    objective only. Secondaries never execute (SIM-027 D3's ruling); their
-   plans stay inert.
+   plans stay inert. Every row is recorded (SIM-029): the outcome, the
+   validity verdict when the engaged row ran the check, and the replan
+   result when it replanned, as one `kPlanReconciliation` diagnostic.
 
 ## The reconciliation matrix
 
@@ -110,7 +120,8 @@ terminal state*. The loop cannot enumerate plans (the manager exposes no
 iteration) and cannot observe every ending site (sweep, replacement and
 completion end objectives inside calls the loop does not
 intercept). The house-pattern answer: `installDecisionLoop(world)`
-subscribes two thin handlers —
+subscribes two thin reclamation handlers (SIM-029 adds three more, for
+the diagnostics outcome records — below) —
 
 | Event | Handler |
 |---|---|
@@ -132,6 +143,30 @@ owners; ids are never reused), it pre-dates this ticket, and wiring the
 bridge is recorded as a follow-up (SIM-068's lifecycle territory) — the
 proposal's D8 originally claimed the discard mechanism covered owner
 death "via the lifecycle bridge's path"; no such path exists.
+
+## Outcome records (SIM-029)
+
+`installDecisionLoop` subscribes three further thin handlers — the
+diagnostics subscriptions, beside the reclamation table:
+
+| Event | Handler appends |
+|---|---|
+| `PlanFailed` | `kPlanFailure` — the objective, the failure reason, and the planner's `NoPlanReason`/`InvalidContextReason` detail |
+| `ActionInterrupted` | `kActionInterrupted` — the action id and the `ActionInterruptReason` |
+| `ActionFailed` | `kActionFailed` — the action id and the `ActionFailureReason` |
+
+Delivered in phase 5 — after the loop's own phase-4 records within the
+same turn — so one agent's history within a turn reads loop records
+first, outcome records after, all under the turn's `time` stamp. The
+executor and the plan manager carry **zero instrumented code**: the
+reason detail lives on the published event, and the store reads it from
+there (SIM-029 Q4 — enriching the layers' returns for a diagnostics
+consumer would run the dependency the wrong way). One honesty note the
+record surface makes visible: a replan over a nonexistent plan publishes
+nothing (nothing existed to fail), so there is no `kPlanFailure` record
+either — the store records what the event stream recorded, no more
+(`tests/test_decision_diagnostics.cpp` T7). The full store contract:
+[decision-diagnostics.md](decision-diagnostics.md).
 
 ## Placement and the turn
 
@@ -207,4 +242,6 @@ state and event streams — pinned by `tests/test_decision_loop.cpp`.
   [planning.md](planning.md) (the plans the loop replans and completes),
   [action-execution.md](action-execution.md) (the executor the loop
   defers to), [turn-resolution.md](turn-resolution.md) (the canonical
-  order the loop completes), `CONTEXT.md` (Decision loop glossary)
+  order the loop completes),
+  [decision-diagnostics.md](decision-diagnostics.md) (the why-log the
+  loop records into), `CONTEXT.md` (Decision loop glossary)

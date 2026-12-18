@@ -153,6 +153,13 @@ calls — selection, planner, plan manager, objective manager, executor —
 ships and is tested on its own.
 _Avoid_: decision engine
 
+**Decision diagnostics**:
+The `WorldState`-owned, bounded per-agent record timeline (SIM-029):
+what a decision *was*, with its candidates, scores and reasons,
+queryable after the turn. The event stream stays the decision log;
+diagnostics are the why-log. Write-only with respect to the simulation.
+_Avoid_: decision log (the event stream's role), trace store
+
 ### Actions
 
 **Action**:

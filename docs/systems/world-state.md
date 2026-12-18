@@ -25,6 +25,7 @@ One owner per state category, each held **by value** inside the world:
 | Typed events (the queue and the subscription table) | `EventBus` (SIM-005) |
 | Random streams (the master seed and every stream's generator state) | `RandomService` (SIM-006) |
 | Simulation time | the world's own `SimTimePoint` |
+| Decision diagnostics (the per-agent record rings) | `DiagnosticsStore` (SIM-029) |
 
 Two consequences of the SIM-002 scope rule shape this table:
 

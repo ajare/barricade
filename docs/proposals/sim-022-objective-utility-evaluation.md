@@ -80,6 +80,11 @@ subject, flagged for review.
 - **Score** — `UtilityScore`: the total plus the per-factor breakdown
   (raw, weight, weighted contribution per factor). A returned value;
   stored nowhere (guarantee 6).
+  - *SIM-029 amendment:* the guarantee stands for the scoring layer — it
+    returns values and stores nothing. The loop tier records the returned
+    scores into the diagnostics store (selection records carry the full
+    breakdowns); the layers above this one did not change (see
+    `docs/systems/decision-diagnostics.md`).
 - **Decision context** — the evaluation set plus the terms the caller
   supplies. Nothing else. AC4 is a statement about this boundary, and
   §3.6 makes it structural.

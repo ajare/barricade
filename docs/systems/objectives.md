@@ -590,6 +590,19 @@ meeting point: `collectObjectiveCandidates` assembles SIM-019 §5.1's pair
 into one **evaluation set** — an `ObjectiveCandidateSet`, two typed
 vectors: `held` (eligible holdings) and `generated` (live proposals).
 
+SIM-029 adds the collection tier's **detailed variant**,
+`collectObjectiveCandidatesDetailed`: the same filters and the same
+order, returning the `CollectionResult` — the evaluation set plus the
+exclusion lists. Every filtered entry is recorded with its
+`CollectionFilterReason` (`kSuspended`, `kTargetInvalid`, `kPremiseFails`)
+— held entries additionally carry the per-kind validity verdict when the
+target was invalid — so the why-log can answer *why a candidate never
+reached scoring*. The plain `collectObjectiveCandidates` delegates to the
+detailed variant and returns the set: bit-identical by construction. The
+vocabulary lives in this layer (`objective_candidates.hpp`), and the
+diagnostics store records these verdicts rather than redefining them
+([decision-diagnostics.md](decision-diagnostics.md)).
+
 ### The three filters
 
 Each source is filtered before it enters the set:

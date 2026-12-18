@@ -37,6 +37,7 @@ add_executable(barricade_tests
   test_objective_scoring.cpp
   test_objective_selection.cpp
   test_decision_loop.cpp
+  test_decision_diagnostics.cpp
   test_action_definitions.cpp
   test_goap_planner.cpp
   test_plan_manager.cpp

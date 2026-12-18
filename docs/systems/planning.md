@@ -416,8 +416,12 @@ and identical event streams (the `[plan-manager]` suite pins this).
   stays one — validity tracking, interruption, resumption and replanning
   live in `PlanManager` (the section above), which decides *when* to call
   the planner again; the planner never calls itself.
-- **No diagnostic records** (SIM-029): the result carries structured reason
-  codes; writing records/events from them is SIM-029's.
+- **No diagnostic records** (SIM-029): the planner and the plan manager
+  stay uninstrumented — the decision loop records each reconciliation
+  row as a `kPlanReconciliation` diagnostic, and plan-failure records
+  are event-derived from `PlanFailed`
+  ([decision-diagnostics.md](decision-diagnostics.md)). The structured
+  reason codes the results and events carry are what the store reads.
 - **No backward-chaining registry index**: SIM-024's pre-authorised
   extension, unbuilt — the forward search did not need it.
 - **No metric `kAtDoor`, no staleness-filtered knowledge**: seams recorded

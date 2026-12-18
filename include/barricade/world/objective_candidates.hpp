@@ -66,6 +66,7 @@
 #include "barricade/world/objective_generation.hpp"
 #include "barricade/world/objective_manager.hpp"
 
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -128,6 +129,69 @@ static_assert(std::is_aggregate_v<ObjectiveCandidateSet>,
               "behaviour, and no score field (SIM-021 §3.7)");
 
 // ---------------------------------------------------------------------------
+// The exclusion vocabulary (SIM-029)
+// ---------------------------------------------------------------------------
+
+/// \brief Why a holding or a generated candidate did not enter evaluation —
+/// closed, one value per collection filter (SIM-021 §3.3's three).
+///
+/// Held entries are filtered by eligibility (status — only \c kActive is
+/// eligible, SIM-019 D9) and world validity (\c checkObjectiveValidity);
+/// generated candidates by premise (\c rulePremiseHolds). SIM-029 made the
+/// exclusions recordable (the diagnostics layer consumes them); the filter
+/// behaviour itself is unchanged — the detailed entry walks exactly the
+/// same predicates, in the same order, and the plain entry delegates to it.
+enum class CollectionFilterReason {
+  kSuspended,      ///< Held: set aside (SIM-019 D9) — not eligible.
+  kTargetInvalid,  ///< Held: \c checkObjectiveValidity answered an invalid
+                   /// verdict (the verdict value rides the exclusion).
+  kPremiseFails,   ///< Generated: the rule's premise no longer holds.
+};
+
+/// \brief A held entry collection excluded — the holding by value, the
+/// filter that excluded it, and the validity verdict when the filter was
+/// validity. A copy (the set's snapshot discipline extended): the exclusion
+/// outlives the holding moving on.
+struct ExcludedHeld {
+  ObjectiveEntry entry; ///< The excluded holding, by value.
+  CollectionFilterReason reason = CollectionFilterReason::kSuspended;
+  std::optional<ObjectiveValidity> validity; ///< Engaged iff \c reason is
+                                             ///< \c kTargetInvalid — the
+                                             ///< per-kind verdict (SIM-018's
+                                             ///< closed class).
+};
+
+/// \brief A pooled generated candidate collection excluded — the candidate
+/// by value. The reason is always \c kPremiseFails (the only filter the
+/// generated half has); kept as a field for uniformity with \c ExcludedHeld.
+struct ExcludedGenerated {
+  ObjectiveCandidate candidate; ///< The excluded candidate, by value.
+  CollectionFilterReason reason = CollectionFilterReason::kPremiseFails;
+};
+
+/// \brief The detailed collection result: the set plus what the filters
+/// excluded, in filter-walk order (held slot order, then pool production
+/// order).
+///
+/// The set half is bit-identical to \c collectObjectiveCandidates' return
+/// (the plain entry delegates here and takes \c .set); the exclusion halves
+/// are the record SIM-029's pipeline trace consumes. Same const-pure
+/// contract as the plain entry: no mutation, no publication, invalid/dead/
+/// foreign agent → empty set with empty exclusion lists (fail-safe
+/// posture inherited).
+struct CollectionResult {
+  ObjectiveCandidateSet set;                 ///< What entered evaluation.
+  std::vector<ExcludedHeld> excludedHeld;    ///< Held exclusions, slot order.
+  std::vector<ExcludedGenerated> excludedGenerated; ///< Generated exclusions,
+                                                    /// production order.
+};
+
+static_assert(std::is_aggregate_v<CollectionResult>,
+              "CollectionResult must be a pure aggregate: every field is "
+              "data, supplied by the filter walk — no constructor, no "
+              "behaviour");
+
+// ---------------------------------------------------------------------------
 // The entry points
 // ---------------------------------------------------------------------------
 
@@ -156,8 +220,31 @@ static_assert(std::is_aggregate_v<ObjectiveCandidateSet>,
 ///
 /// \param world the world state — read-only
 /// \param agent whose evaluation set to assemble
+///
+/// \note SIM-029: this entry delegates to
+/// \c collectObjectiveCandidatesDetailed and takes its \c .set — the
+/// filter walk lives in one place; the behaviour is bit-identical (the
+/// shipped collection tests pin it untouched).
 ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
                                                  CharacterId agent);
+
+/// \brief Assemble \c agent's evaluation set **and record what the filters
+/// excluded** — the SIM-029 diagnostic half.
+///
+/// The same walk as \c collectObjectiveCandidates — the same three filters,
+/// the same order, the same fail-safe posture — with one addition: every
+/// exclusion is recorded (the holding or candidate by value, the filter
+/// reason, and the \c ObjectiveValidity verdict when the filter was
+/// validity). The set half of the result is bit-identical to the plain
+/// entry's return; the plain entry delegates here.
+///
+/// Const and pure, exactly like the plain entry: holdings, pool and world
+/// are byte-identical afterwards, and nothing is published.
+///
+/// \param world the world state — read-only
+/// \param agent whose evaluation set to assemble
+CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
+                                                    CharacterId agent);
 
 /// \brief End \c agent's invalid holdings — the sweep, the mutating half.
 ///

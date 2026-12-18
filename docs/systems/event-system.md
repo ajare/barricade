@@ -162,6 +162,15 @@ snapshot of the moment of publication.
   queued events and subscription table) — one bus per world, reached via
   `world.events()`. The scheduler holds no bus reference; its only
   interaction is the phase-5 `resolve()` call.
+- **The why-log beside the stream (SIM-029):** the stream stays the
+  decision log — the events are what happened, now and gone after
+  delivery. Decision diagnostics
+  ([decision-diagnostics.md](decision-diagnostics.md)) sit beside it: a
+  `WorldState`-owned, bounded per-agent record timeline that is
+  write-only with respect to the simulation. The store's outcome records
+  are event-derived (thin subscriptions on `PlanFailed`,
+  `ActionInterrupted` and `ActionFailed` inside `installDecisionLoop`),
+  so recording them adds no new event types to the catalog.
 - **No unsubscribe yet:** deliberate — no ticket needs it. Add it when a
   subscriber's lifetime demands it.
 - **Single-threaded:** like everything else; no synchronisation anywhere.

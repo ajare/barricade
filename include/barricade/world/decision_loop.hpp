@@ -8,20 +8,23 @@
 /// The integration ticket's public surface: two free functions. \c
 /// runDecisionLoop is the sixth canonical system (simulation.hpp's order)
 /// — the per-turn walk over live characters that runs each agent's unit of
-/// work: selection (\c runDecisionSelection, shipped by SIM-023) followed
-/// by reconciliation (the matrix below). \c installDecisionLoop subscribes
-/// the loop's two thin bus handlers — the orphan-reclamation discard
-/// (D8) — once per world, before the first resolve (the
-/// \c installActionExecutor precondition).
+/// work: selection (\c runDecisionSelectionTraced — the shipped SIM-023
+/// chain plus SIM-029's record) followed by reconciliation (the matrix
+/// below). \c installDecisionLoop subscribes the loop's thin bus handlers
+/// — the orphan-reclamation discards (D8) and, since SIM-029, the three
+/// diagnostics subscriptions (below) — once per world, before the first
+/// resolve (the \c installActionExecutor precondition).
 ///
 /// \par The integration composes shipped surfaces — it adds no new
 /// mechanism
-/// Every call the loop makes (\c runDecisionSelection, \c replan, \c
+/// Every call the loop makes (the traced selection chain, \c replan, \c
 /// checkPlanValidity, \c completeObjective, \c discardPlan, the manager
 /// queries) ships and is tested; the loop's own code is policy — the
-/// placement, the cadence, the reconciliation matrix and the deferral
-/// rules. It introduces no value types, no result enums, no \c WorldState
-/// members and no new event types (the catalog is complete for every
+/// placement, the cadence, the reconciliation matrix, the deferral rules
+/// and the diagnostics recording. SIM-028 introduced no value types, no
+/// result enums, no \c WorldState members and no new event types; SIM-029
+/// added the diagnostics store (a \c WorldState member) and its record
+/// types — and still no new event types (the catalog is complete for every
 /// moment the loop creates).
 ///
 /// \par The unit of work (per agent, ascending token order)
@@ -30,15 +33,23 @@
 ///    filters suspended entries out of its collection, so with no eligible
 ///    incumbent it would promote a held or generated challenger over the
 ///    hold (SIM-023's promote-over-suspended behaviour is unchanged at the
-///    API — the loop simply does not consult it during a hold).
-/// 1. **Selection** — \c runDecisionSelection(world, agent) with the
+///    API — the loop simply does not consult it during a hold). SIM-029:
+///    the skip is recorded — a \c kHold diagnostic record carries the
+///    suspended primary's id, so a trace explains the agent's silence.
+/// 1. **Selection** — \c runDecisionSelectionTraced(world, agent) with the
 ///    default terms: the shipped chain (sweep → collect → score → select →
-///    commit), atomic. The decision it returns is not consumed — the
-///    events are the record (\c ObjectiveSelected and the commit's manager
-///    events); the loop has no use for the value (first-consumer rule).
+///    commit), atomic, plus SIM-029's pipeline record (the evaluated
+///    entries, the exclusions with their filter reasons, the sweep diff,
+///    every score with its breakdown, the suppressions, the decision). The
+///    record is appended to the agent's diagnostic timeline; the decision
+///    itself still reaches the world through its events (\c ObjectiveSelected
+///    and the commit's manager events) — the store is the why-log beside
+///    them (D7: write-only with respect to the simulation).
 /// 2. **Reconciliation** — the matrix over the agent's **primary**
 ///    objective only (secondaries never execute — SIM-027 D3's ruling;
-///    their plans stay inert):
+///    their plans stay inert). SIM-029: every row's outcome is recorded
+///    (\c kPlanReconciliation — the row enum, the validity verdict when
+///    the engaged row ran it, the replan result when the row called it):
 ///
 /// | Primary objective state        | Loop action                                  |
 /// |--------------------------------|----------------------------------------------|
@@ -61,6 +72,16 @@
 ///
 /// \c kObjectiveInvalid cannot arise in the stale row: the chain's sweep
 /// ended invalid holdings before selection ran.
+///
+/// \par Outcome records (SIM-029 D6) — event-derived
+/// Plan failures and action interruptions/failures are recorded beside the
+/// loop's own records: \c installDecisionLoop subscribes to \c PlanFailed,
+/// \c ActionInterrupted and \c ActionFailed and appends their payloads to
+/// the agent's diagnostic timeline. Delivery is phase 5 — after every
+/// agent's phase-4 loop records — so a per-agent trace reads: decision
+/// records, then outcome records (the ordering is recorded, not hidden).
+/// The events already carried the complete structured payloads; the
+/// subscriptions give them history (the bus keeps none — SIM-005).
 ///
 /// \par Give-up policy: none — stateless silent retry
 /// A persistently unattainable goal retries every turn; the repeat
@@ -128,10 +149,13 @@ class WorldState; ///< Free functions below take it by reference only.
 ///
 /// The sixth canonical system (simulation.hpp). Walks the live characters
 /// in ascending token order and runs each agent's unit of work: \c
-/// runDecisionSelection (the shipped selection chain, default terms)
-/// followed by the reconciliation matrix (the file documentation). Writes
-/// only decision state — objectives, plans and enqueued events — never
-/// world state that perception samples.
+/// runDecisionSelectionTraced (the shipped selection chain, default terms,
+/// plus SIM-029's record — appended to the agent's diagnostics ring)
+/// followed by the reconciliation matrix (the file documentation), whose
+/// row is recorded the same way. Writes only decision state — objectives,
+/// plans and enqueued events — plus the diagnostics records (write-only
+/// with respect to the simulation, SIM-029 D7); never world state that
+/// perception samples.
 ///
 /// An agent whose **primary is suspended** (a StayPut hold, D9) is out of
 /// the loop's reconsideration while the hold stands: selection is skipped
@@ -139,8 +163,9 @@ class WorldState; ///< Free functions below take it by reference only.
 /// no eligible incumbent it would promote a held or generated challenger
 /// over the hold — SIM-023's promote-over-suspended behaviour is unchanged
 /// at the API, the loop simply does not consult it), and reconciliation
-/// is the matrix's no-op suspended row anyway. Exits from the hold all
-/// work through the order path (a same-type order replaces; a
+/// is the matrix's no-op suspended row anyway. The skip is recorded (SIM-029:
+/// a \c kHold diagnostic carrying the suspended primary). Exits from the
+/// hold all work through the order path (a same-type order replaces; a
 /// different-type order inserts).
 ///
 /// Does not throw and has no failure mode: every manager call it composes
@@ -151,13 +176,17 @@ void runDecisionLoop(WorldState &world);
 /// \brief Install the loop's bus handlers — once per world, before the
 /// first resolve.
 ///
-/// Subscribes two thin handlers (the \c installActionExecutor shape):
+/// Subscribes five thin handlers (the \c installActionExecutor shape):
 /// \c ObjectiveCompleted and \c ObjectiveAbandoned → \c discardPlan, the
-/// orphan reclamation (D8). The discard publishes nothing (the terminal
-/// event is the plan's discard record). Call it **once per world**, before
-/// the first \c EventBus::resolve (the bus has no unsubscribe API — the
-/// \c installKnowledge precondition); double-installing would double the
-/// discard calls (idempotent, but wasteful).
+/// orphan reclamation (D8); and — since SIM-029 — \c PlanFailed, \c
+/// ActionInterrupted and \c ActionFailed → the diagnostics ring's outcome
+/// records (the store's event-derived half). The discard publishes nothing
+/// (the terminal event is the plan's discard record); the diagnostics
+/// subscriptions write the store and nothing else. Call it **once per
+/// world**, before the first \c EventBus::resolve (the bus has no
+/// unsubscribe API — the \c installKnowledge precondition); double-
+/// installing would double the handlers' calls (idempotent, but wasteful —
+/// the diagnostics records would double).
 ///
 /// Does not throw and has no failure mode: subscription cannot fail.
 void installDecisionLoop(WorldState &world);

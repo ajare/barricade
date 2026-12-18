@@ -15,8 +15,8 @@ namespace barricade {
 
 namespace {
 
-/// One slot's entry, filtered and copied into \c out's held vector — the
-/// collection's per-slot step.
+/// One slot's entry, filtered (and its exclusion recorded) and copied into
+/// \c out's held vector — the collection's per-slot step.
 ///
 /// The two filters, in the documented order (proposal §3.3): eligibility is
 /// the one comparison SIM-019 D9 named ("a named predicate would hide it"),
@@ -25,19 +25,33 @@ namespace {
 /// (the holding invariant), so the status check is exactly the eligibility
 /// rule; it is written as the positive test rather than a negative one for
 /// the same reason.
-void considerHeldSlot(const WorldState &world,
-                      const std::optional<ObjectiveEntry> &slotEntry,
-                      ObjectiveCandidateSet &out) {
+///
+/// SIM-029: an exclusion is recorded alongside the filter — the holding by
+/// value, the filter reason, and the validity verdict when the filter was
+/// validity. The filter predicates and their order are unchanged; the plain
+/// entry delegates to the detailed walk and takes the set, so the recorded
+/// exclusions cannot drift from the filters (one walk, two outputs).
+void considerHeldSlotDetailed(const WorldState &world,
+                              const std::optional<ObjectiveEntry> &slotEntry,
+                              ObjectiveCandidateSet &out,
+                              std::vector<ExcludedHeld> &excluded) {
   if (!slotEntry.has_value()) {
     return;
   }
   const ObjectiveEntry &entry = *slotEntry;
   if (entry.instance.status != ObjectiveStatus::kActive) {
-    return; // Not eligible (SIM-019 D9): suspended is set aside, not a candidate.
+    // Not eligible (SIM-019 D9): suspended is set aside, not a candidate.
+    excluded.push_back(
+        ExcludedHeld{entry, CollectionFilterReason::kSuspended, std::nullopt});
+    return;
   }
-  if (checkObjectiveValidity(world, entry.instance) !=
-      ObjectiveValidity::kValid) {
-    return; // Invalid target: excluded here, ended by the sweep (D3).
+  const ObjectiveValidity validity = checkObjectiveValidity(world, entry.instance);
+  if (validity != ObjectiveValidity::kValid) {
+    // Invalid target: excluded here, ended by the sweep (D3). The verdict
+    // rides the exclusion (SIM-029 — AC2's constraint class).
+    excluded.push_back(
+        ExcludedHeld{entry, CollectionFilterReason::kTargetInvalid, validity});
+    return;
   }
   out.held.push_back(entry); // A copy — the set is a snapshot (§3.2).
 }
@@ -69,19 +83,30 @@ void considerSweepSlot(const WorldState &world,
 
 ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
                                                  CharacterId agent) {
-  ObjectiveCandidateSet set;
+  // SIM-029: the plain entry delegates — one filter walk, two outputs. The
+  // set half is bit-identical to the pre-delegation implementation (the
+  // shipped collection tests pin it untouched).
+  return collectObjectiveCandidatesDetailed(world, agent).set;
+}
+
+CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
+                                                    CharacterId agent) {
+  CollectionResult result;
+  ObjectiveCandidateSet &set = result.set;
 
   // The held half: eligible ∧ world-valid, slot order (primary, then the
   // secondaries in insertion order — the manager's documented determinism
   // facts). findSet is owner-liveness filtered (SIM-019 D12): null for
   // invalid, dead or unknown agents, and for a live agent holding nothing —
-  // all three answer with the empty set, never an error.
+  // all three answer with the empty set, never an error. Exclusions are
+  // recorded in the same walk (SIM-029).
   const ObjectiveSet *heldSet = world.objectives().findSet(world, agent);
   if (heldSet != nullptr) {
-    considerHeldSlot(world, heldSet->primary, set);
+    considerHeldSlotDetailed(world, heldSet->primary, set,
+                             result.excludedHeld);
     for (const std::optional<ObjectiveEntry> &secondary :
          heldSet->secondaries) {
-      considerHeldSlot(world, secondary, set);
+      considerHeldSlotDetailed(world, secondary, set, result.excludedHeld);
     }
   }
 
@@ -90,18 +115,22 @@ ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
   // taken inside the documented read window — the set never aliases pool
   // storage and outlives the next generation run unchanged (§3.2).
   // No re-dedup: same-type suppression is generation's contract (SIM-020
-  // D2), not this layer's (proposal §5).
+  // D2), not this layer's (proposal §5). SIM-029: a failed premise is
+  // recorded (the candidate by value) — the filter's behaviour is unchanged.
   const std::vector<ObjectiveCandidate> *pool =
       findGeneratedCandidates(world, agent);
   if (pool != nullptr) {
     for (const ObjectiveCandidate &candidate : *pool) {
       if (rulePremiseHolds(world, agent, candidate)) {
         set.generated.push_back(candidate);
+      } else {
+        result.excludedGenerated.push_back(
+            ExcludedGenerated{candidate, CollectionFilterReason::kPremiseFails});
       }
     }
   }
 
-  return set;
+  return result;
 }
 
 void sweepInvalidObjectives(WorldState &world, CharacterId agent) {
