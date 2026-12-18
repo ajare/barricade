@@ -109,7 +109,7 @@ std::string describe(const AnyEvent &event) {
           return "OrderRejected(" + std::to_string(e.character.raw()) + "," +
                  std::to_string(static_cast<int>(e.reason)) + ")";
         } else {
-          return "Other"; // ActionStarted/ActionCompleted/ThreatDetected.
+          return "Other"; // Any other catalog event.
         }
       },
       event);

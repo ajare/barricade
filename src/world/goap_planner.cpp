@@ -21,6 +21,7 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/predicate_eval.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -199,20 +200,12 @@ bool simPassable(const PlanningContext &ctx, const SimState &sim,
   return dr != nullptr && statusAllowsPassage(dr->status);
 }
 
-/// \brief The adjacency rule (D3): the agent is *at* a door iff the door's
-/// atomic wall is in the agent's room's boundary ring. Agrees with the
-/// navigation graph's edge model (an edge exists exactly between rooms
-/// sharing a door's wall); a door whose wall has no room owner is never
-/// "at" — and contributes no edge either.
-bool atDoor(const PlanningContext &ctx, RoomId room, const DoorRef &ref) {
-  const auto &rooms = ctx.world.environment().roomsRuntime();
-  const auto rit = rooms.find(room);
-  if (rit == rooms.end()) return false;
-  const DoorRuntime *dr = doorAtRef(ctx, ref);
-  if (dr == nullptr) return false;
-  const auto &walls = rit->second.wallIndices;
-  return std::find(walls.begin(), walls.end(), dr->wallIndex) != walls.end();
-}
+/// \brief The adjacency rule (D3) is the shared \c isDoorOfRoom
+/// (predicate_eval.hpp — SIM-027 D6's first-consumer exposure): the agent
+/// is *at* a door iff the door's atomic wall is in the agent's room's
+/// boundary ring, and the planner's evaluation calls the same structural
+/// rule the executor's authoritative evaluation does, so the two lenses
+/// agree on "at a door" by construction.
 
 /// \brief Evaluate one grounded predicate against the simulated state.
 /// The fail-closed visit is exhaustive: a seventh predicate alternative
@@ -227,7 +220,7 @@ bool holdsSim(const PlanningContext &ctx, const SimState &sim,
         } else if constexpr (std::is_same_v<T, MovingPredicate>) {
           return sim.moving;
         } else if constexpr (std::is_same_v<T, AtDoorPredicate>) {
-          return atDoor(ctx, sim.room, pred.door);
+          return isDoorOfRoom(ctx.world, sim.room, pred.door);
         } else if constexpr (std::is_same_v<T, DoorPassablePredicate>) {
           return simPassable(ctx, sim, pred.door);
         } else if constexpr (std::is_same_v<T, DoorBlockedPredicate>) {
@@ -253,56 +246,13 @@ PredicateKind kindOf(const Predicate &p) {
 
 // ---------------------------------------------------------------------------
 // Grounding (§3.3) — the type-matching rule, applied to declarations
+//
+// SIM-027 D6: the grounding rule moved to the shared surface
+// (predicate_eval.hpp — the first-consumer exposure SIM-025 §5.1 reserved).
+// The planner's private copy is gone; calls below resolve to
+// barricade::groundPredicate, so the planner and the executor ground with
+// one implementation and cannot drift.
 // ---------------------------------------------------------------------------
-
-/// \brief Ground a declared predicate kind with a candidate parameter: the
-/// parameter fills the payload field of matching type (SIM-024's rule).
-/// A predicate whose payload the parameter cannot fill does not ground —
-/// fail-closed, the candidate is ineligible. \c kMoving carries no payload
-/// and grounds against any parameter.
-std::optional<Predicate> groundPredicate(PredicateKind pk,
-                                         const ActionParameter &param) {
-  return std::visit(
-      [&](const auto &p) -> std::optional<Predicate> {
-        using T = std::decay_t<decltype(p)>;
-        if constexpr (std::is_same_v<T, RoomParameter>) {
-          if (pk == PredicateKind::kInRoom) {
-            return Predicate{InRoomPredicate{p.room}};
-          }
-          if (pk == PredicateKind::kMoving) {
-            return Predicate{MovingPredicate{}};
-          }
-          return std::nullopt;
-        } else if constexpr (std::is_same_v<T, DoorParameter>) {
-          switch (pk) {
-          case PredicateKind::kAtDoor:
-            return Predicate{AtDoorPredicate{p.door}};
-          case PredicateKind::kDoorPassable:
-            return Predicate{DoorPassablePredicate{p.door}};
-          case PredicateKind::kDoorBlocked:
-            return Predicate{DoorBlockedPredicate{p.door}};
-          case PredicateKind::kMoving:
-            return Predicate{MovingPredicate{}};
-          default:
-            return std::nullopt; // Fail-closed (the sentinel answers here).
-          }
-        } else if constexpr (std::is_same_v<T, EntityParameter>) {
-          if (pk == PredicateKind::kKnowsAgent) {
-            return Predicate{KnowsAgentPredicate{p.entity}};
-          }
-          if (pk == PredicateKind::kMoving) {
-            return Predicate{MovingPredicate{}};
-          }
-          return std::nullopt;
-        } else { // NoParameter
-          if (pk == PredicateKind::kMoving) {
-            return Predicate{MovingPredicate{}};
-          }
-          return std::nullopt;
-        }
-      },
-      param);
-}
 
 /// \brief Every declared precondition of \c kind, grounded with \c param,
 /// holds in the simulated state. A precondition that cannot ground makes
@@ -635,7 +585,7 @@ PlanResult runSearch(Search &search) {
         // filtering; the enumeration stays uniform.
         for (const DoorRuntime &d : ctx.world.environment().doorsRuntime()) {
           const DoorRef ref{d.room, d.edgeIndex, d.t};
-          if (!atDoor(ctx, node.state.room, ref)) continue;
+          if (!isDoorOfRoom(ctx.world, node.state.room, ref)) continue;
           if (auto stop = tryStep(DoorParameter{ref}, def.estimatedCost)) {
             return *stop;
           }

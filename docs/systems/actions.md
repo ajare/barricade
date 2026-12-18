@@ -36,8 +36,9 @@ The codebase anticipated the ticket in three places before it landed:
 responsible for *initial route selection*; `orders.hpp` R2 deferred
 follow to re-enter "as an objective type and an action" (the type half
 shipped with SIM-017); `events.hpp` pre-declared `ActionStarted` /
-`ActionCompleted` from SIM-005 — still declared-but-unpublished, waiting
-on the executor.
+`ActionCompleted` from SIM-005 — SIM-027 publishes them, and adds
+`ActionInterrupted` / `ActionFailed` (see
+[action-execution.md](action-execution.md)).
 
 ## The vocabulary
 
@@ -177,15 +178,18 @@ Install once per registry: caller discipline, documented, not policed (the
 - **No plans or plan steps** — SIM-026. A plan step is expected to be
   `(ActionId, parameter binding)`; no action-instance id exists and none
   is needed unless plans require instance identity.
-- **No executor, no effect application, no new events** — SIM-027. It
-  dispatches on `ActionKind` through the recorded mapping (move →
-  `startMovement` with caller-side route selection per movement.hpp R5;
-  door ops → `Environment`'s validated transitions; stop →
-  `cancelMovement`), keeps the `kMoving` contract and `MovementState` in
-  sync (resolution points: `+kMoving` at movement start, `+kInRoom` at
-  arrival, `−kMoving` at cancel or arrival), and owns the plan §7 deferred
-  question of the action resolution model. `ActionInterrupted` /
-  `ActionFailed`, if needed, follow SIM-005's three-place extension rule.
+- **No executor, no effect application, no new events** — the vocabulary is
+  inert by design; SIM-027 ships the executor that discharges this clause
+  ([action-execution.md](action-execution.md)). It dispatches on
+  `ActionKind` through the recorded mapping (move → `startMovement` with
+  caller-side route selection per movement.hpp R5; door ops →
+  `Environment`'s validated transitions; stop → `cancelMovement`), keeps the
+  `kMoving` contract and `MovementState` in sync (resolution points:
+  `+kMoving` at movement start, `+kInRoom` at arrival, `−kMoving` at cancel
+  or arrival), and publishes the lifecycle events. `ActionStarted` /
+  `ActionCompleted` (declared here from SIM-005) are now published;
+  `ActionInterrupted` / `ActionFailed` were added via SIM-005's three-place
+  extension rule.
 - **No order wiring** — SIM-028. `interpretOrder` keeps creating
   objectives/movement as today.
 - **No resource vocabulary** — predicate extensions arrive with SIM-032/

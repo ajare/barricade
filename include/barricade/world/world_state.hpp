@@ -30,6 +30,9 @@
 /// - per-agent plan management -> \c PlanManager (SIM-026; the planner's
 ///   product managed over time — engagement, interruption, resumption,
 ///   completion, failure and replanning; not execution, SIM-027's);
+/// - per-character action execution -> \c ActionExecutor (SIM-027; the
+///   in-flight records and the lifecycle of running planned actions — one
+///   slot per character, no ids issued);
 /// - generated-but-uncommitted objective candidates -> \c
 ///   ObjectiveCandidatePool (SIM-020; the generator's hand-off to SIM-021,
 ///   never the manager's — it holds accepted objectives only);
@@ -66,6 +69,7 @@
 #include "barricade/core/time.hpp"
 
 #include "barricade/world/action.hpp"
+#include "barricade/world/action_executor.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
 #include "barricade/world/environment.hpp"
@@ -157,6 +161,18 @@ public:
   PlanManager &plans() noexcept;
   const PlanManager &plans() const noexcept;
 
+  /// \brief The world's action execution: the in-flight records and the
+  /// one caller-facing control (SIM-027).
+  ///
+  /// The executor runs each character's committed pursuit over simulation
+  /// time — start validation against authoritative state, the kind's mapped
+  /// operation, progress and duration, effects at their resolution points,
+  /// and the lifecycle events. One in-flight action per character (D2); the
+  /// character token is the key (no ids issued). See action_executor.hpp and
+  /// docs/systems/action-execution.md.
+  ActionExecutor &executions() noexcept;
+  const ActionExecutor &executions() const noexcept;
+
   /// \brief The world's generated-but-uncommitted candidate pool (SIM-020).
   ///
   /// The generator's per-turn hand-off: candidates a full set rejected,
@@ -240,6 +256,9 @@ private:
       objectives_; ///< Per-agent objective holdings + id issuance (SIM-019).
   PlanManager
       plans_; ///< Per-agent plan management + lifecycle (SIM-026).
+  ActionExecutor
+      executions_; ///< Per-character action execution + in-flight records
+                   ///< (SIM-027). One slot per character; no ids issued.
   ObjectiveCandidatePool
       candidatePool_; ///< Generated-but-uncommitted candidates (SIM-020).
   Environment environment_; ///< Runtime environment; compiled from blueprint_.

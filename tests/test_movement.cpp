@@ -134,7 +134,7 @@ std::string describe(const AnyEvent &event) {
           return "Replanned(" + std::to_string(e.character.raw()) + "," +
                  std::to_string(e.destination.raw()) + ")";
         } else {
-          return "Other"; // ActionStarted/ActionCompleted/ThreatDetected.
+          return "Other"; // Any other catalog event.
         }
       },
       event);

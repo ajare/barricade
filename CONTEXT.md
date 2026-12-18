@@ -165,6 +165,24 @@ parameter, what each establishes and removes. Ships with the
 engine-builtin six; extensible by registration.
 _Avoid_: library
 
+**Action execution**:
+The running of a planned action over simulation time — the executor
+(SIM-027) validates preconditions against authoritative state at step
+start, runs the kind's mapped operation, tracks progress and duration,
+and applies effects at the recorded resolution points. Distinct from
+plan management (SIM-026 guards the sequence) and from the movement
+system (which runs routes): execution is the layer that turns plan steps
+into world operations, one action at a time per character.
+_Avoid_: plan management (guards the sequence), movement (runs routes)
+
+**Action instance**:
+One action being run by one character — the executor's in-flight record
+(action, objective, step index, start time, duration or delegation). One
+instance per character at a time; it ends through completion,
+interruption or failure, and every ending is a published lifecycle event
+carrying a closed reason (reasoned removal — no silent cleanup).
+_Avoid_: action definition (the reusable type), plan step (the ledger entry)
+
 **Predicate**:
 A proposition over the simulation that goals, preconditions and effects
 are stated in — an agent is in a room, a door is passable, an agent is

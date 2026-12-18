@@ -38,6 +38,7 @@
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/vec2.hpp"
+#include "barricade/world/action.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/objective_instance.hpp"
 #include "barricade/world/objective_selection.hpp"
@@ -79,16 +80,44 @@ struct CharacterEnteredRoom {
   RoomId room;           ///< The room entered.
 };
 
-/// \brief An action began (M2 payload; declared from SIM-005 onward).
+/// \brief An action began (SIM-027 publishes it: the executor commits the
+/// in-flight record and publishes — after state is populated, so a
+/// delivered event always describes a made record).
 struct ActionStarted {
-  ActionId action; ///< The action that started.
+  ActionId action;   ///< The action that started.
   CharacterId actor; ///< Who started it.
 };
 
-/// \brief An action completed (M2 payload; declared from SIM-005 onward).
+/// \brief An action completed (SIM-027 publishes it: the record cleared,
+/// the step consumed through \c PlanManager::advanceStep).
 struct ActionCompleted {
-  ActionId action; ///< The action that completed.
+  ActionId action;   ///< The action that completed.
   CharacterId actor; ///< Who completed it.
+};
+
+/// \brief An action's pursuit ended before completion (SIM-027).
+///
+/// The reason rides this event and is stored nowhere else (the closed-key
+/// channel rule); \c ActionInterruptReason names *who ended the pursuit*.
+/// A delegated action's movement keeps running after this — the executor
+/// never cancels movement it does not provably own.
+struct ActionInterrupted {
+  ActionId action;               ///< The action that was interrupted.
+  CharacterId actor;             ///< Who ran it.
+  ActionInterruptReason reason;  ///< Why the pursuit ended.
+};
+
+/// \brief An action could not run or did not succeed (SIM-027).
+///
+/// The failure signal that bridges to \c PlanFailureReason::kExecutionFailed
+/// (the executor calls \c PlanManager::failPlan after publishing this —
+/// cause before effect). \c ActionFailureReason is the closed key; a
+/// delegated movement's own sub-reason rides the \c MovementInterrupted
+/// event published before this one.
+struct ActionFailed {
+  ActionId action;              ///< The action that failed.
+  CharacterId actor;            ///< Who ran it.
+  ActionFailureReason reason;   ///< Why it failed.
 };
 
 /// \brief A threat detected a character.
@@ -330,6 +359,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<CharacterMoved> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<CharacterEnteredRoom> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ActionStarted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ActionCompleted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ActionInterrupted> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<ActionFailed> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<ThreatDetected> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<MovementCompleted> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<MovementInterrupted> = true;
@@ -355,7 +386,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<PlanReplanned> = true;
 /// concrete payload via \c std::get_if inside the bus's dispatch wrappers.
 using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               CharacterEnteredRoom, ActionStarted,
-                              ActionCompleted, ThreatDetected,
+                              ActionCompleted, ActionInterrupted, ActionFailed,
+                              ThreatDetected,
                               MovementCompleted, MovementInterrupted,
                               MovementReplanned, ObservationMade,
                               OrderRejected, ObjectiveStarted,

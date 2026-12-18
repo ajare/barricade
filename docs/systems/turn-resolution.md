@@ -19,7 +19,7 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the four
+Phase 4 of the step lifecycle (the system update) runs the five
 installed systems in the canonical order:
 
 | Phase | What runs | Fairness role |
@@ -27,7 +27,7 @@ installed systems in the canonical order:
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
 | 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed plan is visible to this turn's movement |
-| 4. System update | **`updateMovement` → `updatePerception` → `updateKnowledge` → `generatePersonalObjectives`** | see below |
+| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `updateKnowledge` → `generatePersonalObjectives`** | see below |
 | 5. Event resolution | `EventBus::resolve()` — `ObservationMade` reaches the `installKnowledge` handler | beliefs update *after* every perception run finished |
 
 Two timeline properties:
@@ -47,7 +47,7 @@ Two timeline properties:
 
 The ticket requires that one character's update order grant no other
 character unfair access to newly generated information. The guarantee is
-structural, in five points:
+structural, in six points:
 
 1. **Movement completes before any observation is sampled.** Every
    position write, door crossing and arrival of the turn is final before
@@ -71,13 +71,24 @@ structural, in five points:
    reads its own plan, its leg's geometry and door state — never another
    character. And a crossing always restores the door to the state it
    found it, so no mid-turn door state leaks an advantage.
+6. **Execution produces no observations, and consumes finalized movement.**
+   `updateActions` (SIM-027) runs directly after `updateMovement`, so every
+   arrival and interruption of the turn is already published — the
+   executor's movement-outcome stamps are this turn's, and it never acts on
+   a half-updated turn. It writes the decision chain's ledger (progress,
+   plan-bridge calls) and an action's intended world effects (a door
+   transition, a started or cancelled movement) — never an observation or a
+   belief. The fairness concern is *newly generated information* reaching
+   another character's perception early, and the executor generates none:
+   that domain is perception's (point 2) and knowledge's (point 3).
 
 Candidates considered and dismissed: an earlier-processed observer sees
 more (no — point 2); an observer sees a mover's stale position (no —
 point 1); a door left open mid-update helps another character (no —
 point 5); fresh knowledge biases another's detection (no — point 3);
 re-plans change others' routes (no — re-plans are per-character,
-triggered only by that character's own leg/crossing infeasibility).
+triggered only by that character's own leg/crossing infeasibility);
+execution biases perception (no — it publishes no observations, point 6).
 
 ## Orders across turns
 
@@ -151,7 +162,10 @@ scheduler.step(world);               // the canonical turn
   old — the one-turn belief lag it inherits is an open question for
   SIM-028 (accept it, or extend the scheduler with a deliberate
   mid-step resolution point). Scoring, selection and the rest of the
-  decision pipeline (SIM-021 onward) join in the same way. Recorded in
+  decision pipeline (SIM-021 onward) join in the same way. Execution
+  (`updateActions`, SIM-027) has joined the list — second, directly after
+  movement, so it consumes finalized movement facts and publishes no
+  observations ([action-execution.md](action-execution.md)). Recorded in
   the proposals §5.1, not decided here.
 - **No new events, types or constants.** The ticket's surface is a
   function and a documented order.

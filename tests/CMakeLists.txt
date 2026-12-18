@@ -39,6 +39,7 @@ add_executable(barricade_tests
   test_action_definitions.cpp
   test_goap_planner.cpp
   test_plan_manager.cpp
+  test_action_execution.cpp
   test_perception.cpp
   test_knowledge.cpp
   test_simulation.cpp

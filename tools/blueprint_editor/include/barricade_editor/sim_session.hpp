@@ -73,6 +73,7 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/vec2.hpp"
 
+#include "barricade/world/action_executor.hpp"
 #include "barricade/world/character.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/events.hpp"

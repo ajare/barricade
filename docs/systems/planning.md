@@ -296,8 +296,11 @@ The planner's product is inert; *managing* it over time is SIM-026.
 `ObjectiveManager` pattern): it stores each objective's plan as a
 `ManagedPlan` — the inert `Plan` plus the step pursued next and a
 lifecycle state — and exposes the lifecycle operations plus a validity
-query. It is storage and rules only: it does not execute steps (SIM-027)
-and does not decide when to replan (the decision loop, SIM-028). The
+query. It is storage and rules only: it does not execute steps — SIM-027's
+executor does, and bridges back here on completion (`advanceStep`) and on
+start-validation failure (`failPlan`)
+([action-execution.md](action-execution.md)) — and does not decide when to
+replan (the decision loop, SIM-028). The
 design record is
 [docs/proposals/sim-026-plan-management.md](../proposals/sim-026-plan-management.md);
 the `[plan-manager]` suite (`tests/test_plan_manager.cpp`) pins every
@@ -402,10 +405,12 @@ and identical event streams (the `[plan-manager]` suite pins this).
 
 ## What is deliberately absent
 
-- **No execution** (SIM-027): no `MovementState` write, no door mutation,
-  no lifecycle events. The planner's product is a value; preconditions are
-  validated against authoritative state at action *start*, through the
-  executor's own path.
+- **No execution** — the planner is a pure function and stays one: no
+  `MovementState` write, no door mutation, no lifecycle events. Its product
+  is a value; running it is SIM-027's executor
+  ([action-execution.md](action-execution.md)), which validates
+  preconditions against authoritative state at action *start* through the
+  shared grounding/evaluation surface (`predicate_eval`).
 - **No plan management** (SIM-026): the planner is a pure function and
   stays one — validity tracking, interruption, resumption and replanning
   live in `PlanManager` (the section above), which decides *when* to call

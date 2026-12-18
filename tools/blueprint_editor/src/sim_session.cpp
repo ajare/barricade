@@ -120,6 +120,13 @@ void SimSession::apply(const EditBuffer &buffer) {
   // systems (agents never subscribe individually).
   installKnowledge(*world_);
 
+  // Install the action executor's stamping handlers (SIM-027) on the fresh
+  // bus, before the first resolve — the same one-world-level-subscriber
+  // design and once-before-first-resolve precondition as the knowledge
+  // subscriber (the setup recipe, simulation.hpp). Without them a delegated
+  // action's movement outcome is never stamped and its record waits forever.
+  installActionExecutor(*world_);
+
   // The navigation graph of the fresh world (SIM-011): the planner's
   // route/cost source. Built from the compiled environment, exactly like
   // every other world-derived view; rebuilt per apply, never stale.

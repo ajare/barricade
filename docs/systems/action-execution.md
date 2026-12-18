@@ -1,0 +1,337 @@
+# Action execution
+
+SIM-027 (M2 — Objectives and decision-making) is the decision chain's last
+mile: where a plan step stops being a ledger entry and becomes a **world
+operation**. SIM-025 turns a committed objective into a `Plan`
+([planning.md](planning.md)); SIM-026 gives the plan a lifecycle
+(`ManagedPlan`, [planning.md](planning.md)); this ticket runs each step —
+validating it against authoritative state, applying the kind's mapped
+operation, tracking progress and duration, and reporting every lifecycle
+fact as an event (see [CONTEXT.md](../../CONTEXT.md) for the Action
+execution and Action instance terms). Navigation answers *which rooms can
+be reached* ([navigation.md](navigation.md)); movement answers *how an
+agent gets there* ([movement.md](movement.md)); actions answer *what an
+agent can do* ([actions.md](actions.md)); execution is the layer that
+**moves**.
+
+## The idea
+
+The plan's principle 6 completes here: the objective is the durable *why*
+(SIM-018/019), the plan the proposed sequence (SIM-025/026), the action the
+concrete operation — and the action is what moves. Between a selected
+objective and the world there was, until now, nothing: `PlanManager` is
+"storage and rules", and the action vocabulary ships with "no executor, no
+effect application, no new events" (actions.md). This ticket spends both
+deferrals.
+
+What ships is a **manager** (the `ObjectiveManager`/`PlanManager` house
+shape) and one **system** (the free-function `SimTask` that is the ticket's
+"ActionSystem", movement.hpp's `updateMovement` precedent verbatim). The
+executor owns the in-flight records — one slot per character — and turns
+each character's committed pursuit into world operations, **one action at a
+time per character**.
+
+The codebase anticipated the ticket in three places before it landed:
+`events.hpp` pre-declared `ActionStarted` / `ActionCompleted` from SIM-005
+— declared-but-unpublished, waiting on the executor; `action.hpp`'s
+interruption policies and duration estimates were placeholders "pending
+review and tuning", which is this ticket; and SIM-025 §3.2 reserved the
+first-consumer exposure of the grounding/lens rules, which this ticket
+spends (D6).
+
+## The executor and the in-flight record
+
+`include/barricade/world/action_executor.hpp`, with the logic in
+`src/world/action_executor.cpp`.
+
+`ActionExecutor` is held **by value** inside `WorldState` (one owner per
+state category — the SIM-019 pattern), reached through
+`WorldState::executions()`. It is non-copyable and non-movable (a copied
+executor would duplicate the record authority), issues no ids (the
+character token is the key), and exposes:
+
+- `find(world, character)` — the character's in-flight record, or `nullptr`
+  (null when no action is in flight **or** the character is dead — the
+  dead-owner invisibility every id-addressed query inherits). Pointer-stable
+  until the record clears; **no mutable form** (the record is the
+  executor's own state, never consumer-written).
+- `interruptAction(world, character)` — the one caller-facing control
+  (below).
+
+The record is `ActionInstance`, a plain aggregate (the `ManagedPlan`
+precedent — `is_aggregate` / `is_trivially_copyable` asserted): the action
+id, objective id and step index being run, the kind (dispatch-key snapshot),
+the grounded parameter (copy), `startedAt` (the world's clock — the duration
+baseline), the duration, the delegation marker, and the **movement-outcome
+stamp** for delegated kinds. The character is the storage key
+(`std::map<CharacterId, ActionInstance>`), so the record carries no actor
+field — one slot per character (D2), and `(ActionId, CharacterId)` is
+unambiguous (no `ActionInstanceId` — D2's ruling).
+
+The stamp fields are written only by `installActionExecutor`'s subscriptions
+and consumed only by `updateActions`; all judgement stays in `updateActions`
+(D8).
+
+## The system
+
+`updateActions(WorldState&)` is the per-step system, registered **second in
+phase 4**, directly after `updateMovement` (simulation.cpp /
+[scheduler.md](scheduler.md)). The placement is the ruling: execution
+consumes **finalized** movement facts (movement runs first, so an arrival
+landed this turn is visible to execution), and the executor's own world
+writes cannot leak into the turn's perception sampling (perception runs
+after). The canonical order is documented in
+[turn-resolution.md](turn-resolution.md).
+
+Per run, every live character is processed in **ascending token order**
+(explicit sort — the SIM-012 rule), at most **one transition per character
+per turn** (start **or** consume **or** clear — never two). A character with
+an in-flight record consumes it; a character without one runs the start
+pipeline on its current step.
+
+### Which plan runs (D3)
+
+Per turn, per character: the **primary** slot of the objective holding → the
+objective is `kActive` → its managed plan is `kEngaged` with steps remaining.
+That plan's step at `currentStep` is the character's current step.
+Secondaries **never execute** (the slot semantics are the ruling — commitment
+is the permission to pursue); the executor does not even read them. No
+primary / suspended / no plan / interrupted / failed / completed → the
+character does nothing this turn.
+
+## The start pipeline (D5)
+
+For the current step of the current plan, every turn in which the character
+has no in-flight action, a fixed check order (first failure wins; the same
+bad input always reports the same reason):
+
+1. **Satisfaction check** (per-kind, the table below): does the step's goal
+   state already hold authoritatively? If so → `advanceStep` (skip; no
+   action runs, no action events — the ledger is the record).
+2. **Registry**: the step's `ActionId` resolves (fail-closed re-check —
+   engage verified identity, "never assume preconditions hold").
+3. **Door resolution** (door kinds): the `DoorRef` addresses a live door (the
+   public `doorStatus` query — `nullopt` is "no door", fail-closed).
+4. **Preconditions**: the kind's declared preconditions, grounded with the
+   step's parameter (D6's surface), evaluated against **authoritative** state.
+5. **Route** (delegated kinds): a route exists — navigation's query under the
+   *live* door state; a missing route is its own failure class.
+6. **Commit**: run the kind's mapped start operation, create the record,
+   publish `ActionStarted` (after the state is populated — the house publish
+   order).
+
+**Any failure at 2–5 → `ActionFailed{reason}` + `failPlan(kExecutionFailed)`.**
+No silent retries: the world changed under the plan and the sequence broke —
+that is the honest signal, and the persistence differential (SIM-026 D9) plus
+SIM-028's reconsideration handle what happens to the objective. The check
+order is fixed so the same bad input always reports the same reason.
+
+## The per-kind contract (D7)
+
+SIM-024 §3.7's mapping wired as an as-built table — each kind's
+**satisfaction check** (the start pipeline's first step; skip =
+`advanceStep`, no action runs), **start operation**, **completion
+condition**, and **resolution points**:
+
+| Kind | Satisfaction (skip if…) | Start operation | Completion | Resolution points | Policy |
+|---|---|---|---|---|---|
+| `kMove` | agent is already in the destination room | route via navigation → `startMovement` | movement ends in arrival (stamp) | `+kMoving` at movement start; `+kInRoom` at arrival (movement's room-flip already does it) | interruptible |
+| `kOpenDoor` | door already passable | record + `ActionStarted`; wait out `estimatedDuration` | elapsed ≥ duration → `Environment::openDoor` — `kClosed → kOpen` | door state flips **at completion** | uninterruptible |
+| `kCloseDoor` | door already blocked | record + `ActionStarted`; wait out duration | elapsed ≥ duration → `Environment::closeDoor` — `kOpen → kClosed` | door state flips **at completion** | uninterruptible |
+| `kWait` | **never** (no effects to check — the step's content is its duration) | record + `ActionStarted`; wait out duration | elapsed ≥ duration | none — the timing sink | interruptible |
+| `kFollow` | agent already in the target's **known** room (the belief at grounding) | route to the known room → `startMovement` (D12: minimal tracking) | movement ends in arrival (stamp) | `+kMoving` at start | interruptible |
+| `kStop` | agent not moving (`−kMoving` already true) | `cancelMovement` — start and complete within one update (duration 0) | immediate | `−kMoving` at cancellation | interruptible |
+
+Notes that ride with the table:
+
+- **Door addressing**: the step's `DoorRef` carries `(room, edgeIndex, t)` —
+  exactly the coordinate-addressed form of `Environment::openDoor` /
+  `closeDoor` / `doorStatus`. No private access is needed; SIM-024/025's
+  "resolve via `Environment::findDoor`" is honoured through the public
+  coordinate API.
+- **The broken-door edge lands here** (SIM-024 §3.3, actions.md): a broken
+  door is passable, so `kCloseDoor`'s preconditions hold at start — but
+  `closeDoor`'s validate-once transition (`kOpen → kClosed` only) rejects it:
+  the action fails at its resolution point with `kDoorTransitionRejected`.
+  Planner-coarse, executor-precise, recorded and accepted.
+- **`kStop`'s event trio**: `ActionStarted` → `MovementInterrupted
+  {kCancelled}` (from `cancelMovement` itself) → `ActionCompleted`, in queue
+  order — the movement event records the mechanism, the action events record
+  the pursuit.
+- **Route selection is caller-side** (movement.hpp R5): the executor runs
+  navigation's query at execution under the live door state; the route's
+  validity is `startMovement`'s documented validation — not redefined.
+- **Effects are never written to a store**: every resolution point above is a
+  mapped operation (`startMovement`, a door transition, `cancelMovement`) or
+  an existing system's own work (movement's room flip). The executor keeps
+  derived truth in sync and adds no predicate state (D7's structural ruling).
+
+## Movement-outcome detection (D8)
+
+Delegated kinds (`kMove`, `kFollow`) hand their duration to the movement
+system, and the **plan bridge depends on the ending reason**: give-up
+(`kNoRoute`/`kPathInvalid`) routes to plan failure; external takeover
+(`kCancelled`/`kSuperseded`) routes to interruption with the plan untouched.
+
+`installActionExecutor(world)` subscribes three events; the handlers are thin
+— they find the character's record (by character token for the movement
+events, by objective token for `PlanReplanned`) and stamp it; all judgement
+stays in `updateActions`:
+
+- `MovementCompleted{character}` → stamp **arrived** (delegated records only;
+  a non-delegated record's movement events, or no record, are ignored — e.g.
+  an order-driven movement's arrival while a `kWait` runs).
+- `MovementInterrupted{character, reason}` → stamp the **reason** (delegated
+  records only). `kStop`'s own `cancelMovement` event finds no record — kStop
+  never creates one — correctly ignored.
+- `PlanReplanned{objective, …}` → stamp **plan-replaced** on the record whose
+  objective matches (the old plan is gone; `engage`-over-existing publishes
+  the same event — SIM-026 D8's "every replacement is recorded, whoever
+  initiated it").
+
+`updateActions` consumes the stamps on the next turn. The one-turn visibility
+lag is deterministic (same setup + operation journal → same stream) and
+documented; the polling-arrival hybrid is flagged in D8.
+
+**First stamp wins (the collision guard).** A record carries at most one
+movement outcome. When an external supersede and the replacement movement's own
+terminal land in the same resolve window, the movement system publishes the old
+movement's terminal first (movement.hpp R6), so the supersede stamps first and
+the later stamp — an arrival or a second ending belonging to a *different*
+movement — is refused. Without the guard, a same-window arrival from a
+different movement could win and complete the step on a false fact.
+
+## The interruption / cancellation / failure matrix (D9)
+
+Every row is a test (test_action_execution.cpp):
+
+| Circumstance | Action ending | Plan effect |
+|---|---|---|
+| Plan interrupted; action **interruptible** (wait, move, follow, stop) | stops at the next update → `ActionInterrupted{kPlanInterrupted}`; record cleared; delegated movement **not cancelled** (runs to its natural end — its arrival stamp finds no record and is ignored) | stays `kInterrupted`, index preserved |
+| Plan interrupted; action **uninterruptible** (door op) | **runs to completion** → `ActionCompleted`; record cleared; index **not** advanced (`advanceStep` guards to `kEngaged`) | unchanged until resume — the reconciliation below handles it |
+| Caller calls `interruptAction(world, character)` | honours `ActionInterruptionPolicy`: `kUninterruptible` → `kWrongPolicy`, nothing happens; else → `ActionInterrupted{kExplicit}`, record cleared; delegated movement not cancelled | caller's composition (SIM-028) — the executor makes no plan call |
+| Delegated movement ends: stamp `kNoRoute` / `kPathInvalid` | `ActionFailed{kMovementInterrupted}` + `failPlan(kExecutionFailed)` — the character gave up; the sequence is broken | the differential runs (SIM-026 D9): transient ends via `kPlanFailed`, persistent survives |
+| Delegated movement ends: stamp `kCancelled` / `kSuperseded` (external takeover) | `ActionInterrupted{kCancelled}`; record cleared | **untouched** — the plan is not at fault; the superseding caller composes the objective-level response (SIM-028) |
+| Plan replaced under execution (`PlanReplanned` stamp) | interruptible → `ActionInterrupted{kPlanReplaced}`, record cleared; uninterruptible → runs to completion, then the record clears **without advancing** (the plan the step belonged to is gone) | the new plan is the pursuit from here |
+| Objective ended / owner dead while a record exists (holding invisible) | record cleared → `ActionInterrupted{kObjectiveEnded}` — reasoned removal, no silent sweep | the plan's discard is the caller's composition (SIM-028) |
+
+`interruptAction`'s result enum is `ActionInterruptResult`: `kInterrupted` /
+`kUnknownCharacter` / `kNoAction` / `kWrongPolicy` — the fixed check order
+(character → record → policy), success-first, rejections change nothing and
+publish nothing.
+
+**The flagged sub-decision** (D9): interrupting or cancelling a
+movement-delegated action does **not** cancel the physical movement.
+Cancelling would require knowing the movement belongs to the action — nothing
+on `MovementState` says which action started it, and an order-driven movement
+must not be collateral damage. The alternative (a movement-ownership token) is
+recorded; the satisfaction skip already handles the "arrived while
+interrupted" case, so the no-cancel ruling is sound for M2 and flagged for
+gameplay review.
+
+**The restart edge and its churn (§3.8).** After an external takeover the plan
+stays engaged, so the next turn restarts the delegated action — and that
+restart's own `startMovement` supersedes the takeover movement, publishing a
+`kSuperseded` that stamps the record the same start created. The action is then
+cancelled and restarts again, churning `ActionStarted` /
+`ActionInterrupted{kCancelled}` every couple of turns until the agent arrives
+and the satisfaction skip completes the step — the pursuit wins (pinned by the
+restart test), but the event stream is noisy. This is the stamp-attribution
+limitation the no-ownership-token ruling implies; the movement-ownership token
+above is the clean fix, recorded and deferred (proposal §7.3).
+
+## Resume reconciliation (D10)
+
+No special resume logic exists — the start pipeline's satisfaction check **is**
+the reconciliation. An uninterruptible door op that completed while the plan
+was interrupted leaves the door passable; on resume, the current step's check
+(`kOpenDoor`: door already passable?) sees the goal state already true → skip
+→ `advanceStep` → the plan proceeds from the next step. The pathological
+alternative — re-running an open-door whose precondition `kDoorBlocked` now
+fails, failing the plan *after achieving its goal* — is structurally excluded.
+The same mechanism covers every "the world moved under the plan" case at every
+start, not only resume (the destination room reached early; movement already
+ended for a stop step; a door opened by someone else).
+
+## Progress (D13)
+
+The executor writes exactly one objective field — the sanctioned `progress`
+write — and never an objective status. Progress tracks consumed steps
+(`currentStep / steps.size()`), is written when a step is consumed (completion
+or satisfaction skip), and reaches `1.0` when the plan is fully consumed — or
+when an empty plan's already-satisfied goal is observed done (its `0/0` has no
+formula, so the completed-plan housekeeping writes it). Reaching `1.0`
+auto-completes nothing (the status transition is the caller's composition).
+
+## The events
+
+The executor publishes four lifecycle events (event catalog — see
+[event-system.md](event-system.md)); the reason rides the event and is stored
+nowhere else (the closed-key channel rule):
+
+| Event | Payload | Published when |
+|---|---|---|
+| `ActionStarted` | `action`, `actor` | the record is committed (after state populated) |
+| `ActionCompleted` | `action`, `actor` | the record clears on success; the step is consumed |
+| `ActionInterrupted` | `action`, `actor`, `ActionInterruptReason` | the pursuit ends before completion |
+| `ActionFailed` | `action`, `actor`, `ActionFailureReason` | the action could not run or did not succeed |
+
+The two reason enums are the closed keys, appended to `action.hpp` (the
+vocabulary home keeps the event catalog's include graph one-way):
+
+- `ActionInterruptReason` — `kExplicit` (a caller stopped it through
+  `interruptAction`), `kPlanInterrupted`, `kPlanReplaced`, `kCancelled`
+  (external takeover), `kObjectiveEnded` (the objective ended / the owner
+  died). The values name *who ended the pursuit*, not how the action
+  physically stopped.
+- `ActionFailureReason` — `kPreconditionFailed`, `kNoRoute`,
+  `kDoorTransitionRejected`, `kMovementInterrupted`. The failure signal that
+  bridges to `PlanFailureReason::kExecutionFailed`.
+
+## The validation surface (D6)
+
+The executor must not re-derive the `kAtDoor` wall-in-ring rule, the door
+resolution semantics, or the grounding binding rule — two sources of truth
+mean plans that systematically pass planning and fail at start. SIM-025 §3.2
+reserved the first-consumer exposure of these rules for precisely this
+consumer; this ticket spends it via a new shared surface,
+`predicate_eval.hpp` / `predicate_eval.cpp`:
+
+- `groundPredicate` — the planner's grounding rule (a kind's parameter fills
+  the payload field of matching type), made the single source;
+  `goap_planner.cpp` adopts it and drops its private copy (behaviour-preserving
+  — the `[planner]` suite is the gate).
+- `holdsPredicate` — the **authoritative** evaluation of a grounded predicate
+  (live `CharacterState.room`, `MovementState.status`, live door status via
+  `statusAllowsPassage`, the shared structural door-in-room rule, `kKnowsAgent`
+  via the acting agent's `KnowledgeBase`). It differs from the planner's
+  internal `holdsSim` in exactly one way: live state instead of `SimState`.
+- `isDoorOfRoom` — the structural door-in-room rule (the `atDoor`
+  wall-in-ring check), shared by both lenses.
+
+## Determinism
+
+Ascending token order; fixed check orders (first failure wins); ordered
+`std::map` storage keyed by `CharacterId`; no RNG; no clock reads beyond the
+world's simulation time; handler stamps are order-independent; the one-turn
+lag is uniform. The same setup plus the same operation journal yields identical
+state and an identical event stream (pinned by the `[action-execution]`
+suite's twin-world determinism test).
+
+## What is deliberately absent
+
+- **No objective-status transitions** — the executor writes only the
+  sanctioned `progress` field (D13); objective endings are the caller's
+  composition, and the failure bridge's abandon runs inside `failPlan`
+  (SIM-026 D9).
+- **No self-invoked policy** — no auto-replan, no auto-suspend;
+  `interruptAction` is caller-driven. The reconsideration policy (replan /
+  abandon on failure) is SIM-028's.
+- **No `ActionInstanceId`** — one slot per character (D2) makes
+  `(ActionId, CharacterId)` unambiguous.
+- **No full follow-tracking** — `kFollow` walks to the target's known room at
+  step start; full tracking is SIM-028's decision loop (D12).
+- **No threat execution, no resource actions** — dated to SIM-039 / SIM-032+
+  (§3.16's recipes).
+- **No order wiring** — SIM-028. `interpretOrder` keeps creating
+  objectives/movement as today.

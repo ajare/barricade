@@ -84,8 +84,10 @@ independent systems:
   location HUD all react independently.
 - `EntityDestroyed` — when a character dies, squad morale, the objective
   tracker ("survivor lost") and the audio/log systems all hear it.
-- `ActionStarted` / `ActionCompleted` — animation, progress UI and stamina
-  systems all track the same action without knowing each other.
+- `ActionStarted` / `ActionCompleted` — the action executor (SIM-027)
+  publishes these (declared-but-unpublished until then); animation,
+  progress UI and stamina systems all track the same action without
+  knowing each other.
 - `EntityCreated` / `EntityDestroyed` — published automatically by the
   entity registry's lifecycle seam, so every entity creation/destruction
   is observable without any system polling.
@@ -119,7 +121,13 @@ declared from now on), `ThreatDetected`. The plan lifecycle payloads
 `PlanInterruptReason`), `PlanResumed`, `PlanCompleted`, `PlanFailed`
 (with its `PlanFailureReason` and the planner's structured sub-reasons)
 and `PlanReplanned` — each carrying `{objective, agent}`, the record
-channel for plan management ([planning.md](planning.md)).
+channel for plan management ([planning.md](planning.md)). The action
+lifecycle payloads (SIM-027) complete the record channel: `ActionStarted`
+and `ActionCompleted` (declared here from SIM-005) are **published by the
+executor**, and `ActionInterrupted` (with its `ActionInterruptReason`)
+and `ActionFailed` (with its `ActionFailureReason`) join the catalog —
+the reason rides the event and is stored nowhere else
+([action-execution.md](action-execution.md)).
 
 Payload ids are **data, not live tokens**: an `EntityDestroyed` payload's
 id no longer resolves in the registry. Handlers treat every field as a

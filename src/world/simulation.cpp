@@ -6,6 +6,7 @@
 
 #include "barricade/world/simulation.hpp"
 
+#include "barricade/world/action_executor.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/objective_generation.hpp"
@@ -23,17 +24,28 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    of the turn is final before any observation is sampled, so every
   //    observer of the turn samples the same consistent state.
   scheduler.addSystem(updateMovement);
-  // 2. Perception second: read-only over the final world state;
+  // 2. Action execution second (SIM-027): the executor starts, progresses
+  //    and clears actions against the **finalized** movement facts — every
+  //    arrival and interruption of the turn is already published (phase 4's
+  //    first system), so the movement-outcome stamps the executor consumes
+  //    are this turn's, and the executor's own world writes (startMovement,
+  //    door transitions, cancelMovement) cannot leak into the perception
+  //    sampling that follows. It writes no state any later system reads as
+  //    an observation (its progress writes and plan-ledger calls are the
+  //    decision chain's, not the world's), so the fairness argument extends
+  //    unchanged (simulation.hpp).
+  scheduler.addSystem(updateActions);
+  // 3. Perception third: read-only over the final world state;
   //    publishes ObservationMade events (enqueues only — SIM-005).
   scheduler.addSystem(updatePerception);
-  // 3. Knowledge prune third: time-driven housekeeping over beliefs
+  // 4. Knowledge prune fourth: time-driven housekeeping over beliefs
   //    installed by previous turns' resolutions. Belief *installation*
   //    is not registered here — it is installKnowledge's bus handler,
   //    delivered in phase 5 (event resolution), after every perception
   //    run of the turn has finished: no agent's beliefs can feed
   //    another agent's perception within a turn (fairness point 3).
   scheduler.addSystem(updateKnowledge);
-  // 4. Generation fourth (SIM-020): the first producer — self-generated
+  // 5. Generation fifth (SIM-020): the first producer — self-generated
   //    objectives. Reads each agent's own state, own fresh beliefs and own
   //    holdings only; writes only to the generating agent's set and the
   //    world's candidate pool; ascending token order. Runs after the belief

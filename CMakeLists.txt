@@ -47,6 +47,7 @@ add_compile_options(-Wall -Wextra)
 # ---------------------------------------------------------------------------
 add_library(barricade_core STATIC
   src/core/entity_registry.cpp
+  src/world/action_executor.cpp
   src/world/blueprint.cpp
   src/world/character.cpp
   src/world/environment.cpp
@@ -63,6 +64,7 @@ add_library(barricade_core STATIC
   src/world/orders.cpp
   src/world/perception.cpp
   src/world/plan_manager.cpp
+  src/world/predicate_eval.cpp
   src/world/room.cpp
   src/world/simulation.cpp
   src/world/world_state.cpp

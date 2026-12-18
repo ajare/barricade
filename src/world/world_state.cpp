@@ -50,6 +50,12 @@ PlanManager &WorldState::plans() noexcept { return plans_; }
 
 const PlanManager &WorldState::plans() const noexcept { return plans_; }
 
+ActionExecutor &WorldState::executions() noexcept { return executions_; }
+
+const ActionExecutor &WorldState::executions() const noexcept {
+  return executions_;
+}
+
 ObjectiveCandidatePool &WorldState::candidatePool() noexcept {
   return candidatePool_;
 }

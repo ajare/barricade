@@ -21,11 +21,19 @@
 /// 1. \c updateMovement (SIM-012) — every moving agent consumes its
 ///    movement budget for the turn; positions, door crossings and
 ///    arrivals are final for the turn when it returns.
-/// 2. \c updatePerception (SIM-013) — every observer samples the
+/// 2. \c updateActions (SIM-027) — the executor starts, progresses and
+///    clears actions against the **finalized** movement facts: every
+///    arrival and interruption of the turn is already published, so the
+///    movement-outcome stamps the executor consumes are this turn's. Its
+///    own world writes (\c startMovement, door transitions,
+///    \c cancelMovement) and its decision-chain calls (\c advanceStep /
+///    \c failPlan / progress) are not observations, so nothing it does can
+///    leak into the perception sampling that follows.
+/// 3. \c updatePerception (SIM-013) — every observer samples the
 ///    post-movement world and publishes \c ObservationMade events.
-/// 3. \c updateKnowledge (SIM-014) — fully-stale belief entries are
+/// 4. \c updateKnowledge (SIM-014) — fully-stale belief entries are
 ///    pruned.
-/// 4. \c generatePersonalObjectives (SIM-020) — the first producer: every
+/// 5. \c generatePersonalObjectives (SIM-020) — the first producer: every
 ///    live character proposes, dedups and commits (or pools) its
 ///    self-generated objectives. Fairness follows the same rules — each
 ///    agent's generation reads its own state, own fresh beliefs and own
@@ -37,9 +45,11 @@
 ///    has run).
 /// Belief *installation* is not a system: it is the \c installKnowledge
 /// bus handler, delivered in phase 5 (event resolution) — after every
-/// perception run of the turn has finished. Phase 1 (snapshot
-/// preparation) stays the no-op extension point SIM-004 reserved for
-/// SIM-065 (replay); this ticket adds no snapshot machinery.
+/// perception run of the turn has finished. The action executor's three
+/// stamping handlers (SIM-027 D8) are delivered the same way — in phase 5 —
+/// stamping the in-flight records for \c updateActions to consume. Phase 1
+/// (snapshot preparation) stays the no-op extension point SIM-004 reserved
+/// for SIM-065 (replay); this ticket adds no snapshot machinery.
 ///
 /// \par Why this order is the fairness mechanism
 /// The ticket requires that one character's update order grant no other
@@ -78,12 +88,14 @@
 /// The worked example lives in docs/systems/turn-resolution.md.
 ///
 /// \par The setup recipe
-/// The installer is scheduler-only by design: \c installKnowledge is a
-/// world-level bus subscription with its own precondition (once per
-/// world, before the first resolve), so the documented recipe is:
+/// The installer is scheduler-only by design: the world-level bus
+/// subscriptions (\c installKnowledge and \c installActionExecutor) have
+/// their own precondition (once per world, before the first resolve), so the
+/// documented recipe is:
 /// \code
 /// WorldState world(seed);              // seeded world
 /// installKnowledge(world);             // once per world, before first resolve
+/// installActionExecutor(world);        // once per world, before first resolve
 /// Scheduler scheduler;                 // fixed step, default 1 s
 /// installSimulationSystems(scheduler); // the canonical order
 /// // ... author rooms, spawn characters, issue orders ...
@@ -91,7 +103,7 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all four
+/// Nothing new is introduced: the canonical order is fixed, all five
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield
@@ -113,22 +125,23 @@ class Scheduler; ///< The installer below takes it by reference only.
 
 /// \brief Register the canonical simulation systems, in canonical order.
 ///
-/// Calls \c Scheduler::addSystem for \c updateMovement, \c
+/// Calls \c Scheduler::addSystem for \c updateMovement, \c updateActions, \c
 /// updatePerception, \c updateKnowledge and \c generatePersonalObjectives,
 /// in that order — which, by SIM-004's registration-order semantics, *is*
 /// the canonical order: movement completes before any observation is
-/// sampled, perception samples the final world, the knowledge prune runs,
-/// generation reads last turn's resolution and commits, and the turn's
-/// events resolve (phase 5), where \c installKnowledge's handler installs
-/// fresh beliefs. See the file-level documentation for the fairness
-/// argument.
+/// sampled, the action executor runs against the finalized movement facts,
+/// perception samples the final world, the knowledge prune runs, generation
+/// reads last turn's resolution and commits, and the turn's events resolve
+/// (phase 5), where \c installKnowledge's handler installs fresh beliefs and
+/// the action executor's handlers stamp the in-flight records. See the
+/// file-level documentation for the fairness argument.
 ///
 /// The function registers systems and nothing else: it does not call \c
-/// installKnowledge (a world-level concern with its own precondition),
-/// does not schedule tasks, does not touch time and registers no other
-/// work. Call it **once per scheduler**; double-installing duplicates the
-/// systems (the \c addSystem posture — caller discipline, documented,
-/// not policed).
+/// installKnowledge or \c installActionExecutor (world-level concerns with
+/// their own precondition), does not schedule tasks, does not touch time and
+/// registers no other work. Call it **once per scheduler**; double-installing
+/// duplicates the systems (the \c addSystem posture — caller discipline,
+/// documented, not policed).
 ///
 /// Does not throw and has no failure mode: registration cannot fail.
 void installSimulationSystems(Scheduler &scheduler);

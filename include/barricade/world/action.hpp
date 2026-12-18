@@ -95,8 +95,11 @@
 /// \c cancelMovement) is recorded in the proposal §3.7 for SIM-027, built
 /// by no one here. Resource requirements are **not a field**: they are
 /// predicate preconditions, arriving with the first resource consumer
-/// (SIM-032/052 — proposal D7). \c ActionStarted / \c ActionCompleted stay
-/// declared-but-unpublished (SIM-005); publishing them is SIM-027's.
+/// (SIM-032/052 — proposal D7). \c ActionStarted / \c ActionCompleted are
+/// published by SIM-027's executor; SIM-027's two lifecycle reason enums
+/// (\c ActionInterruptReason / \c ActionFailureReason — the closed keys on
+/// \c ActionInterrupted / \c ActionFailed) live here too: the vocabulary
+/// home keeps the event catalog's include graph one-way.
 ///
 /// \par Determinism
 /// Every table is \c inline constexpr, the registry is an ordered map with
@@ -722,6 +725,65 @@ static_assert(std::size(kActionPreconditions) == kActionKindCount,
 
 static_assert(std::size(kActionEffects) == kActionKindCount,
               "every ActionKind must have exactly one effect set");
+
+// ---------------------------------------------------------------------------
+// Lifecycle reason codes (SIM-027)
+// ---------------------------------------------------------------------------
+
+/// \brief Why an in-flight action's pursuit ended before completion
+/// (SIM-027).
+///
+/// The closed key on \c ActionInterrupted — the reason rides the event and
+/// is stored nowhere else (the \c ObjectiveAbandonReason / plan-reason
+/// channel rule). Appended to only. The values name *who ended the
+/// pursuit*, not how the action physically stopped: a delegated action's
+/// movement keeps running after an interruption (the executor never
+/// cancels movement it does not provably own — the ownership-token recipe
+/// is SIM-027 proposal §3.8's flagged alternative).
+enum class ActionInterruptReason {
+  kExplicit,      ///< A caller stopped it through \c interruptAction (the
+                  ///< executor's one caller-facing control; the
+                  ///< `ActionInterruptionPolicy` was honoured first).
+  kPlanInterrupted, ///< The plan was interrupted while the action ran and
+                  ///< the action is interruptible (uninterruptible actions
+                  ///< run to completion — SIM-024 D6).
+  kPlanReplaced,  ///< The plan the step belonged to was replaced (a
+                  ///< `PlanReplanned` was observed); the pursuit this
+                  ///< action served is gone.
+  kCancelled,     ///< The action's movement was taken over externally (a
+                  ///< newer `startMovement` superseded it — today still the
+                  ///< order channel's). The plan is **not** at fault; the
+                  ///< superseding caller composes the plan-level response.
+  kObjectiveEnded, ///< The objective ended (or the owner died) while the
+                  ///< action ran: the holding is invisible, the record
+                  ///< clears through the reasoned path — no silent sweep.
+};
+
+/// \brief Why an action could not run or did not succeed (SIM-027).
+///
+/// The closed key on \c ActionFailed — the failure signal that bridges to
+/// \c PlanFailureReason::kExecutionFailed (SIM-026's \c failPlan input;
+/// the persistence differential runs there). Appended to only. Delegated
+/// movement's own sub-reason (\c MovementInterruptReason) rides the
+/// movement event, published before this one — diagnostics read both, no
+/// string parsing, ever.
+enum class ActionFailureReason {
+  kPreconditionFailed, ///< A declared precondition did not hold against
+                       ///< **authoritative** state at start (or the step's
+                       ///< action/door could not be resolved — fail-closed).
+  kNoRoute,            ///< A delegated kind's route query found no route
+                       ///< under the live door state (including an endpoint
+                       ///< that no longer resolves).
+  kDoorTransitionRejected, ///< The kind's start succeeded but its
+                       ///< completion-time validated transition was
+                       ///< rejected (the broken-door edge: the precondition
+                       ///< held at start — a broken door is passable — but
+                       ///< `Environment`'s `kOpen → kClosed` close
+                       ///< transition refuses it).
+  kMovementInterrupted, ///< The action's delegated movement ended in
+                       ///< give-up (`kNoRoute`/`kPathInvalid`): the step's
+                       ///< goal is unreachable and the sequence broke.
+};
 
 // ---------------------------------------------------------------------------
 // Interruption policy and estimates (proposals D5, D6)
