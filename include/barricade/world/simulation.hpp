@@ -41,7 +41,16 @@
 /// 5. \c updateKnowledge (SIM-014) — fully-stale belief entries are
 ///    pruned. Runs after installation, so a just-installed (fresh) entry
 ///    is never pruned in the turn it arrived.
-/// 6. \c generatePersonalObjectives (SIM-020) — the first producer: every
+/// 6. \c updateFear (SIM-033) — the recovery tick: every live character's
+///    fear decays one turn's recovery (the pure rule modulated by bravery
+///    and emotional stability), routed through the psychology module's
+///    single write path. It reads and writes the processed agent's own
+///    state only, in ascending token order — the fairness argument extends
+///    unchanged — and runs after the belief prune so psychology is
+///    refreshed on the turn's finalised facts, current before every
+///    consumer later in the turn (generation reads none of it today; the
+///    decision loop reads the fear fraction at selection).
+/// 7. \c generatePersonalObjectives (SIM-020) — the first producer: every
 ///    live character proposes, dedups and commits (or pools) its
 ///    self-generated objectives. Fairness follows the same rules — each
 ///    agent's generation reads its own state, own fresh beliefs and own
@@ -50,7 +59,7 @@
 ///    no agent's generation can observe or influence another's. It runs
 ///    after the belief prune and after \c resolveObservations, so it acts
 ///    on **this turn's** resolution (the one-turn belief lag is gone).
-/// 7. \c runDecisionLoop (SIM-028) — the integration: every live
+/// 8. \c runDecisionLoop (SIM-028) — the integration: every live
 ///    character's unit of work (selection + reconciliation), ascending
 ///    token order. It runs last in phase 4 so it reads the turn's
 ///    **finalized** facts (positions, door states and movement outcomes
@@ -124,7 +133,7 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all seven
+/// Nothing new is introduced: the canonical order is fixed, all eight
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield

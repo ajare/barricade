@@ -138,6 +138,13 @@ change mid-simulation, and no API exposes it for mutation.
   beside `CharacterState` in the runtime-state family and never part of
   `CharacterDefinition` (see
   [physical-condition.md](physical-condition.md)).
+- **SIM-033 (psychology)** adds *current* emotional state as runtime state
+  in the same family. **Discharged**: SIM-033 shipped the validate-once
+  `PsychologyState` component (fear, 0–100), attached at spawn beside
+  `PhysicalCondition` and never part of `CharacterDefinition` — the
+  modulating fractions are read from the definition's attributes and
+  personality, never copied in (see
+  [psychology.md](psychology.md)).
 
 ## Determinism
 

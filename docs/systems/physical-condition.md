@@ -19,7 +19,8 @@ able to; one who has been hurt enough stops being able to walk.
 Condition is distinct from its neighbours by construction:
 **attributes** ([attributes.md](attributes.md)) say what an agent *can do*
 well; **personality** ([personality.md](personality.md)) says how it *tends
-to behave*; **psychology** (SIM-033) says how it currently *feels*.
+to behave*; **psychology** ([psychology.md](psychology.md), SIM-033) says
+how it currently *feels*.
 Condition says what the body *currently permits* — and the layers never
 derive from one another. The rule's signature takes the condition value
 **alone** — no attributes, no personality, no world: independence from

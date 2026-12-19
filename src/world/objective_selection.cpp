@@ -11,6 +11,7 @@
 
 #include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/objective_candidates.hpp"
+#include "barricade/world/psychology.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <algorithm>
@@ -355,7 +356,14 @@ SelectionDiagnostics runDecisionSelectionTraced(
 
   const CollectionResult collected =
       collectObjectiveCandidatesDetailed(world, agent);
-  const ObjectiveScoreSet scored = scoreObjectiveSet(collected.set, evalTerms);
+  // SIM-033's seam: the chain tier resolves the agent's fear from the
+  // world (fail-closed 0.0f where the component cannot be resolved) and
+  // supplies it as the scorer's agent context — the scorer still sees
+  // values only (SIM-022's boundary untouched). Fear 0 is the neutral
+  // context: every score is bit-identical to the pre-SIM-033 chain.
+  const EvaluationContext context{fearFraction(world, agent)};
+  const ObjectiveScoreSet scored =
+      scoreObjectiveSet(collected.set, evalTerms, context);
   const std::vector<SuppressedCandidate> suppressed =
       deriveSuppressions(collected.set);
   const SelectionDecision decision =

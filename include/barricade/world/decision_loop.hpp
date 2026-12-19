@@ -6,7 +6,7 @@
 ///
 /// \par What this is
 /// The integration ticket's public surface: two free functions. \c
-/// runDecisionLoop is the sixth canonical system (simulation.hpp's order)
+/// runDecisionLoop is the eighth canonical system (simulation.hpp's order)
 /// — the per-turn walk over live characters that runs each agent's unit of
 /// work: selection (\c runDecisionSelectionTraced — the shipped SIM-023
 /// chain plus SIM-029's record) followed by reconciliation (the matrix
@@ -109,7 +109,7 @@
 /// — every query filters dead owners — and recorded as a limitation.)
 ///
 /// \par Placement and the turn (D1, D2)
-/// The phase is sixth in phase 4 (after generation): it reads the turn's
+/// The phase is eighth in phase 4 (after generation): it reads the turn's
 /// **finalized** facts — positions, door states and movement outcomes
 /// after \c updateMovement and \c updateActions — so decisions and
 /// planning act on the most recent authoritative state, and generation's
@@ -147,7 +147,7 @@ class WorldState; ///< Free functions below take it by reference only.
 
 /// \brief Run the decision phase: selection + reconciliation, per agent.
 ///
-/// The sixth canonical system (simulation.hpp). Walks the live characters
+/// The eighth canonical system (simulation.hpp). Walks the live characters
 /// in ascending token order and runs each agent's unit of work: \c
 /// runDecisionSelectionTraced (the shipped selection chain, default terms,
 /// plus SIM-029's record — appended to the agent's diagnostics ring)

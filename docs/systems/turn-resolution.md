@@ -20,7 +20,7 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the seven installed
+Phase 4 of the step lifecycle (the system update) runs the eight installed
 systems in the canonical order:
 
 | Phase | What runs | Fairness role |
@@ -28,7 +28,7 @@ systems in the canonical order:
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
 | 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed intention is selected and planned by *this* turn's decision loop |
-| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
+| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `updateFear` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
 | 5. Event resolution | `EventBus::resolve()` — the action executor's stamps and the decision loop's discards deliver here | the turn's remaining events resolve after every phase-4 system |
 
 Two timeline properties:
@@ -49,7 +49,7 @@ Two timeline properties:
 
 The ticket requires that one character's update order grant no other
 character unfair access to newly generated information. The guarantee is
-structural, in seven points:
+structural, in eight points:
 
 1. **Movement completes before any observation is sampled.** Every
    position write, door crossing and arrival of the turn is final before
@@ -94,6 +94,14 @@ structural, in seven points:
    extends unchanged. Agents walk in ascending token order (the SIM-012
    rule, explicit sort) and every agent's plan sees the same physical
    snapshot.
+8. **Psychological recovery is self-contained per agent.** `updateFear`
+   (SIM-033) runs after knowledge and before generation, reading only the
+   processed agent's own psychology state and its own authored layers — no
+   cross-agent reads, and it writes nothing perception samples (fear is
+   decision-side state, read back only by the *same* agent's evaluation).
+   Recovery is unconditional and constant per turn, so the order agents
+   recover in is unobservable to any other agent within a turn: the
+   ascending-token walk is a determinism rule, not a fairness lever.
 
 Candidates considered and dismissed: an earlier-processed observer sees
 more (no — point 2); an observer sees a mover's stale position (no —
@@ -103,7 +111,8 @@ re-plans change others' routes (no — re-plans are per-character,
 triggered only by that character's own leg/crossing infeasibility);
 execution biases perception (no — it publishes no observations, point 6);
 the decision loop biases perception (no — it writes decision state only,
-point 7).
+point 7); fear recovery leaks an advantage to an earlier-processed agent
+(no — self-contained per agent, point 8).
 
 ## Orders across turns
 

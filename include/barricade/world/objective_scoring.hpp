@@ -36,7 +36,11 @@
 ///   indexed by \c ObjectiveType (the policy key \c objectives.md already
 ///   bills for scoring weights). M2 has no attributes, no threat facts and
 ///   no plans, so these are authored expectations — replaceable when
-///   SIM-030/031/040/041 land — not measurements.
+///   SIM-030/031/040/041 land — not measurements. SIM-033 amendment: the
+///   **risk** raw is damped by the agent context's fear fraction (the
+///   \c EvaluationContext input below) before it enters the arithmetic —
+///   a frightened agent weighs risk-attractive goals lower; fear 0 leaves
+///   every score bit-identical (multiply-by-1.0f is exact).
 /// - commitment — standing, not duration: held-primary > held-secondary >
 ///   unheld, from the terms table. A scoring-side bias; SIM-023's
 ///   hysteresis (switching policy) is a separate, selector-side mechanism.
@@ -62,12 +66,17 @@
 /// No scoring function takes a \c WorldState, a \c CharacterId, a clock or
 /// any world-layer handle: the include list cannot even name them. The
 /// decision context **is** the evaluation set plus the caller-supplied
-/// terms (SIM-021 §5.1: the set is *"self-contained (no re-querying
-/// needed to score)"*), and AC4 (*"the evaluator does not inspect
-/// information outside the decision context"*) is structural — there is
-/// no convention to uphold, only a signature to violate. The set's
-/// filters are not re-litigated either: collection already applied
-/// eligibility, validity and premise; scoring trusts its input.
+/// terms and the caller-supplied \c EvaluationContext (SIM-021 §5.1: the
+/// set is *"self-contained (no re-querying needed to score)"*), and AC4
+/// (*"the evaluator does not inspect information outside the decision
+/// context"*) is structural — there is no convention to uphold, only a
+/// signature to violate. The set's filters are not re-litigated either:
+/// collection already applied eligibility, validity and premise; scoring
+/// trusts its input. The context (SIM-033's seam) is agent state the
+/// **caller** resolved from the world before calling — the chain tier
+/// reads it, the scorer still sees values only — and it is neutral by
+/// default: an unmentioned context is fear 0, which reproduces the
+/// pre-SIM-033 scores bit-identically.
 /// Consequences recorded, not overlooked: elapsed-time factors would need
 /// a clock the set deliberately does not carry; distance-based effort
 /// would need the agent's position; knowledge reads belong to collection.
@@ -394,6 +403,67 @@ constexpr float kUnitClamp(float value) noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// The agent context — SIM-033's seam
+// ---------------------------------------------------------------------------
+
+/// \brief The agent-state half of the decision context: what the agent
+///   brings to the evaluation, beside the terms' model half.
+///
+/// One field today — \c fearFraction, the agent's fear as a [0, 1] value
+/// (SIM-033's \c fearFraction resolver, fail-closed 0.0f where the
+/// component cannot be resolved). The default is **neutral** (fear 0):
+/// every score computed without a context equals its pre-SIM-033 value
+/// bit-identically, because the damping below multiplies by
+/// \c (1 − 0 × damping) = 1.0f exactly.
+///
+/// Plain data — trivially copyable, aggregate, the \c EvaluationTerms
+/// discipline. Later tickets extend it additively with neutral defaults
+/// (SIM-037's personality/relationship/condition fields; SIM-036's
+/// attribute fields): each field's absence is the neutral behaviour, so
+/// adding one never changes a score computed without it. The context is a
+/// **value the caller supplies** — the world-side resolution happens at
+/// the chain tier (SIM-029's traced chain reads \c fearFraction from the
+/// world), and the scorer's purity is untouched (no world, no agent, no
+/// clock in any signature).
+///
+/// Why fear rides risk and is not a seventh factor: fear is per-agent,
+/// so its raw would be constant across one evaluation set — a constant
+/// shift leaves every pairwise difference, and therefore the winner and
+/// the margin comparison, unchanged (decision-inert). Damping the risk
+/// raw instead moves candidates **relatively** (a high-risk type damps
+/// harder in absolute terms than a low-risk one), which is exactly the
+/// ticket's "input to decision evaluation rather than directly forcing an
+/// action" (SIM-033 proposal §3.5; Q2 records the risk-semantics
+/// assumption).
+struct EvaluationContext {
+  float fearFraction = 0.0f; ///< The agent's fear in [0, 1]; normalised at
+                             ///< the arithmetic site (\c kUnitClamp —
+                             ///< non-finite fails closed to 0, i.e. no
+                             ///< modulation). Default-initialised neutral:
+                             ///< an unmentioned context is fear 0.
+};
+
+static_assert(std::is_trivially_copyable_v<EvaluationContext>,
+              "EvaluationContext must be a plain value: the context is data "
+              "the caller supplies and scorers copy by value");
+
+static_assert(std::is_aggregate_v<EvaluationContext>,
+              "EvaluationContext must be a pure aggregate: every field is "
+              "data, supplied by the caller — no constructor, no behaviour");
+
+/// \brief How strongly fear damps the risk factor's raw.
+///
+/// **Gameplay placeholder** (SIM-033 Q4, flagged): the risk raw is scaled
+/// by \c (1 − fearFraction × this), so at full fear the risk factor
+/// contributes a quarter of its unmodulated raw; at fear 0 the factor is
+/// unchanged bit-exactly. One number, isolated here, editable in one place
+/// (the SIM-032 Q3 precedent). The damping assumes the shipped
+/// positive-contribution arithmetic reads risk as attraction/appetite
+/// (SIM-033 Q2: if review rules repulsion semantics, this single site
+/// flips).
+inline constexpr float kFearRiskDamping = 0.75f;
+
+// ---------------------------------------------------------------------------
 // The score and the breakdown
 // ---------------------------------------------------------------------------
 
@@ -404,10 +474,12 @@ constexpr float kUnitClamp(float value) noexcept {
 /// factor's normalised input in [0, 1] (after \c kUnitClamp); \c weight
 /// is the terms' weight for the factor; \c weighted is \c raw × \c weight
 /// — a single IEEE-754 multiply, no fused or reassociated forms. The
-/// pre-normalisation value (an unclamped priority, a NaN seed) is
-/// recoverable from the candidate plus the terms — the scorer is a pure
-/// function of both — so the breakdown loses nothing the caller cannot
-/// recompute.
+/// pre-normalisation value (an unclamped priority, a NaN seed, an
+/// un-damped risk raw) is recoverable from the candidate, the terms and
+/// the context — the scorer is a pure function of all three — so the
+/// breakdown loses nothing the caller cannot recompute. SIM-033: the kRisk
+/// row's \c raw is the **damped** value (what entered the arithmetic); the
+/// un-damped prior stays recoverable from the terms plus the context.
 struct FactorTerm {
   float raw;      ///< The normalised input, [0, 1].
   float weight;   ///< The factor's weight from the terms.
@@ -497,14 +569,17 @@ static_assert(std::is_aggregate_v<ObjectiveScoreSet>,
 /// validity, status or liveness check exists to perform.
 ///
 /// Pure and \c noexcept: no world, no clock, no allocation, no throwing.
-/// Same entry + same terms → bit-identical score (§3.8's determinism
-/// facts: enum-order summation, single multiplies).
+/// Same entry + same terms + same context → bit-identical score (§3.8's
+/// determinism facts: enum-order summation, single multiplies).
 ///
 /// \param entry the held candidate (an \c ObjectiveCandidateSet entry, or
 ///   any value-constructed equivalent — scoring reads no world state)
 /// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
+/// \param context the agent-state inputs (default: neutral — fear 0,
+///   bit-identical to the pre-SIM-033 score; SIM-033)
 UtilityScore scoreObjective(const ObjectiveEntry &entry,
-                            const EvaluationTerms &terms = kDefaultEvaluationTerms) noexcept;
+                            const EvaluationTerms &terms = kDefaultEvaluationTerms,
+                            const EvaluationContext &context = {}) noexcept;
 
 /// \brief Score one generated candidate.
 ///
@@ -522,8 +597,10 @@ UtilityScore scoreObjective(const ObjectiveEntry &entry,
 /// \param candidate the generated candidate (an \c
 ///   ObjectiveCandidateSet entry, or any value-constructed equivalent)
 /// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
+/// \param context the agent-state inputs (default: neutral — SIM-033)
 UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
-                            const EvaluationTerms &terms = kDefaultEvaluationTerms) noexcept;
+                            const EvaluationTerms &terms = kDefaultEvaluationTerms,
+                            const EvaluationContext &context = {}) noexcept;
 
 /// \brief Score a whole evaluation set — the mirror.
 ///
@@ -539,7 +616,10 @@ UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
 ///
 /// \param set the evaluation set (SIM-021's output) — read-only
 /// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
+/// \param context the agent-state inputs (default: neutral — SIM-033; the
+///   traced selection chain resolves the agent's fear into it)
 ObjectiveScoreSet scoreObjectiveSet(const ObjectiveCandidateSet &set,
-                                    const EvaluationTerms &terms = kDefaultEvaluationTerms);
+                                    const EvaluationTerms &terms = kDefaultEvaluationTerms,
+                                    const EvaluationContext &context = {});
 
 } // namespace barricade

@@ -102,6 +102,11 @@ phase, enqueued, and resolved by type into belief by `resolveObservations`
 perception — then discarded. An agent that is not listening at resolution
 time loses the observation forever — the bus is a notification channel, not
 a store. The placeholder `ThreatDetected` stays untouched for SIM-039+.
+The fear accumulation channel (SIM-033,
+[psychology.md](psychology.md)) ships as the documented producer surface —
+perception does not yet feed it: threat classification is SIM-039/040's,
+and the first-consumer rule says the wiring lands with its first real
+producer.
 
 ## Determinism
 

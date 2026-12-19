@@ -105,6 +105,26 @@ exhausted. Raised by physical actions; high fatigue makes physical actions
 infeasible.
 _Avoid_: energy, stamina
 
+### Psychology
+
+**Psychology**:
+An agent's *current* emotional state — fear today (SIM-033). Runtime
+state: attached at spawn beside `CharacterState`, changed only through
+controlled operations; never authored data, never part of the character
+definition. Psychology says how the agent currently *feels*; attributes say
+what it *can* do, personality says how it *tends to* behave, and physical
+condition says what the body *currently permits*.
+_Avoid_: mood, emotion, mental state
+
+**Fear**:
+The emotional axis of psychology (SIM-033): 0–100, 0 calm, 100 maximally
+afraid. Accumulated from perceived danger through the accumulation channel,
+modulated by the agent's authored layers (bravery damps; emotional stability
+is signed), decayed unconditionally each turn by the recovery rule, and
+entering decisions through the evaluation context (damping risk-attractive
+goals).
+_Avoid_: panic, terror, fright
+
 ### Movement
 
 **Movement**:
@@ -196,7 +216,7 @@ _Avoid_: layout, scheme, schedule, intention
 
 **Decision loop**:
 The per-turn composition that selects, plans, reconciles and completes —
-the seventh canonical system: over each live agent in ascending token
+the eighth canonical system: over each live agent in ascending token
 order, selection decides what is pursued, reconciliation reads the
 primary objective's plan state and acts per the reconciliation matrix
 (replan, wait on the record at hand, complete), and the discard handlers

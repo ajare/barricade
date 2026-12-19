@@ -142,7 +142,13 @@ payload (SIM-032) extends the catalog: `PhysicalConditionChanged` carries
 mutation path on each delta that actually moved a value (a boundary-clamped
 no-op publishes nothing), cause-agnostic: an action's exertion, an attack's
 damage (SIM-044) and a scenario author's adjustment are indistinguishable
-here ([physical-condition.md](physical-condition.md)).
+here ([physical-condition.md](physical-condition.md)). The psychology
+payload (SIM-033) extends it further: `PsychologyChanged` carries the same
+shape — published by the psychology module's mutation path on each delta
+that actually moved a value, cause-agnostic: a danger signal's accumulation,
+the recovery rule's decay and a scenario author's adjustment are
+indistinguishable here
+([psychology.md](psychology.md)).
 
 Payload ids are **data, not live tokens**: an `EntityDestroyed` payload's
 id no longer resolves in the registry. Handlers treat every field as a

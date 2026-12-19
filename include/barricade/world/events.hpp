@@ -46,6 +46,7 @@
 #include "barricade/world/perception.hpp"
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/plan.hpp"
+#include "barricade/world/psychology.hpp"
 
 #include <variant>
 
@@ -365,6 +366,23 @@ struct PhysicalConditionChanged {
   ConditionValue after;        ///< The value post-delta.
 };
 
+/// \brief An agent's psychology moved (SIM-033).
+///
+/// Published by \c applyPsychologyDelta — the only write path — only when
+/// the value actually moved (a clamped no-op publishes nothing: the
+/// event's name is a promise that something changed). The payload is
+/// cause-agnostic: recovery (\c updateFear), an accumulation
+/// (\c accumulateFear), a scenario author's adjustment and (SIM-034/044)
+/// group influence or attack damage are indistinguishable here — the
+/// producer knows, and diagnostics read the stream. \c before/\c after are
+/// the in-range values straddling the change (post-clamp).
+struct PsychologyChanged {
+  EntityId agent;               ///< Whose psychology changed.
+  PsychologyDimension dimension; ///< Which axis moved.
+  PsychologyValue before;       ///< The value pre-delta.
+  PsychologyValue after;        ///< The value post-delta.
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -401,6 +419,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<PlanFailed> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<PlanReplanned> = true;
 template <> inline constexpr bool
 kIsAnyEventAlternative<PhysicalConditionChanged> = true;
+template <> inline constexpr bool kIsAnyEventAlternative<PsychologyChanged> =
+    true;
 
 /// \brief The closed union of all event types.
 ///
@@ -418,6 +438,6 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               ObjectiveSelected, PlanEngaged,
                               PlanInterrupted, PlanResumed, PlanCompleted,
                               PlanFailed, PlanReplanned,
-                              PhysicalConditionChanged>;
+                              PhysicalConditionChanged, PsychologyChanged>;
 
 } // namespace barricade

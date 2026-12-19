@@ -1191,4 +1191,130 @@ TEST_CASE("scoring: a collected set scores end to end — and publishes "
   REQUIRE(countEntries(fx.recorder()) == 0u);
 }
 
+// ---------------------------------------------------------------------------
+// SIM-033's seam — the EvaluationContext input: neutral bit-identity,
+// the risk damping arithmetic, and the structural independence of the
+// other five factors.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("scoring: SIM-033's seam — the neutral context is "
+          "bit-identical to no context at all",
+          "[scoring]") {
+  // The compatibility guarantee as a test: every score computed with an
+  // explicit neutral context equals its default (and therefore its
+  // pre-SIM-033) value bit-for-bit — the damping multiplies by
+  // (1 − 0 × damping) = 1.0f exactly.
+  const EvaluationContext neutral{};
+  REQUIRE(bitsEqual(neutral.fearFraction, 0.0f));
+
+  const ObjectiveEntry held = heldOf(ObjectiveType::kInvestigate, 0.5f,
+                                     ObjectiveSlot::kPrimary);
+  REQUIRE(scoreEqual(scoreObjective(held),
+                     scoreObjective(held, kDefaultEvaluationTerms, neutral)));
+  REQUIRE(scoreEqual(scoreObjective(held, kDefaultEvaluationTerms),
+                     scoreObjective(held, kDefaultEvaluationTerms, neutral)));
+
+  const ObjectiveCandidate generated =
+      genOf(ObjectiveType::kFollow, 0.5f);
+  REQUIRE(scoreEqual(scoreObjective(generated),
+                     scoreObjective(generated, kDefaultEvaluationTerms,
+                                    neutral)));
+
+  // The set level carries the same fact (the mirror passes the context
+  // through to every entry).
+  ObjectiveCandidateSet set;
+  set.held.push_back(held);
+  set.generated.push_back(generated);
+  REQUIRE(scoreEqual(scoreObjectiveSet(set).held[0],
+                     scoreObjectiveSet(set, kDefaultEvaluationTerms, neutral)
+                         .held[0]));
+  REQUIRE(scoreEqual(scoreObjectiveSet(set).generated[0],
+                     scoreObjectiveSet(set, kDefaultEvaluationTerms, neutral)
+                         .generated[0]));
+}
+
+TEST_CASE("scoring: SIM-033's seam — fear damps the risk factor by the "
+          "exact arithmetic; non-finite fractions fail closed",
+          "[scoring]") {
+  const std::size_t riskF = factorIndex(UtilityFactor::kRisk);
+  // kInvestigate's authored risk prior is 0.6 (the default table).
+  const ObjectiveEntry entry = heldOf(ObjectiveType::kInvestigate, 0.5f,
+                                      ObjectiveSlot::kPrimary);
+
+  // Full fear: 0.6 × (1 − 1.0 × 0.75) = 0.15 — exact, because 0.25 is a
+  // power of two (the multiply rounds nothing).
+  const UtilityScore full = scoreObjective(
+      entry, kDefaultEvaluationTerms, EvaluationContext{1.0f});
+  REQUIRE(bitsEqual(full.factors[riskF].raw, 0.15f));
+
+  // Half fear: the same arithmetic as the scorer's site (the plumbing
+  // pin — the context reaches the damping site and scales the clamped
+  // prior by exactly one multiply).
+  const UtilityScore half = scoreObjective(
+      entry, kDefaultEvaluationTerms, EvaluationContext{0.5f});
+  REQUIRE(bitsEqual(
+      half.factors[riskF].raw,
+      kUnitClamp(kUnitClamp(0.6f) * (1.0f - 0.5f * kFearRiskDamping))));
+  // And the damping is monotone: full fear damps at least as hard as half.
+  REQUIRE(half.factors[riskF].raw >= full.factors[riskF].raw);
+
+  // Out-of-range finite fractions clamp (the normaliser's semantics: a
+  // fear of 2.0 reads as 1.0 — "maximally afraid" survives).
+  const UtilityScore over = scoreObjective(
+      entry, kDefaultEvaluationTerms, EvaluationContext{2.0f});
+  REQUIRE(bitsEqual(over.factors[riskF].raw, 0.15f));
+  const UtilityScore under = scoreObjective(
+      entry, kDefaultEvaluationTerms, EvaluationContext{-1.0f});
+  REQUIRE(bitsEqual(under.factors[riskF].raw, 0.6f));
+
+  // Non-finite fractions fail closed: no modulation (the fraction
+  // normalises to 0, the factor is the identity) — never a poisoned raw,
+  // never a NaN total.
+  const float nonFinite[] = {std::numeric_limits<float>::quiet_NaN(),
+                             std::numeric_limits<float>::infinity(),
+                             -std::numeric_limits<float>::infinity()};
+  for (const float value : nonFinite) {
+    const UtilityScore score =
+        scoreObjective(entry, kDefaultEvaluationTerms,
+                       EvaluationContext{value});
+    REQUIRE(bitsEqual(score.factors[riskF].raw, 0.6f));
+    REQUIRE(std::isfinite(score.total));
+  }
+}
+
+TEST_CASE("scoring: SIM-033's seam — the context touches risk only; the "
+          "other five factors are invariant at any fear level",
+          "[scoring]") {
+  // The structural independence pin: varying the context moves the kRisk
+  // raw (monotonically down) and leaves every other factor's raw, weight
+  // and contribution bit-identical — the damping is one site, nothing
+  // else reads the context.
+  const ObjectiveEntry entry = heldOf(ObjectiveType::kInvestigate, 0.5f,
+                                      ObjectiveSlot::kPrimary);
+  const UtilityScore calm =
+      scoreObjective(entry, kDefaultEvaluationTerms, EvaluationContext{0.0f});
+  const UtilityScore afraid =
+      scoreObjective(entry, kDefaultEvaluationTerms, EvaluationContext{0.75f});
+
+  const std::size_t riskF = factorIndex(UtilityFactor::kRisk);
+  for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+    if (f == riskF) {
+      continue;
+    }
+    REQUIRE(bitsEqual(calm.factors[f].raw, afraid.factors[f].raw));
+    REQUIRE(bitsEqual(calm.factors[f].weight, afraid.factors[f].weight));
+    REQUIRE(bitsEqual(calm.factors[f].weighted, afraid.factors[f].weighted));
+  }
+  // Risk moves, and only down.
+  REQUIRE(afraid.factors[riskF].raw < calm.factors[riskF].raw);
+
+  // The explainability arithmetic survives the damping: Σ contributions
+  // == total, bit-exactly (the damped raw is what entered).
+  float sum = 0.0f;
+  for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+    sum += afraid.factors[f].weighted;
+  }
+  REQUIRE(bitsEqual(sum, afraid.total));
+}
+
 } // namespace

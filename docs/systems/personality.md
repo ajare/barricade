@@ -25,10 +25,12 @@ Personality says how it *tends to behave* — and the layers never derive
 from one another.
 
 The module (`personality.hpp`) is pure data — no `WorldState`, no entt, no
-behaviour — so it is reusable by future agent kinds and by tooling. Nothing
-in the simulation reads personality yet: SIM-033/035 read it as an input to
-fear and relationships, SIM-036/037 are the decision-side consumers. This
-ticket ships the data, the access path and the one scale rule.
+behaviour — so it is reusable by future agent kinds and by tooling. SIM-033
+is the first consumer: emotional stability modulates the fear channel
+(signed — it damps accumulation when positive, amplifies it when negative,
+and speeds recovery), read as a fraction through `tendencyFraction`,
+fail-closed. SIM-035/036/037 are the remaining consumers. This ticket ships
+the data, the access path and the one scale rule.
 
 ## The four traits: a closed vocabulary
 
@@ -41,12 +43,12 @@ change — the validation loop and the test battery iterate the array sized
 by `kPersonalityTraitCount` (values in `kAllPersonalityTraits` order), so
 coverage follows automatically.
 
-| Trait | Read by (intent — wiring is SIM-033/035/036/037's) |
+| Trait | Read by (intent — SIM-033 shipped; SIM-035/036/037 pending) |
 |---|---|
 | `kRiskPreference` | SIM-036/037: risk evaluation — pull toward uncertain outcomes (a choice tendency) |
 | `kSociability` | SIM-035: relationships — pull toward company and cooperation |
 | `kCaution` | SIM-036/037: risk evaluation — harm-averse conduct (an execution tendency); the "without becoming reckless" counterweight |
-| `kEmotionalStability` | SIM-033: fear accumulation and recovery — composure under emotional load |
+| `kEmotionalStability` | SIM-033 (shipped): fear accumulation (signed) and recovery — composure under emotional load |
 
 There is deliberately **no trait-level Id domain**: traits are not issued
 and not looked up individually — they are addressed by kind within a

@@ -68,6 +68,7 @@ add_library(barricade_core STATIC
   src/world/physical_condition.cpp
   src/world/plan_manager.cpp
   src/world/predicate_eval.cpp
+  src/world/psychology.cpp
   src/world/room.cpp
   src/world/simulation.cpp
   src/world/world_state.cpp

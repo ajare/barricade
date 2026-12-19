@@ -35,10 +35,26 @@ PerTypeTerms perTypeTermsFor(ObjectiveType type,
 /// where its own numbers live — the committed priority, the definition's
 /// seed, the slot's standing), so the two overloads stay thin and the
 /// per-factor behaviour is identical across origins by construction.
+///
+/// SIM-033: the \c context's fear fraction damps the **risk** raw at the
+/// one arithmetic site below — \c (1 − fear × damping) scales it, so fear
+/// 0 is the identity (multiply-by-1.0f is exact: every pre-SIM-033 score
+/// is bit-identical under the neutral context) and a frightened agent
+/// weighs risk-attractive goals lower relative to safe ones. No other
+/// factor reads the context.
 UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
                               float commitment,
-                              const EvaluationTerms &terms) noexcept {
+                              const EvaluationTerms &terms,
+                              const EvaluationContext &context) noexcept {
   const PerTypeTerms row = perTypeTermsFor(type, terms);
+  // The risk damping (SIM-033 §3.5): the fraction passes through the
+  // existing fail-closed normaliser first (non-finite → 0 → no
+  // modulation), then scales the clamped prior. At fear 0 the factor is
+  // (1 − 0) = 1.0 exactly and the double clamp is idempotent — bit-
+  // identical to the un-damped value.
+  const float fear = kUnitClamp(context.fearFraction);
+  const float risk =
+      kUnitClamp(kUnitClamp(row.risk) * (1.0f - fear * kFearRiskDamping));
   // Deduced-size array + size assert (the kGenerationRules precedent,
   // applied locally): a new factor whose raw entry is forgotten here would
   // otherwise value-initialise to 0.0f — silently invisible, the same
@@ -49,7 +65,7 @@ UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
       kUnitClamp(priority),     // kPriority
       kUnitClamp(urgency),      // kUrgency
       kUnitClamp(row.benefit),  // kExpectedBenefit
-      kUnitClamp(row.risk),     // kRisk
+      risk,                     // kRisk (damped by fear, above)
       kUnitClamp(row.effort),   // kTimeEffort
       kUnitClamp(commitment)};  // kCommitment
   static_assert(std::size(raws) == kUtilityFactorCount,
@@ -81,7 +97,8 @@ UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
 } // namespace
 
 UtilityScore scoreObjective(const ObjectiveEntry &entry,
-                            const EvaluationTerms &terms) noexcept {
+                            const EvaluationTerms &terms,
+                            const EvaluationContext &context) noexcept {
   // The commitment factor is standing, not duration: the slot is the
   // input (proposal §3.2). Anything but the primary slot reads the
   // secondary value — the enum has two values and no sentinel, and a
@@ -91,32 +108,36 @@ UtilityScore scoreObjective(const ObjectiveEntry &entry,
                                             : terms.commitmentSecondary;
   return scoreFromFactors(entry.instance.definition.type, entry.priority,
                           entry.instance.definition.urgencyDefault, commitment,
-                          terms);
+                          terms, context);
 }
 
 UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
-                            const EvaluationTerms &terms) noexcept {
+                            const EvaluationTerms &terms,
+                            const EvaluationContext &context) noexcept {
   // The generated half: the rule-table priority, the definition's seed,
   // and the unheld commitment value — no slot to read (SIM-021 D6: the
   // origin is carried by the type, and so it is here).
   return scoreFromFactors(candidate.definition.type, candidate.priority,
                           candidate.definition.urgencyDefault,
-                          terms.commitmentUnheld, terms);
+                          terms.commitmentUnheld, terms, context);
 }
 
 ObjectiveScoreSet scoreObjectiveSet(const ObjectiveCandidateSet &set,
-                                    const EvaluationTerms &terms) {
+                                    const EvaluationTerms &terms,
+                                    const EvaluationContext &context) {
   // The mirror: index-aligned with the input, set order preserved
   // verbatim, no sorting and no comparison across entries (proposal
-  // D3 — ordering for selection is SIM-023's call).
+  // D3 — ordering for selection is SIM-023's call). SIM-033: the
+  // caller-supplied context (the traced chain resolves the agent's fear
+  // into it) passes through to every candidate's scoring.
   ObjectiveScoreSet scored;
   scored.held.reserve(set.held.size());
   scored.generated.reserve(set.generated.size());
   for (const ObjectiveEntry &entry : set.held) {
-    scored.held.push_back(scoreObjective(entry, terms));
+    scored.held.push_back(scoreObjective(entry, terms, context));
   }
   for (const ObjectiveCandidate &candidate : set.generated) {
-    scored.generated.push_back(scoreObjective(candidate, terms));
+    scored.generated.push_back(scoreObjective(candidate, terms, context));
   }
   return scored;
 }

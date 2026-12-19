@@ -12,6 +12,7 @@
 #include "barricade/world/movement.hpp"
 #include "barricade/world/objective_generation.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/psychology.hpp"
 #include "barricade/world/scheduler.hpp"
 
 namespace barricade {
@@ -56,7 +57,16 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    it runs after it so a just-installed (fresh) entry is never pruned
   //    in the same turn it arrived.
   scheduler.addSystem(updateKnowledge);
-  // 6. Generation sixth (SIM-020): the first producer — self-generated
+  // 6. Fear recovery sixth (SIM-033): the psychology module's system —
+  //    every live character's fear decays one turn's recovery (modulated
+  //    by bravery and emotional stability), routed through the module's
+  //    single write path. Own-state-only reads and writes, ascending
+  //    token order: the fairness argument extends unchanged. It runs
+  //    after the belief prune so psychology is refreshed on the turn's
+  //    finalised facts, current before every consumer later in the turn
+  //    (the decision loop reads the fear fraction at selection).
+  scheduler.addSystem(updateFear);
+  // 7. Generation seventh (SIM-020): the first producer — self-generated
   //    objectives. Reads each agent's own state, own fresh beliefs and own
   //    holdings only; writes only to the generating agent's set and the
   //    world's candidate pool; ascending token order. Runs after the belief
@@ -68,7 +78,7 @@ void installSimulationSystems(Scheduler &scheduler) {
   // two, so the registration names the world-wide form explicitly.
   scheduler.addSystem(
       [](WorldState &world) { generatePersonalObjectives(world); });
-  // 7. Decision loop seventh (SIM-028): the integration — the per-agent unit
+  // 8. Decision loop eighth (SIM-028): the integration — the per-agent unit
   //    of work (selection + reconciliation) that connects the whole M2
   //    decision pipeline. It runs last in phase 4 so it reads the turn's
   //    finalized facts (positions, door states and movement outcomes after

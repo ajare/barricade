@@ -61,7 +61,7 @@ records the collection layer's own verdicts rather than redefining them.
 Within one canonical turn ([turn-resolution.md](turn-resolution.md)):
 
 - **Phase 4** — the decision loop's per-agent work (the loop is the
-  seventh canonical system) appends, in ascending-agent order: the `kHold`
+  eighth canonical system) appends, in ascending-agent order: the `kHold`
   record (when the hold check skips the agent), otherwise the
   `kSelection` record (the traced chain below) and the
   `kPlanReconciliation` row.

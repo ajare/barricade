@@ -186,7 +186,7 @@ bool hasCompleted(const EventRecorder &recorder, CharacterId id, RoomId room) {
 /// installation: installKnowledge, installActionExecutor and
 /// installDecisionLoop (the world-level bus subscriptions, once per world,
 /// before first resolve) and installSimulationSystems (the canonical order
-/// — D1/D2, now seven systems). No system is hand-registered by tests using
+/// — D1/D2, now eight systems). No system is hand-registered by tests using
 /// this fixture.
 struct CanonicalTwoRooms {
   SimHarness harness;

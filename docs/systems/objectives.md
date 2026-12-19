@@ -690,7 +690,8 @@ The ticket names six factors; each produces one normalised raw in [0, 1]
 per candidate. The honest constraint shaping every choice: M2 had no
 attributes (`CharacterProperties` stayed empty until SIM-030), no threat
 facts (knowledge is `kPosition`/`kRoom` only), no actions or plans — and
-the decision context is the set alone. So the world-dynamic versions of
+the decision context is the set alone (SIM-033 later added the
+`EvaluationContext` seam — see below). So the world-dynamic versions of
 benefit/risk/effort cannot be computed, and what ships are **type-level
 priors**: authored expectations, centralised in the terms table,
 replaceable when
@@ -715,6 +716,32 @@ include list cannot even name them. Consequences recorded: elapsed-time
 factors would need a clock the set deliberately does not carry;
 distance-based effort would need the agent's position; knowledge reads
 belong to collection, whose output scoring trusts unfiltered.
+
+### The decision-context seam (SIM-033)
+
+SIM-033 adds the decision context's first runtime input. The entry points
+gained a third parameter — an `EvaluationContext` aggregate whose only field
+today is `fearFraction` (defaulted to `{}`, so every call site above is
+untouched and every pre-SIM-033 score is bit-identical at neutral
+context). The context modulates exactly one site — the **risk factor's
+raw**:
+
+```verbatim
+riskRaw = kUnitClamp(kUnitClamp(row.risk) × (1 − fearFraction × kFearRiskDamping))
+```
+
+The semantics are the shipped ones: under the positive-contribution
+arithmetic a higher risk raw *raises* the total — risk reads as appetite
+(the M2 priors: investigate 0.6, stay 0.1), so fear damps the pull toward
+risk-attractive goals. The other five factors are invariant at any fear
+level — the damping is one arithmetic site, pinned at the test level. The
+scorer stays pure: the context is caller-supplied data, the SIM-021 §5.1
+contract verbatim — the traced selection chain
+(`runDecisionSelectionTraced`) is the only production caller that fills it,
+and it fills it from `fearFraction(world, agent)`: one contact, one read.
+A seventh "fear" factor was considered and rejected — a constant raw across
+a candidate set changes no ranking and no margin, decision-inert
+([psychology.md](psychology.md)).
 
 ### The terms: one table, the whole configuration
 
