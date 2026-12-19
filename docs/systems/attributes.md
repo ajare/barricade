@@ -44,7 +44,7 @@ follows automatically.
 | `kStrength` | SIM-036: physical action feasibility and exertion |
 | `kAgility` | SIM-036: movement and evasion |
 | `kStealth` | SIM-036: noise and visibility calculations |
-| `kLeadership` | SIM-035/050: social influence and coordination |
+| `kLeadership` | No consumer yet — social influence and coordination. SIM-035 shipped the relationship data model but reads no attributes; SIM-050 (group cohesion) and the decision-side influence (SIM-037+) are the first candidates |
 
 There is deliberately **no `AttributeId` domain**: attributes are not
 issued and not looked up individually — they are addressed by kind within a

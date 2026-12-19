@@ -259,7 +259,15 @@ struct CharacterState {
 /// (R3: always present, never detached) and the empty \c KnowledgeBase
 /// SIM-014 attaches at spawn (always present, never detached; mutated only
 /// by the knowledge system — the handlers \c installKnowledge subscribes
-/// and the \c updateKnowledge prune task) — and \c out receives the
+/// and the \c updateKnowledge prune task), the \c PhysicalCondition
+/// SIM-032 attaches at spawn (always present, never detached; moved only
+/// through the condition module's write path), the \c PsychologyState
+/// SIM-033 attaches at spawn (always present, never detached; moved only
+/// through the psychology module's write paths) and the empty
+/// \c RelationshipMap SIM-035 attaches at spawn (always present, never
+/// detached; lazily populated by \c applyRelationshipDelta, the module's
+/// single write path, and cleaned of destroyed targets by the subscriber
+/// \c installRelationships) — and \c out receives the
 /// character's id (the token's upcast to \c CharacterId is explicit — the
 /// raw values are identical).
 ///

@@ -47,6 +47,7 @@
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/plan.hpp"
 #include "barricade/world/psychology.hpp"
+#include "barricade/world/relationship.hpp"
 
 #include <variant>
 
@@ -383,6 +384,25 @@ struct PsychologyChanged {
   PsychologyValue after;        ///< The value post-delta.
 };
 
+/// \brief An agent's relationship toward another agent moved (SIM-035).
+///
+/// Published by \c applyRelationshipDelta — the only write path — only
+/// when the value actually moved (a clamped no-op publishes nothing: the
+/// event's name is a promise that something changed). The payload is
+/// cause-agnostic: a scenario author's adjustment, (SIM-044) attack-driven
+/// hostility and (SIM-049) cooperation-driven trust are indistinguishable
+/// here — the producer knows, and diagnostics read the stream. \c before/
+/// \c after are the in-range values straddling the change (post-clamp);
+/// \c holder is the agent whose map moved (the one feeling), \c target the
+/// agent the feeling is directed at.
+struct RelationshipChanged {
+  EntityId holder;              ///< Whose map moved — the agent feeling.
+  EntityId target;              ///< Toward whom the feeling is directed.
+  RelationshipDimension dimension; ///< Which axis moved.
+  RelationshipValue before;     ///< The value pre-delta.
+  RelationshipValue after;      ///< The value post-delta.
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -421,6 +441,8 @@ template <> inline constexpr bool
 kIsAnyEventAlternative<PhysicalConditionChanged> = true;
 template <> inline constexpr bool kIsAnyEventAlternative<PsychologyChanged> =
     true;
+template <> inline constexpr bool kIsAnyEventAlternative<RelationshipChanged> =
+    true;
 
 /// \brief The closed union of all event types.
 ///
@@ -438,6 +460,7 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               ObjectiveSelected, PlanEngaged,
                               PlanInterrupted, PlanResumed, PlanCompleted,
                               PlanFailed, PlanReplanned,
-                              PhysicalConditionChanged, PsychologyChanged>;
+                              PhysicalConditionChanged, PsychologyChanged,
+                              RelationshipChanged>;
 
 } // namespace barricade

@@ -127,6 +127,21 @@ characters' fear propagates between them and bravery reassures, one
 snapshot pass per turn — without any of it commanding an objective.
 _Avoid_: panic, terror, fright
 
+### Relationships
+
+**Relationship**:
+A directed social state one agent holds toward another (SIM-035): runtime
+state — a per-agent `RelationshipMap` attached at spawn, holding one
+validated `Relationship` per target agent, changed only through controlled
+operations. Directed and asymmetric by construction: A's relationship
+toward B is A's own state and can differ from B's toward A. Five
+independent dimensions — friendship, trust, loyalty, hostility and
+dependency — each 0–100, neutral ("no particular feeling toward this
+agent") until moved. Relationships are queried, never assumed: none drives
+a decision by itself; the social and cooperation systems (SIM-037/049/050)
+consume them.
+_Avoid_: affinity, reputation, bond, rapport
+
 ### Movement
 
 **Movement**:

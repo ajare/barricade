@@ -12,6 +12,7 @@
 #include "barricade/world/perception.hpp"
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/psychology.hpp"
+#include "barricade/world/relationship.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -99,6 +100,14 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   // definition at rule time, never derived or copied here.
   world.entities().enttRegistry().emplace<PsychologyState>(
       entity, PsychologyState::calm());
+  // SIM-035: the empty RelationshipMap is attached here and never
+  // detached (the same family). It is the character's *directed social
+  // state toward other agents* — runtime data, not authored definition
+  // content — and moves only through applyRelationshipDelta (the module's
+  // single write path). Entries are lazy: an absent pair is the neutral
+  // all-zero relationship. The cleanup handler (installRelationships)
+  // erases entries pointing at destroyed agents.
+  world.entities().enttRegistry().emplace<RelationshipMap>(entity);
 
   // CharacterId <- EntityId: the raw values are identical, but the
   // conversion must be explicit — only the CharacterId -> EntityId

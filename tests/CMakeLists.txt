@@ -31,6 +31,7 @@ add_executable(barricade_tests
   test_physical_condition.cpp
   test_psychology.cpp
   test_group_psychology.cpp
+  test_relationships.cpp
   test_movement.cpp
   test_navigation.cpp
   test_orders.cpp

@@ -69,11 +69,12 @@ static_assert(std::is_trivially_copyable_v<SelectionDecision>,
               "SelectionDecision must be a plain value: decisions are "
               "compared and digested by value (AC4)");
 static_assert(
-    std::variant_size_v<AnyEvent> == 28u,
-    "the event catalog grew by exactly one (PsychologyChanged, SIM-033) "
-    "on top of PhysicalConditionChanged (SIM-032), the action lifecycle "
-    "endings (SIM-027) and the plan lifecycle six (SIM-026) — the "
-    "three-place change is deliberate and counted");
+    std::variant_size_v<AnyEvent> == 29u,
+    "the event catalog grew by exactly one (RelationshipChanged, SIM-035) "
+    "on top of PsychologyChanged (SIM-033), PhysicalConditionChanged "
+    "(SIM-032), the action lifecycle endings (SIM-027) and the plan "
+    "lifecycle six (SIM-026) — the three-place change is deliberate and "
+    "counted");
 
 // ---------------------------------------------------------------------------
 // Comparison helpers (the bits-not-vibes discipline)

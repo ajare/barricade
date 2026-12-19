@@ -125,6 +125,14 @@ void SimSession::apply(const EditBuffer &buffer) {
   // systems (agents never subscribe individually).
   installKnowledge(*world_);
 
+  // Install the relationship cleanup subscriber (SIM-035) on the fresh
+  // bus, before the first resolve: the same one-world-level-subscriber
+  // design and once-before-first-resolve precondition as the knowledge
+  // subscriber. Destroyed agents are erased from every holder's
+  // RelationshipMap; without the install the queries stay honest anyway
+  // (findRelationship re-validates the target's liveness).
+  installRelationships(*world_);
+
   // Install the action executor's stamping handlers (SIM-027) on the fresh
   // bus, before the first resolve — the same one-world-level-subscriber
   // design and once-before-first-resolve precondition as the knowledge

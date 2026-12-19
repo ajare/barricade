@@ -145,6 +145,13 @@ change mid-simulation, and no API exposes it for mutation.
   modulating fractions are read from the definition's attributes and
   personality, never copied in (see
   [psychology.md](psychology.md)).
+- **SIM-035 (relationships)** adds *directed social* state toward other
+  agents in the same family. **Discharged**: SIM-035 shipped the
+  `RelationshipMap` component (five dimensions toward other agents,
+  lazy entries, ordered by token), attached empty at spawn beside
+  `PsychologyState` and never part of `CharacterDefinition` — relationships
+  are never authored data, and two characters from one definition share
+  nothing social (see [relationships.md](relationships.md)).
 
 ## Determinism
 

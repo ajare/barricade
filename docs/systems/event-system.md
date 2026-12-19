@@ -148,7 +148,14 @@ shape — published by the psychology module's mutation path on each delta
 that actually moved a value, cause-agnostic: a danger signal's accumulation,
 the recovery rule's decay and a scenario author's adjustment are
 indistinguishable here
-([psychology.md](psychology.md)).
+([psychology.md](psychology.md)). The relationship payload (SIM-035)
+extends it again: `RelationshipChanged` carries `{holder, target,
+dimension, before, after}` — published by the relationship module's single
+write path on each delta that actually moved a value (a clamped no-op
+publishes nothing), cause-agnostic: a scenario author's adjustment,
+attack-driven hostility (SIM-044) and cooperation-driven trust (SIM-049)
+are indistinguishable here
+([relationships.md](relationships.md)).
 
 Payload ids are **data, not live tokens**: an `EntityDestroyed` payload's
 id no longer resolves in the registry. Handlers treat every field as a

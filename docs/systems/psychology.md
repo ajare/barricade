@@ -198,10 +198,11 @@ reads fear that is both recovered and socially updated.
 ### Distinct from leadership and relationships
 
 The system's only write surface is `PsychologyState`'s fear. It reads fear,
-location, bravery and stability, and nothing else: leadership (`kLeadership`,
-SIM-035/050) and relationships (`RelationshipMap`, SIM-035) are never read,
-and no objective, plan, action or order surface is touched — "group influence
-does not imply automatic obedience" holds structurally.
+location, bravery and stability, and nothing else: leadership (`kLeadership`
+— attribute data with no consumer yet) and relationships (`RelationshipMap`,
+SIM-035 — shipped as data, but group influence reads no relationship data)
+are never read, and no objective, plan, action or order surface is touched —
+"group influence does not imply automatic obedience" holds structurally.
 
 ## The write path: `applyPsychologyDelta`
 

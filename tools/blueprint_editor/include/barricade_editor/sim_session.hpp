@@ -88,6 +88,7 @@
 #include "barricade/world/objective_scoring.hpp"
 #include "barricade/world/objective_selection.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/relationship.hpp"
 #include "barricade/world/scheduler.hpp"
 #include "barricade/world/simulation.hpp"
 #include "barricade/world/world_state.hpp"

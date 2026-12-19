@@ -29,8 +29,10 @@ behaviour — so it is reusable by future agent kinds and by tooling. SIM-033
 is the first consumer: emotional stability modulates the fear channel
 (signed — it damps accumulation when positive, amplifies it when negative,
 and speeds recovery), read as a fraction through `tendencyFraction`,
-fail-closed. SIM-035/036/037 are the remaining consumers. This ticket ships
-the data, the access path and the one scale rule.
+fail-closed. SIM-036/037 are the remaining consumers — SIM-035 shipped
+the relationship data model but reads no personality (the first-consumer
+rule: there was no dynamics to modulate). This ticket ships the data, the
+access path and the one scale rule.
 
 ## The four traits: a closed vocabulary
 
@@ -43,10 +45,10 @@ change — the validation loop and the test battery iterate the array sized
 by `kPersonalityTraitCount` (values in `kAllPersonalityTraits` order), so
 coverage follows automatically.
 
-| Trait | Read by (intent — SIM-033 shipped; SIM-035/036/037 pending) |
+| Trait | Read by (intent — SIM-033 shipped; SIM-036/037 pending) |
 |---|---|
 | `kRiskPreference` | SIM-036/037: risk evaluation — pull toward uncertain outcomes (a choice tendency) |
-| `kSociability` | SIM-035: relationships — pull toward company and cooperation |
+| `kSociability` | No consumer yet — pull toward company and cooperation. SIM-035 shipped the relationship data model but reads no personality; SIM-037's evaluation context and the cooperation/cohesion tickets (SIM-049/050) are the first candidates |
 | `kCaution` | SIM-036/037: risk evaluation — harm-averse conduct (an execution tendency); the "without becoming reckless" counterweight |
 | `kEmotionalStability` | SIM-033 (shipped): fear accumulation (signed) and recovery — composure under emotional load |
 
@@ -179,9 +181,9 @@ Resolution chain: token validity → live entity → `CharacterState` → catalo
 definition → `properties.personality`. Null at any step — invalid, stale,
 foreign or garbage tokens, dead entities, live entities without a
 `CharacterState` — the `findCharacter`/`findAgent` safety posture (never
-throws, never UB). Consumers (SIM-033's fear, SIM-035's relationships,
-SIM-036/037's modifiers) go through here instead of re-deriving the
-component → catalog → definition chain at every call site.
+throws, never UB). Consumers (SIM-033's fear, SIM-036/037's modifiers) go
+through here instead of re-deriving the component → catalog → definition
+chain at every call site.
 
 The parameter is `EntityId` per the `findAgent`/`findAttributeSet`
 precedent: a `CharacterId` converts implicitly, and future agent kinds
