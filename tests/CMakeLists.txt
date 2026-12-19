@@ -27,6 +27,7 @@ add_executable(barricade_tests
   test_doors.cpp
   test_characters.cpp
   test_attributes.cpp
+  test_attribute_modifiers.cpp
   test_personality.cpp
   test_physical_condition.cpp
   test_psychology.cpp

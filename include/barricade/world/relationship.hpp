@@ -73,9 +73,12 @@
 /// SIM-034's snapshot discipline (the change map: SIM-035 proposal §3.9).
 ///
 /// \par Boundaries
-/// No decision seam — \c EvaluationContext carries no relationship field
-/// until SIM-037 (the first-consumer rule; \c fearFraction shipped with
-/// SIM-033 because its seam consumed it). No personality or attribute
+/// The decision seam ships with SIM-036 (owner ruling 13): \c
+/// EvaluationContext carries \c towardTarget, resolved per candidate at
+/// the chain tier through \c findRelationship (an \c EntityTarget's agent,
+/// neutral for every other target payload and every fail-safe miss). The
+/// value is score-inert until SIM-037 — the first-consumer rule governs
+/// the arithmetic, not the plumbing. No personality or attribute
 /// read: there is no dynamics to modulate, and the layer-independence
 /// ruling extends. No threat relationships: the write path validates both
 /// endpoints as live characters (the ticket's scope is "between individual

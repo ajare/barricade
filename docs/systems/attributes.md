@@ -23,8 +23,10 @@ from SIM-039) and by tooling. SIM-033 is the first consumer: bravery
 modulates the fear channel (accumulation damping and recovery acceleration,
 read as a fraction through `attributeFraction`, fail-closed). SIM-034 adds
 group reassurance (a brave source calms nearby characters' fear). SIM-036
-owns the remaining attribute→system mappings. This ticket ships the data,
-the access path and the one scale rule.
+ships the remaining attribute→system mappings — each in its responsible
+system, through one resolution path and one scale rule
+([attribute-modifiers.md](attribute-modifiers.md)). This ticket ships the
+data, the access path and the one scale rule.
 
 ## The seven attributes: a closed vocabulary
 
@@ -36,15 +38,15 @@ an eighth attribute later is a one-line enum change — the validation loop,
 `neutral()` and the test battery all iterate `kAllAttributes`, so coverage
 follows automatically.
 
-| Kind | Read by (intent — SIM-033 shipped; SIM-036 owns the rest) |
+| Kind | Read by (SIM-036 shipped the second column; [attribute-modifiers.md](attribute-modifiers.md) owns the detail) |
 |---|---|
-| `kBravery` | SIM-033 (shipped): damps fear accumulation (never immunity) and accelerates recovery; SIM-034 (shipped): group reassurance |
-| `kIntelligence` | SIM-036: planning/problem-solving quality — *not* specialised skill success |
-| `kAwareness` | SIM-036: perception and detection calculations |
-| `kStrength` | SIM-036: physical action feasibility and exertion |
-| `kAgility` | SIM-036: movement and evasion |
-| `kStealth` | SIM-036: noise and visibility calculations |
-| `kLeadership` | No consumer yet — social influence and coordination. SIM-035 shipped the relationship data model but reads no attributes; SIM-050 (group cohesion) and the decision-side influence (SIM-037+) are the first candidates |
+| `kBravery` | SIM-033 (shipped): damps fear accumulation (never immunity) and accelerates recovery; SIM-034 (shipped): group reassurance; SIM-036 (shipped): strengthens the risk pull in decision scoring |
+| `kIntelligence` | SIM-036 (shipped): search reach — shrink-only plan bounds, *not* specialised skill success |
+| `kAwareness` | SIM-036 (shipped): widens the detection range (the knowledge-staleness seam is deferred — SIM-036 proposal D10) |
+| `kStrength` | SIM-036 (shipped): exertion scaling at the condition mutation path — feasibility follows indirectly through the unchanged gate |
+| `kAgility` | SIM-036 (shipped): movement speed; evasion is recorded, not built (SIM-045) |
+| `kStealth` | SIM-036 (shipped): shrinks the detection range; the noise half waits for a noise model |
+| `kLeadership` | SIM-036 (shipped): strengthens the benefit raw of social goal types (today `kFollow`). SIM-035 shipped the relationship data model; SIM-050 (group cohesion) remains a candidate |
 
 There is deliberately **no `AttributeId` domain**: attributes are not
 issued and not looked up individually — they are addressed by kind within a
@@ -144,6 +146,12 @@ converts implicitly, and SIM-039's threats resolve through the same
 signature once `ThreatState` exists — no signature change. Only
 `CharacterState` resolves for now.
 
+SIM-036 adds the fraction twin on top of this path —
+`attributeFractionsOf(world, id) -> std::array<float, kAttributeCount>`
+(`character.hpp`): `findAttributeSet` + `attributeFraction` per kind,
+fail-closed to the all-`0.5f` neutral set. Every attribute consumer reads
+through it; no site re-derives the chain.
+
 ## The evaluation helper: `attributeFraction`
 
 ```cpp
@@ -157,6 +165,13 @@ Precondition: a valid value — any `AttributeSet::get` result. Out-of-range
 inputs cannot come from a set; the helper neither clamps nor rejects (a
 silent repair would be a second scale rule).
 
+SIM-036 adds the consumer-side twin, `attributeFractionNormalised`
+(`attribute.hpp`): the six public modifier functions take fractions as
+values, so a hand-supplied non-finite fraction fails closed to the neutral
+(a NaN perception range would fail the detection gate *open*) and a finite
+out-of-range one clamps to the bound. Valid inputs never reach those
+branches.
+
 ## The attribute posture — what this is not
 
 Values are **relative capabilities, not direct probabilities** (the
@@ -164,17 +179,20 @@ ticket's third detail), honouring the posture SIM-022 recorded:
 
 - `attributeFraction` converts units; **nothing reads a fraction as a
   likelihood**. No expectation arithmetic, no `1 - x` anywhere.
-- It is **not a bonus and not universal**: no consumer exists yet, so no
-  attribute can become a performance multiplier by accident. SIM-036's AC
-  — *no attribute becomes a universal performance bonus* — is protected by
-  this module shipping conversions, not effects.
-- The **domain mappings are deliberately absent**: bravery→fear resistance,
-  awareness→detection range, strength→action feasibility, … SIM-036
-  implements each in its responsible system (via the scoring terms seam or
-  scorer modifiers — SIM-022 §3.9's recorded landing zone), and replaces
-  the three named-constant seams (`kPerceptionRange`,
-  `kKnowledgeStaleDuration`, `kDefaultMovementSpeed`) there, with their
-  consumers.
+- It is **not a bonus and not universal**: SIM-036's AC — *no attribute
+  becomes a universal performance bonus* — is protected structurally: each
+  attribute feeds exactly one arithmetic site in its responsible system,
+  there is no shared multiplier, and the suite pins the domain isolation
+  per attribute ([attribute-modifiers.md](attribute-modifiers.md)).
+- The **domain mappings live in the responsible systems**, not here: this
+  module ships conversions and data; SIM-036 implements each mapping where
+  its calculation's semantics live (the scorer for factor raws, perception
+  for the detection range, movement for the budget, the planner for the
+  bounds, physical condition for exertion). Two of the three named-constant
+  seams (`kPerceptionRange`, `kDefaultMovementSpeed`) shipped as the
+  neutral anchors of attribute-scaled functions; the third
+  (`kKnowledgeStaleDuration`) is deferred with a record (SIM-036 proposal
+  D10).
 - No events, no turn wiring, no scheduler tasks: attributes are inert
   authored data with no lifecycle.
 
@@ -189,8 +207,9 @@ can be compile-time constants where it matters. The catalog hop in
 
 ## Boundaries
 
-- **No attribute→system effects** — SIM-036's, via the terms seam or
-  scorer modifiers; this module ships data and the one scale rule.
+- **No attribute→system effects here** — the mappings live in the
+  responsible systems ([attribute-modifiers.md](attribute-modifiers.md));
+  this module ships data, the one scale rule and the normaliser.
 - **No runtime attribute state** — no mutation API, no progression path
   (the plan's open question stays open; a runtime overlay would land
   there).
@@ -213,7 +232,9 @@ can be compile-time constants where it matters. The catalog hop in
   `include/barricade/world/character.hpp`, `src/world/character.cpp`
 - Tests: `tests/test_attributes.cpp` (tag `[attribute]`)
 - Related: [personality.md](personality.md) (SIM-031's tendency layer and
-  the sibling `CharacterProperties` member)
+  the sibling `CharacterProperties` member),
+  [attribute-modifiers.md](attribute-modifiers.md) (SIM-036's mappings —
+  the consumers of this layer)
 - Precedents: [characters.md](characters.md) (the definition/runtime split
   and the catalog), [rooms.md](rooms.md) (validate-once definitions),
   [objectives.md](objectives.md) (the attribute posture, SIM-022 §3.9)

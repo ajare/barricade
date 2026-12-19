@@ -208,6 +208,25 @@ const AttributeSet *findAttributeSet(const WorldState &world,
   return &definition->properties.attributes;
 }
 
+std::array<float, kAttributeCount> attributeFractionsOf(const WorldState &world,
+                                                        EntityId id) noexcept {
+  // The centralised resolution (SIM-036 D1): the findAttributeSet chain
+  // plus the one scale rule, per kind in kAllAttributes order. Fail-closed
+  // to the neutral fractions — an unresolvable agent is average, never
+  // extreme, and every centred consumer formula is exact at neutral.
+  std::array<float, kAttributeCount> fractions{};
+  fractions.fill(0.5f);
+  const AttributeSet *attributes = findAttributeSet(world, id);
+  if (attributes == nullptr) {
+    return fractions;
+  }
+  for (const AttributeKind kind : kAllAttributes) {
+    fractions[static_cast<std::size_t>(kind)] =
+        attributeFraction(attributes->get(kind));
+  }
+  return fractions;
+}
+
 const PersonalityDefinition *findPersonalityDefinition(const WorldState &world,
                                                        EntityId id) noexcept {
   // The findAttributeSet chain: the personality lives in the definition,

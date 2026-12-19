@@ -123,10 +123,55 @@ static_assert(
 ///
 /// Room-scale vision (the fixture rooms are 10×10 m: a character sees
 /// across a room, not its full diagonal). The named seam SIM-030 attributes
-/// replace when \c CharacterProperties grows senses — exactly the role
-/// \c kDefaultMovementSpeed plays for movement. The range test is inclusive:
-/// a target at exactly \c kPerceptionRange is detected.
+/// were billed to replace — SIM-036 ships the replacement as
+/// \c effectivePerceptionRange's neutral baseline: at awareness 50 and
+/// stealth 50 the function returns this constant exactly, bit-for-bit, so
+/// the constant survives as the neutral anchor rather than disappearing.
+/// The range test is inclusive: a target at exactly the effective range is
+/// detected.
 inline constexpr float kPerceptionRange = 10.0f;
+
+/// \brief How much the observer's awareness widens/narrows the effective
+///   range (SIM-036 D6).
+///
+/// **Gameplay placeholder** (SIM-036 proposal, flagged): the awareness
+/// term of \c effectivePerceptionRange is the centred multiplier \c (1 +
+/// (a − 0.5) × 2 × this) — neutral (50) is \c × 1.0f exactly, awareness
+/// 100 widens the range by 30%, awareness 0 narrows it by 30%. One number,
+/// isolated here, editable in one place (the SIM-032 Q3 precedent).
+inline constexpr float kAwarenessRangeWeight = 0.3f;
+
+/// \brief How much the observed entity's stealth shrinks the effective
+///   range (SIM-036 D6).
+///
+/// **Gameplay placeholder** (SIM-036 proposal, flagged): the stealth term
+/// is \c (1 − (s − 0.5) × 2 × this) — neutral (50) is \c × 1.0f exactly,
+/// stealth 100 shrinks the range by 30%, stealth 0 widens it by 30%. The
+/// target-side half of the ticket's "stealth modifies … visibility
+/// calculations": M1 perception has no noise model (visual, same-room
+/// only), so the noise half is a recorded change-map entry for the ticket
+/// that introduces noise — never a speculative read here.
+inline constexpr float kStealthVisibilityWeight = 0.3f;
+
+/// \brief The shared detection-range calculation (SIM-036 D6).
+///
+/// One function, two attributes — the ticket's "shared evaluation
+/// functions rather than scattered unrelated bonuses" taken literally for
+/// the detection domain: detection stays **one** range calculation with
+/// two inputs (observer awareness, observed stealth), never a stack of
+/// per-attribute bonuses. Each fraction is sanitised through
+/// \c attributeFractionNormalised (non-finite → neutral: a NaN range
+/// would fail the gate **open** — \c separation > NaN is false for every
+/// target — so the normaliser's fail-closed branch matters here);
+/// finite out-of-range clamps to the bound.
+///
+/// Pure and \c noexcept: no world, no geometry, no agent. At neutral/neutral
+/// the result is \c kPerceptionRange exactly (both terms \c × 1.0f), so
+/// pre-SIM-036 behaviour is the neutral case. The caller owns the gate's
+/// shape: the range test stays inclusive, and the non-finite-separation
+/// fail-closed gate is unchanged.
+float effectivePerceptionRange(float awarenessFraction,
+                               float stealthFraction) noexcept;
 
 /// \brief The confidence stamped on every M1 observation.
 ///

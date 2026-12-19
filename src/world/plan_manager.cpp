@@ -304,14 +304,20 @@ PlanReplanResult PlanManager::replan(WorldState &world,
   // 5. Build the context from WorldState alone — the instance's
   // owner/type/target/id (the pass-through's second use: association on
   // the way in), the Environment's navigation graph (rebuilt on compile,
-  // shared — the caller supplies nothing), default bounds.
+  // shared — the caller supplies nothing), and the bounds SIM-036 scales
+  // from the planner's own intelligence (attributeFractionsOf — the
+  // planner's OWN definition; fail-closed to the neutral set means the
+  // shipped default caps, bit-for-bit).
   const PlanningContext context{world,
                                 world.environment().navigation(),
                                 entry->instance.owner,
                                 entry->instance.definition.type,
                                 entry->instance.target,
                                 objectiveId,
-                                PlanningBounds{}};
+                                planningBoundsFor(attributeFractionsOf(
+                                    world, entry->instance.owner)
+                                    [static_cast<std::size_t>(
+                                        AttributeKind::kIntelligence)])};
   // 6. The planner — pure and deterministic by SIM-025's guarantees,
   // inherited untouched; the world is read once, at its entry.
   const PlanResult result = GOAPPlanner::plan(context);

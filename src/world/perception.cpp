@@ -104,6 +104,22 @@ bool hasLineOfSight(const WorldState &world, RoomId room, const Vec2 &from,
   return true;
 }
 
+float effectivePerceptionRange(float awarenessFraction,
+                               float stealthFraction) noexcept {
+  // SIM-036 D6: the one detection-range calculation, two attribute inputs.
+  // Both fractions are sanitised through the fail-closed normaliser (a
+  // non-finite input would fail the gate open: separation > NaN is false
+  // for every target); the centred terms are × 1.0f exactly at neutral,
+  // so neutral/neutral returns kPerceptionRange bit-for-bit.
+  const float awareness = attributeFractionNormalised(awarenessFraction);
+  const float stealth = attributeFractionNormalised(stealthFraction);
+  const float awarenessTerm =
+      1.0f + (awareness - 0.5f) * 2.0f * kAwarenessRangeWeight;
+  const float stealthTerm =
+      1.0f - (stealth - 0.5f) * 2.0f * kStealthVisibilityWeight;
+  return kPerceptionRange * awarenessTerm * stealthTerm;
+}
+
 std::vector<Observation> detectSameRoom(const WorldState &world,
                                         EntityId observer) {
   std::vector<Observation> out;
@@ -114,6 +130,16 @@ std::vector<Observation> detectSameRoom(const WorldState &world,
   if (observerState == nullptr) {
     return out;
   }
+
+  // SIM-036 D6: the observer's awareness resolves once per observer
+  // (loop-invariant — the range function itself stays pure); the target's
+  // stealth resolves per target below, through the same centralised
+  // resolver (attributeFractionsOf — fail-closed to the neutral set where
+  // the definition cannot be resolved, which is exactly the pre-SIM-036
+  // behaviour).
+  const float observerAwareness =
+      attributeFractionsOf(world, observer)
+          [static_cast<std::size_t>(AttributeKind::kAwareness)];
 
   // Targets from the observables seam (R1), ascending token order — the
   // rule's output order is deterministic by construction.
@@ -136,10 +162,19 @@ std::vector<Observation> detectSameRoom(const WorldState &world,
     // validates strictly-finite positions (spawnCharacter/setLocation via
     // pointInPolygon), but the entt seam allows injection; NaN compares
     // false against every bound, so an explicit finiteness check keeps the
-    // gate shut instead of failing open (bug-hunt F1).
+    // gate shut instead of failing open (bug-hunt F1). SIM-036: the bound
+    // is the shared effective range (observer awareness × observed
+    // stealth), not the bare constant — at neutral attributes the
+    // function returns kPerceptionRange exactly, so the pre-SIM-036 gate
+    // is the neutral case.
+    const float targetStealth =
+        attributeFractionsOf(world, target)
+            [static_cast<std::size_t>(AttributeKind::kStealth)];
     const float separation =
         distance(observerState->position, targetState->position);
-    if (!std::isfinite(separation) || separation > kPerceptionRange) {
+    if (!std::isfinite(separation) ||
+        separation > effectivePerceptionRange(observerAwareness,
+                                              targetStealth)) {
       continue;
     }
 

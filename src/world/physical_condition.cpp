@@ -11,6 +11,8 @@
 
 #include <entt/entity/registry.hpp>
 
+#include <cmath>
+
 namespace barricade {
 
 // ---------------------------------------------------------------------------
@@ -78,12 +80,28 @@ Status applyConditionDelta(WorldState &world, CharacterId id,
 
 Status applyActionConditionEffects(WorldState &world, CharacterId id,
                                    ActionKind kind) {
+  // SIM-036 D8: strength scales exertion at this single mutation path —
+  // the executor's two call sites need no change, because they already
+  // route here. Positive (exertion) deltas scale by the agent's own
+  // exertionScale (attributeFractionsOf — fail-closed to the neutral set,
+  // which is exactly × 1.0); negative (recovery) deltas pass unscaled —
+  // recovery is the reserved treatment channel (SIM-051), not
+  // strength-governed exertion. Rounding: lround (half away from zero),
+  // exact at the neutral scale (delta × 1.0 ⇒ lround(delta) ⇒ the shipped
+  // delta — no drift for the unauthored majority).
+  const float scale =
+      exertionScale(attributeFractionsOf(world, id)
+                        [static_cast<std::size_t>(AttributeKind::kStrength)]);
   // Each entry routes through the operation — the clamping and event
   // rules are applyConditionDelta's, not duplicated here.
   for (const ConditionEffect &effect :
        kActionConditionEffects[static_cast<std::size_t>(kind)]) {
-    const Status status =
-        applyConditionDelta(world, id, effect.dimension, effect.delta);
+    ConditionValue delta = effect.delta;
+    if (delta > 0) {
+      delta = static_cast<ConditionValue>(
+          std::lround(static_cast<float>(delta) * scale));
+    }
+    const Status status = applyConditionDelta(world, id, effect.dimension, delta);
     if (status != Status::kOk) {
       return status;
     }

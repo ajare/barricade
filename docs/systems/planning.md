@@ -60,7 +60,7 @@ physical constraints", made structural:
 | `planner` | whose knowledge gates the plan (`CharacterId`: `findMovement`, the `kMoving` lens, takes one; a `CharacterId` upcasts to `EntityId` for every knowledge/agent query) |
 | `objectiveType` / `target` | the goal-mapping key and its payload (held **by value** — a reference member would dangle whenever a concrete payload is passed where `const ObjectiveTarget&` is taken, the conversion's temporary dying with the constructing statement; value semantics also fix the goal at construction, plan principle 9's snapshot) |
 | `objectiveId` | pass-through for SIM-026's association and replay |
-| `bounds` | `maxSteps` (32) / `maxStates` (4096) termination caps |
+| `bounds` | `maxSteps` / `maxStates` termination caps — the plan manager supplies `planningBoundsFor(intelligence)`: the shipped default caps {32, 4096} at or above neutral, shrinking `maxSteps` (floor 1) below it (SIM-036 D7) |
 
 The context is a non-owning view over `world`/`nav`, valid for the duration
 of the `plan` call — the house's query posture (`findAgent` /
@@ -196,6 +196,23 @@ into `physical_condition.hpp`, **not** a predicate (SIM-032 D12/Q7 — the
 recorded deviation from SIM-024 D7's reserved shape): the lens table is
 untouched. See [physical-condition.md](physical-condition.md).
 
+**The bounds are intelligence-scaled** (SIM-036 D7): the plan manager
+constructs the context with `planningBoundsFor(intelligenceFraction)` —
+the planner's own definition resolved through `attributeFractionsOf`
+(fail-closed to the neutral set — the shipped default caps, bit-for-bit).
+At or above neutral the caps are the default {32, 4096} exactly;
+below neutral `maxSteps` shrinks linearly toward a floor of 1
+(`max(1, round(32 × 2f))`) while `maxStates` stays fixed. **Shrink-only by
+design** (proposal Q4): the meaningful half of "planning quality" is
+degradation, not super-search — the shipped caps are generous for M2, and
+expanding them above neutral would multiply worst-case search for no
+acceptance criterion. A shallow mind gets fewer steps to search its chains
+in, and the bounded search reports it decisively (`kNoPlan`/`kDepthLimit`).
+Intelligence does not touch specialised skill success (the ticket's
+carve-out) and has no intra-search effect: `SimState` carries no attribute
+fields, so the search never re-evaluates a step's feasibility mid-search.
+See [attribute-modifiers.md](attribute-modifiers.md).
+
 Two details worth naming. **Closed doors are never absorbed.** Navigation
 charges a closed door base +1 meaning "an opening operation must happen
 first"; a move route under the simulated view may only cross doors
@@ -290,10 +307,11 @@ plans.
 - **Purity**: `plan` writes nothing — no world mutation, no events, no
   component writes. The only allocation is the result and the search's
   internal containers; the only throw is `std::bad_alloc`.
-- **Termination**: bounded by `PlanningBounds`; exhaustion or cap yields
-  `kNoPlan` — never a hang, never unbounded memory. No wall-clock bounds:
-  determinism forbids timing dependence, and the state cap is the
-  deterministic analogue.
+- **Termination**: bounded by `PlanningBounds` (intelligence-scaled from
+  SIM-036 — the floor keeps even a mind at zero at one step); exhaustion
+  or cap yields `kNoPlan` — never a hang, never unbounded memory. No
+  wall-clock bounds: determinism forbids timing dependence, and the state
+  cap is the deterministic analogue.
 - **Fail-safe inputs**: invalid context elements yield `kInvalidContext`,
   never UB; null components answer the fail-safe way (no `MovementState` →
   not moving; unresolvable door address → not passable).

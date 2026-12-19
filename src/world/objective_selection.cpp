@@ -9,12 +9,15 @@
 
 #include "barricade/world/objective_selection.hpp"
 
+#include "barricade/world/character.hpp"
 #include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/objective_candidates.hpp"
 #include "barricade/world/psychology.hpp"
+#include "barricade/world/relationship.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <algorithm>
+#include <variant>
 
 namespace barricade {
 
@@ -48,6 +51,28 @@ std::vector<ObjectiveId> heldIds(const WorldState &world, CharacterId agent) {
     }
   }
   return ids;
+}
+
+/// The agent's relationship toward a candidate's target (SIM-036 D5).
+///
+/// Relationships are directed pairs (SIM-035 D3/D4), so the decision
+/// context's \c towardTarget input is resolved per candidate: an
+/// \c EntityTarget's agent reads through \c findRelationship (SIM-035's
+/// fail-safe pair query — absent pair, dead target, garbage token all
+/// answer null, and absence *is* neutral); every other target payload is
+/// neutral unconditionally (there is no social state toward a room, a
+/// point or an area). Fail-closed to \c Relationship::neutral() at every
+/// miss — the value is passed into the choosing path by owner ruling and
+/// stays score-inert until SIM-037.
+Relationship relationshipTowardTarget(const WorldState &world, CharacterId agent,
+                                      const ObjectiveTarget &target) {
+  if (const EntityTarget *entity = std::get_if<EntityTarget>(&target)) {
+    if (const Relationship *rel = findRelationship(world, agent,
+                                                    entity->entity)) {
+      return *rel;
+    }
+  }
+  return Relationship::neutral();
 }
 
 /// The set's evaluated entries — the identity half of the pipeline record's
@@ -356,14 +381,41 @@ SelectionDiagnostics runDecisionSelectionTraced(
 
   const CollectionResult collected =
       collectObjectiveCandidatesDetailed(world, agent);
-  // SIM-033's seam: the chain tier resolves the agent's fear from the
-  // world (fail-closed 0.0f where the component cannot be resolved) and
-  // supplies it as the scorer's agent context — the scorer still sees
-  // values only (SIM-022's boundary untouched). Fear 0 is the neutral
-  // context: every score is bit-identical to the pre-SIM-033 chain.
-  const EvaluationContext context{fearFraction(world, agent)};
-  const ObjectiveScoreSet scored =
-      scoreObjectiveSet(collected.set, evalTerms, context);
+  // SIM-033's seam + SIM-036's extension: the chain tier resolves the
+  // agent-state half of the decision context from the world — fear
+  // (fail-closed 0.0f where the component cannot be resolved), the
+  // authored attribute set (neutral where it cannot be resolved, the
+  // attributeFractionsOf/findAttributeSet doctrine) — and supplies it as
+  // the scorer's agent context: the scorer still sees values only (SIM-022's
+  // boundary untouched). The neutral context reproduces the pre-SIM-033
+  // chain bit-identically (fear 0, neutral attribute set).
+  EvaluationContext context{fearFraction(world, agent)};
+  if (const AttributeSet *attributes = findAttributeSet(world, agent)) {
+    context.attributes = *attributes;
+  }
+  // SIM-036 D5 (owner ruling): the relationship field is **per-candidate**
+  // — relationships are directed pairs (SIM-035 D3/D4), so the honest
+  // input is "the agent's relationship toward this candidate's target",
+  // not a per-agent aggregate. The chain therefore scores through the
+  // existing per-candidate entry point in a mirror-preserving loop (held
+  // slots first, then generated production order — exactly the shape
+  // scoreObjectiveSet produces; the determinism facts survive). The
+  // field is score-inert until SIM-037 writes the arithmetic.
+  ObjectiveScoreSet scored;
+  scored.held.reserve(collected.set.held.size());
+  scored.generated.reserve(collected.set.generated.size());
+  for (const ObjectiveEntry &entry : collected.set.held) {
+    EvaluationContext candidate = context;
+    candidate.towardTarget =
+        relationshipTowardTarget(world, agent, entry.instance.target);
+    scored.held.push_back(scoreObjective(entry, evalTerms, candidate));
+  }
+  for (const ObjectiveCandidate &candidate : collected.set.generated) {
+    EvaluationContext perCandidate = context;
+    perCandidate.towardTarget =
+        relationshipTowardTarget(world, agent, candidate.target);
+    scored.generated.push_back(scoreObjective(candidate, evalTerms, perCandidate));
+  }
   const std::vector<SuppressedCandidate> suppressed =
       deriveSuppressions(collected.set);
   const SelectionDecision decision =

@@ -176,10 +176,11 @@ worlds yields identical ids and state (pinned by
 - No per-instance naming, no definition removal, no definition mutation.
 - No attribute effects or runtime attribute state — attributes are
   definition-side data (SIM-030, see [attributes.md](attributes.md));
-  wiring them into systems is SIM-036's.
+  SIM-036 wired them into the consuming systems (see
+  [attribute-modifiers.md](attribute-modifiers.md)).
 - No personality effects or runtime personality state — personality is
   definition-side data (SIM-031, see [personality.md](personality.md));
-  wiring it into decisions is SIM-036/037's.
+  wiring it into decisions is SIM-037's.
 - No physical-condition content on the definition side — condition is
   runtime state, attached at spawn beside `CharacterState` and never part
   of `CharacterDefinition` (SIM-032, see

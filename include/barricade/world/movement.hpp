@@ -59,8 +59,10 @@
 /// Agent-scoped this milestone (\c CharacterId); threat movement
 /// (SIM-039/043) generalises the legs/crossings machinery, which carries no
 /// character-specific data. No goal selection, no player-facing door
-/// actions, no door events, no sub-room pathfinding, no speed attributes
-/// (the \c kDefaultMovementSpeed constant is the seam SIM-030/032 replace).
+/// actions, no door events, no sub-room pathfinding. Speed is the baseline
+/// \c kDefaultMovementSpeed scaled per agent by agility (SIM-036 — the
+/// constant is the neutral baseline, and movement still reads no
+/// cross-agent state).
 /// See docs/systems/movement.md.
 
 #include "barricade/core/ids.hpp"
@@ -82,11 +84,39 @@ class WorldState; ///< Free functions below take it by reference only.
 
 /// \brief Default movement speed: metres per second of simulation time.
 ///
-/// The speed seam SIM-030/032 replace when \c CharacterProperties grows
-/// attributes. Distance per unit time is a single float multiplication in
-/// a fixed order — deterministic by construction, and the same for every
-/// character (no per-definition speed exists yet to differ).
+/// The speed seam SIM-030/032 were billed to replace — SIM-036 ships the
+/// replacement as \c movementSpeed's neutral baseline: at agility 50 the
+/// function returns this constant exactly, so the constant survives as the
+/// neutral anchor. Distance per unit time is a single float multiplication
+/// in a fixed order — deterministic by construction.
 inline constexpr float kDefaultMovementSpeed = 1.0f;
+
+/// \brief How much agility scales movement speed (SIM-036 D9).
+///
+/// **Gameplay placeholder** (SIM-036 proposal, flagged): the centred
+/// multiplier \c (1 + (f − 0.5) × 2 × this) — neutral (50) is \c × 1.0f
+/// exactly; agility 100 moves at 1.5 × the baseline, agility 0 at 0.5 ×.
+/// One number, isolated here, editable in one place (the SIM-032 Q3
+/// precedent). **Evasion is recorded, not built**: no evasion mechanic
+/// exists in the simulation today (SIM-045 owns hiding/detection
+/// interactions), so agility's second ticket domain has no consumer yet —
+/// the first-consumer rule ships the movement half and records the hook
+/// (agility as a target-side detection term, or a dodge roll) for the
+/// first ticket that lands one.
+inline constexpr float kAgilitySpeedWeight = 0.5f;
+
+/// \brief The per-agent movement speed (SIM-036 D9).
+///
+/// \c kDefaultMovementSpeed × the agility-scaled centred multiplier. The
+/// fraction is sanitised through \c attributeFractionNormalised (a
+/// hand-supplied non-finite fraction fails closed to the neutral speed,
+/// never to an unbounded one). Pure and \c noexcept: no world, no agent —
+/// the caller resolves the agent's **own** definition through
+/// \c attributeFractionsOf (movement reads no cross-agent state,
+/// \c simulation.hpp invariant 5) and consumes the result inside the
+/// existing token-ordered per-agent loop, so determinism holds: same
+/// world + same operations ⇒ bit-identical positions.
+float movementSpeed(float agilityFraction) noexcept;
 
 /// \brief Doorway clearance: the waypoint inset from a door's wall point.
 ///

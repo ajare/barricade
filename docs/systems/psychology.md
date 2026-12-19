@@ -303,9 +303,11 @@ first real producer, not before. Until then:
 - SIM-034 (group fear) **ships**: `updateGroupFear` propagates and reassures
   nearby characters' fear through the shipped rules and write path — it does
   not open a second write surface.
-- SIM-036 (attribute wiring) must not double-wire bravery into the fear
-  path: the bravery→fear modulation already ships here; SIM-036 owns the
-  *remaining* attribute→system mappings.
+- SIM-036 (attribute wiring) **shipped without double-wiring**: the
+  bravery→fear modulation stays this module's alone; SIM-036 owned the
+  *remaining* attribute→system mappings
+  ([attribute-modifiers.md](attribute-modifiers.md)) — bravery's decision
+  side (the risk pull) lives in the scorer, not here.
 
 ## Determinism
 
@@ -322,11 +324,16 @@ journal → identical state and event stream. No RNG, no clock.
 - **SIM-034 (group fear)**: **shipped** — `updateGroupFear` owns the
   group-level composition (propagation and reassurance), reading and writing
   individual fear through the shipped rules and write path.
-- **SIM-036 (attribute wiring)**: the bravery→fear path already ships here
-  — SIM-036 must not double-wire it; it owns the remaining mappings.
-- **SIM-037 (decision diagnostics)**: extends `EvaluationContext` with
-  further decision inputs and owns diagnostics recording of them; fear's
-  contribution is visible through the damped risk raw meanwhile.
+- **SIM-036 (attribute wiring)**: **shipped** — the bravery→fear path
+  stays this module's alone (SIM-036 did not double-wire it); the
+  remaining mappings live in the responsible systems
+  ([attribute-modifiers.md](attribute-modifiers.md)).
+- **SIM-037 (decision diagnostics)**: `EvaluationContext`'s attribute and
+  relationship fields shipped with SIM-036 (bravery/leadership get scorer
+  arithmetic; `towardTarget` stays score-inert); SIM-037 adds the
+  personality/condition fields, the relationship arithmetic and the
+  diagnostics recording of them; fear's contribution is visible through
+  the damped risk raw meanwhile.
 - **SIM-039/040 (threats)**: the first production danger classification —
   feeds `accumulateFear` with the classified magnitude; owns threat
   perception.

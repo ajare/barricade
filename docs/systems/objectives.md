@@ -717,31 +717,56 @@ factors would need a clock the set deliberately does not carry;
 distance-based effort would need the agent's position; knowledge reads
 belong to collection, whose output scoring trusts unfiltered.
 
-### The decision-context seam (SIM-033)
+### The decision-context seam (SIM-033; extended SIM-036)
 
 SIM-033 adds the decision context's first runtime input. The entry points
-gained a third parameter — an `EvaluationContext` aggregate whose only field
-today is `fearFraction` (defaulted to `{}`, so every call site above is
-untouched and every pre-SIM-033 score is bit-identical at neutral
-context). The context modulates exactly one site — the **risk factor's
-raw**:
+gained a third parameter — an `EvaluationContext` aggregate (defaulted to
+neutral, so every call site is untouched and every pre-extension score is
+bit-identical at neutral context). SIM-036 extends it additively with two
+more neutral-defaulted fields — `attributes` (all seven ride in; the
+scorer's arithmetic reads exactly two) and `towardTarget` (the per-
+candidate relationship value, score-inert until SIM-037; owner ruling 13)
+— and keeps the struct trivially copyable and an aggregate (compile-
+asserted). The context modulates exactly two sites — the **risk factor's
+raw** and the **social types' benefit raw**:
 
 ```verbatim
-riskRaw = kUnitClamp(kUnitClamp(row.risk) × (1 − fearFraction × kFearRiskDamping))
+braveryMod = 1 + (braveryFraction − 0.5) × 2 × kBraveryRiskWeight
+riskRaw    = kUnitClamp(kUnitClamp(row.risk) × (1 − fearFraction × kFearRiskDamping)
+                                        × braveryMod)
+
+leadershipMod  = 1 + (leadershipFraction − 0.5) × 2 × kLeadershipSocialBenefitWeight
+benefitRaw     = kIsSocialObjective(type)
+                   ? kUnitClamp(kUnitClamp(row.benefit) × leadershipMod)
+                   : kUnitClamp(row.benefit)
 ```
 
 The semantics are the shipped ones: under the positive-contribution
 arithmetic a higher risk raw *raises* the total — risk reads as appetite
-(the M2 priors: investigate 0.6, stay 0.1), so fear damps the pull toward
-risk-attractive goals. The other five factors are invariant at any fear
-level — the damping is one arithmetic site, pinned at the test level. The
-scorer stays pure: the context is caller-supplied data, the SIM-021 §5.1
-contract verbatim — the traced selection chain
-(`runDecisionSelectionTraced`) is the only production caller that fills it,
-and it fills it from `fearFraction(world, agent)`: one contact, one read.
-A seventh "fear" factor was considered and rejected — a constant raw across
-a candidate set changes no ranking and no margin, decision-inert
-([psychology.md](psychology.md)).
+(the M2 priors: investigate 0.6, stay 0.1) — so fear damps the pull toward
+risk-attractive goals, and bravery (SIM-036) strengthens it: the
+personality-side counterweight to fear, mirroring SIM-033's own bravery
+billing (slower fear accumulation, faster recovery). The order is pinned
+fear → bravery → clamp, and each neutral input is `× 1.0f` bit-exactly, so
+the neutral context reproduces the pre-SIM-033 factor bit-identically.
+Leadership shifts the benefit raw of the `kSocialObjectiveTypes` table's
+types — today exactly `kFollow`; `kStay` is deliberately not social
+(staying put is safety/holding behaviour, not coordination). The other
+four factors are invariant at any attribute level — the modulations are
+the only arithmetic sites that read the context, pinned at the test level
+(per-attribute domain isolation included). The scorer stays pure: the
+context is caller-supplied data, the SIM-021 §5.1 contract verbatim — the
+traced selection chain (`runDecisionSelectionTraced`) is the only
+production caller that fills it, resolving fear from `fearFraction(world,
+agent)`, the attribute set from `findAttributeSet`, and `towardTarget` per
+candidate from `findRelationship` (an `EntityTarget`'s agent, neutral
+otherwise): one contact per input, one read. A seventh "fear" factor was
+considered and rejected — a constant raw across a candidate set changes no
+ranking and no margin, decision-inert
+([psychology.md](psychology.md)); the per-candidate `towardTarget` is the
+first context input that is *not* constant across a set, which is exactly
+why SIM-037's arithmetic gets real ranking room with it
+([attribute-modifiers.md](attribute-modifiers.md)).
 
 ### The terms: one table, the whole configuration
 
@@ -827,12 +852,14 @@ selector-side hysteresis (switching thresholds).
 Factors are **semantic quantities, not probabilities**: a risk raw of
 0.6 means "pursuing this type is fairly risky", never "60% chance of
 failure" — no expectation arithmetic reads them as likelihoods. The terms
-seam is the recorded landing zone for the ticket's fifth detail: when
-attributes (SIM-030) and personality (SIM-031) exist, they influence the
-relevant factors' raws — whether by per-character `EvaluationTerms` or a
-modifier step inside the scorers — without the factor enum, the breakdown
-or SIM-023's consumption ever changing. M2 builds no attribute plumbing:
-there is none to plumb, and the decision context forbids inventing reads.
+seam is the recorded landing zone for the ticket's fifth detail, and
+SIM-036 discharges it with the modifier-step shape: attributes influence
+the relevant factors' raws inside the scorers — bravery on risk, leadership
+on social benefit — without the factor enum, the breakdown or SIM-023's
+consumption ever changing. Personality (SIM-031) stays out of the scorer
+until SIM-037 adds its context field; the five attributes with no scorer
+read ride inert in the context by design (their effects live in the
+responsible systems — [attribute-modifiers.md](attribute-modifiers.md)).
 
 ### Wiring status
 

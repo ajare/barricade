@@ -33,8 +33,11 @@ that stance, as runtime state:
   actually moves. Queries answer absence as neutral without the caller
   knowing the storage rule.
 - **Queried, never assumed.** No system, decision or objective reads a
-  relationship automatically. SIM-037's `EvaluationContext` is the first
-  AI-side consumer; SIM-049 (cooperation) and SIM-050 (group cohesion)
+  relationship automatically. SIM-036 shipped the first AI-side contact —
+  the decision seam: `EvaluationContext.towardTarget`, resolved per
+candidate at the chain tier through `findRelationship` (an `EntityTarget`'s
+  agent, neutral otherwise; owner ruling 13) — score-inert until SIM-037
+  writes the arithmetic. SIM-049 (cooperation) and SIM-050 (group cohesion)
   consume the iteration surface. The data exists before its consumers,
   and every consumer is a deliberate read.
 
@@ -200,8 +203,13 @@ occupant.
 
 No fraction-style resolver ships yet (the `fearFraction` precedent: that
 shipped because SIM-033's decision seam consumed it in the same ticket).
-The resolver's shape — if one lands at all — is SIM-037's call against its
-`EvaluationContext` fields (first-consumer rule).
+SIM-036's decision seam reads pairs directly instead — the chain tier
+resolves `findRelationship(world, agent, target)` per candidate into
+`EvaluationContext.towardTarget` (a `.cpp`-local helper, the
+`braveryFractionOf` posture; an absent pair *is* neutral, so no fallback
+value exists to name). A fraction-style resolver — if one lands at all —
+remains SIM-037's call against its `EvaluationContext` fields
+(first-consumer rule).
 
 ## Lifecycle cleanup: `installRelationships`
 
@@ -237,10 +245,12 @@ idempotent.
   ([personality.md](personality.md), [attributes.md](attributes.md));
   relationships ship the data model those consumers read, and reading one
   would require specifying a dynamics rule the ticket does not contain.
-- **No AI coupling.** The queries are the contract; no decision, objective
-  or order surface reads a relationship. SIM-037 consumes them through
-  `EvaluationContext` (the SIM-033 `fearFraction` seam precedent); SIM-049
-  and SIM-050 consume the iteration surface.
+- **No arithmetic on relationships yet.** The queries are the contract;
+  no decision, objective or order surface *computes* with a relationship.
+  SIM-036 passed the value into the choosing path (owner ruling 13 —
+  `EvaluationContext.towardTarget`, resolved per candidate, score-inert);
+  SIM-037 owns the arithmetic that reads it (the SIM-033 `fearFraction`
+  seam precedent); SIM-049 and SIM-050 consume the iteration surface.
 - **No events beyond `RelationshipChanged`.** The cleanup handler consumes
   `EntityDestroyed`; nothing else subscribes.
 - **No group-level state.** Cohesion and group sentiment are SIM-050's,
@@ -268,14 +278,17 @@ map.
 - No authored relationships: a blueprint cannot pre-seed a map. Initial
   social state, if a scenario ever wants one, is a spawn-time write
   through the same path.
-- No relationship-driven behaviour ships: the data exists; its consumers
-  are SIM-037/049/050's.
+- No relationship-driven behaviour ships: the data exists; SIM-036 passed
+  it into the decision context (score-inert), and the arithmetic and the
+  other consumers are SIM-037/049/050's.
 - No persistence: relationships live and die with the world.
 
 ## References
 
 - Proposal:
-  [sim-035-relationships-and-trust.md](../proposals/sim-035-relationships-and-trust.md)
+  [sim-035-relationships-and-trust.md](../proposals/sim-035-relationships-and-trust.md),
+  [sim-036-attribute-modifiers.md](../proposals/sim-036-attribute-modifiers.md)
+  (the decision seam's plumbing, D5/ruling 13)
 - Ticket: [#35 — SIM-035](https://github.com/ajare/barricade/issues/35)
 - Tests: `tests/test_relationships.cpp` (tag `[relationships]`; the
   scenario cases carry `[relationship-scenario]`)
@@ -291,7 +304,9 @@ map.
   [personality.md](personality.md) (the definition-side data whose billing
   this ticket corrects — SIM-035 reads neither),
   [turn-resolution.md](turn-resolution.md) (the canonical order — unchanged:
-  relationships add no system)
+  relationships add no system),
+  [attribute-modifiers.md](attribute-modifiers.md) (the seam's first
+documentation — resolution, inertness, the mirror-shape loop)
 - Precedents: [psychology.md](psychology.md) (the mutation path and the
   cause-agnostic event), [knowledge.md](knowledge.md) (the map component,
   the fail-closed queries and the cleanup handler),

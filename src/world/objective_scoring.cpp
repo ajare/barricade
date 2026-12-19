@@ -40,21 +40,45 @@ PerTypeTerms perTypeTermsFor(ObjectiveType type,
 /// one arithmetic site below — \c (1 − fear × damping) scales it, so fear
 /// 0 is the identity (multiply-by-1.0f is exact: every pre-SIM-033 score
 /// is bit-identical under the neutral context) and a frightened agent
-/// weighs risk-attractive goals lower relative to safe ones. No other
-/// factor reads the context.
+/// weighs risk-attractive goals lower relative to safe ones. SIM-036:
+/// bravery shifts the same raw (centred multiplier, composed after the
+/// fear damping in pinned order) and leadership shifts the **benefit** raw
+/// of the social goal types; no other factor reads the context.
 UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
                               float commitment,
                               const EvaluationTerms &terms,
                               const EvaluationContext &context) noexcept {
   const PerTypeTerms row = perTypeTermsFor(type, terms);
-  // The risk damping (SIM-033 §3.5): the fraction passes through the
-  // existing fail-closed normaliser first (non-finite → 0 → no
-  // modulation), then scales the clamped prior. At fear 0 the factor is
-  // (1 − 0) = 1.0 exactly and the double clamp is idempotent — bit-
-  // identical to the un-damped value.
+  // The risk composition (SIM-033 §3.5 + SIM-036 D3), order pinned
+  // fear → bravery → clamp: the fear fraction passes through the existing
+  // fail-closed normaliser first (non-finite → 0 → no modulation), then
+  // scales the clamped prior; the centred bravery multiplier
+  // (1 + (f − 0.5) × 2 × w) scales the fear-damped product. Neutral fear
+  // and neutral bravery are each × 1.0f exactly, so the neutral context
+  // reproduces the pre-SIM-033 factor bit-identically (multiply-by-1.0f
+  // is exact; left-to-right association is the documented order).
   const float fear = kUnitClamp(context.fearFraction);
-  const float risk =
-      kUnitClamp(kUnitClamp(row.risk) * (1.0f - fear * kFearRiskDamping));
+  const float bravery =
+      attributeFraction(context.attributes.get(AttributeKind::kBravery));
+  const float braveryRiskMod =
+      1.0f + (bravery - 0.5f) * 2.0f * kBraveryRiskWeight;
+  const float risk = kUnitClamp(kUnitClamp(row.risk) *
+                                (1.0f - fear * kFearRiskDamping) *
+                                braveryRiskMod);
+  // The benefit modulation (SIM-036 D4): leadership shifts the benefit raw
+  // of social/coordination types only (kSocialObjectiveTypes is the
+  // declaration; a garbage type is not social — fail-closed). Neutral
+  // leadership is × 1.0f exactly, so every non-social type and every
+  // neutral-leadership evaluation is bit-identical to the unmodulated
+  // value.
+  const float leadership =
+      attributeFraction(context.attributes.get(AttributeKind::kLeadership));
+  const float leadershipBenefitMod =
+      1.0f + (leadership - 0.5f) * 2.0f * kLeadershipSocialBenefitWeight;
+  const float benefit = kIsSocialObjective(type)
+                            ? kUnitClamp(kUnitClamp(row.benefit) *
+                                         leadershipBenefitMod)
+                            : kUnitClamp(row.benefit);
   // Deduced-size array + size assert (the kGenerationRules precedent,
   // applied locally): a new factor whose raw entry is forgotten here would
   // otherwise value-initialise to 0.0f — silently invisible, the same
@@ -62,12 +86,13 @@ UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
   // closes (SIM-022 §7, review MAJOR-1). The assert makes the omission a
   // build-breaking act at this site.
   const float raws[] = {
-      kUnitClamp(priority),     // kPriority
-      kUnitClamp(urgency),      // kUrgency
-      kUnitClamp(row.benefit),  // kExpectedBenefit
-      risk,                     // kRisk (damped by fear, above)
-      kUnitClamp(row.effort),   // kTimeEffort
-      kUnitClamp(commitment)};  // kCommitment
+      kUnitClamp(priority), // kPriority
+      kUnitClamp(urgency),  // kUrgency
+      benefit,              // kExpectedBenefit (leadership-modulated for
+                            //   social types, above)
+      risk,                 // kRisk (fear-damped, bravery-modulated, above)
+      kUnitClamp(row.effort), // kTimeEffort
+      kUnitClamp(commitment)}; // kCommitment
   static_assert(std::size(raws) == kUtilityFactorCount,
                 "scoreFromFactors must supply one raw per UtilityFactor, in "
                 "kAllUtilityFactors order — a missing entry would "

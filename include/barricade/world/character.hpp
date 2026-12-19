@@ -62,6 +62,7 @@
 #include "barricade/world/attribute.hpp"
 #include "barricade/world/personality.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -326,6 +327,31 @@ const AgentState *findAgent(const WorldState &world, EntityId id) noexcept;
 /// signature change. Only \c CharacterState resolves for now.
 const AttributeSet *findAttributeSet(const WorldState &world,
                                      EntityId id) noexcept;
+
+/// \brief The agent's seven attributes as [0, 1] fractions (SIM-036).
+///
+/// The centralised resolution every attribute consumer reads through:
+/// \c findAttributeSet + \c attributeFraction per kind, in \c
+/// kAllAttributes order — one path, one scale rule, no call site
+/// re-deriving the component → catalog → definition chain.
+///
+/// **Fail-closed to the neutral set.** Where the set cannot be resolved
+/// (invalid, stale, foreign or garbage tokens, dead entities, live
+/// entities without a \c CharacterState — \c findAttributeSet's whole
+/// fail-safe battery) the answer is all \c kNeutralAttributeValue
+/// fractions (0.5f): unresolvable means *average*, never extreme —
+/// \c AttributeSet::neutral()'s doctrine, and exact under every centred
+/// consumer formula (\c attributeFractionNormalised's neutral branch).
+/// This differs deliberately from SIM-033's .cpp-local \c
+/// braveryFractionOf (fail-closed 0.0f — fear's shipped neutral, "no
+/// fear"); that resolver predates this doctrine and stays as shipped.
+///
+/// The parameter is \c EntityId per the \c findAgent precedent: a \c
+/// CharacterId converts implicitly, and SIM-039's threats resolve through
+/// the same signature once their state arm extends \c findAttributeSet —
+/// no signature change.
+std::array<float, kAttributeCount> attributeFractionsOf(const WorldState &world,
+                                                        EntityId id) noexcept;
 
 /// \brief The personality of the agent's definition, or \c nullptr.
 ///

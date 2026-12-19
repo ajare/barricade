@@ -50,6 +50,7 @@
 
 #include "barricade/core/ids.hpp"
 #include "barricade/world/action.hpp"
+#include "barricade/world/attribute.hpp"
 #include "barricade/world/door.hpp"
 #include "barricade/world/navigation.hpp"
 #include "barricade/world/objective.hpp"
@@ -66,16 +67,60 @@ namespace barricade {
 // Bounds (proposal D9)
 // ---------------------------------------------------------------------------
 
+/// \brief The shipped plan-length cap — the value \c PlanningBounds
+///   defaulted to, named for SIM-036's \c planningBoundsFor (the
+///   neutral-preserving baseline the attribute function scales from).
+inline constexpr std::size_t kDefaultPlanningMaxSteps = 32;
+
+/// \brief The shipped visited-state cap — \c planningBoundsFor never scales
+///   it (only plan reach degrades with intelligence; state budget is
+///   search-cost policy, SIM-025 D9).
+inline constexpr std::size_t kDefaultPlanningMaxStates = 4096;
+
 /// \brief The search's termination bounds — generous for M2, caller-
 /// tunable; exceeding either yields \c kNoPlan with \c kDepthLimit, so a
 /// bounded search always terminates *decisively* (no hang, no unbounded
 /// memory; no wall-clock bounds — determinism forbids timing dependence).
 struct PlanningBounds {
-  std::size_t maxSteps = 32;    ///< Plan-length cap: nodes at the cap are
-                                ///< not expanded.
-  std::size_t maxStates = 4096; ///< Visited-state cap: a new state past it
-                                ///< ends the search.
+  std::size_t maxSteps = kDefaultPlanningMaxSteps; ///< Plan-length cap:
+                                                   ///< nodes at the cap are
+                                                   ///< not expanded.
+  std::size_t maxStates = kDefaultPlanningMaxStates; ///< Visited-state cap:
+                                                     ///< a new state past it
+                                                     ///< ends the search.
 };
+
+/// \brief Intelligence-scaled search bounds (SIM-036 D7).
+///
+/// Problem-solving **capacity** as search reach: an agent that cannot plan
+/// long chains gets fewer steps to search them in, and the bounded search
+/// reports it decisively (\c kNoPlan / \c kDepthLimit — no hang, no
+/// unbounded memory, SIM-025's termination guarantee). The fraction is
+/// sanitised through \c attributeFractionNormalised; at or above neutral
+/// (50) the shipped default caps apply exactly, bit-for-bit; below
+/// neutral \c maxSteps shrinks linearly toward a floor of 1 (\c
+/// max(1, round(32 × 2f))) while \c maxStates is untouched. **Shrink-only
+/// by design** (SIM-036 proposal Q4): the shipped caps are "generous for
+/// M2", and expanding them above neutral would multiply worst-case search
+/// for no acceptance criterion — the meaningful half of "planning
+/// quality" is degradation, not super-search. Pure and \c constexpr:
+/// no world, no agent — the caller (the plan manager's context
+/// construction) resolves the planner's own definition through
+/// \c attributeFractionsOf.
+constexpr PlanningBounds planningBoundsFor(
+    float intelligenceFraction) noexcept {
+  const float intelligence = attributeFractionNormalised(intelligenceFraction);
+  if (intelligence >= 0.5f) {
+    return PlanningBounds{}; // Neutral or above: the default caps.
+  }
+  const float steps =
+      static_cast<float>(kDefaultPlanningMaxSteps) * 2.0f * intelligence;
+  std::size_t maxSteps = static_cast<std::size_t>(steps + 0.5f);
+  if (maxSteps < 1) {
+    maxSteps = 1; // The floor: even a mind at zero gets one step.
+  }
+  return PlanningBounds{maxSteps, kDefaultPlanningMaxStates};
+}
 
 // ---------------------------------------------------------------------------
 // The planning context (proposal §3.1) — the structural boundary

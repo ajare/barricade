@@ -51,6 +51,7 @@
 /// iterate \c kAllAttributes, so coverage follows automatically.
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -67,7 +68,9 @@ namespace barricade {
 ///
 /// Each attribute is a relative capability on the 0--100 scale. The
 /// per-kind comments record which milestone reads which attribute —
-/// documentation of intent, not wiring: SIM-036 owns the mappings.
+/// documentation of intent, not wiring: SIM-036 owns the mappings
+/// (shipped — the consumer sites and the recorded-not-built halves live
+/// in docs/systems/attribute-modifiers.md).
 /// Closed and append-only: \c kCount is a sentinel, \c kAllAttributes
 /// lists every kind in declaration order, and the \c static_assert below
 /// catches any omission at compile time.
@@ -229,6 +232,50 @@ private:
 /// clamps nor rejects (a silent repair would be a second scale rule).
 constexpr float attributeFraction(AttributeValue value) noexcept {
   return static_cast<float>(value) / static_cast<float>(kMaxAttributeValue);
+}
+
+/// \brief The consumer-side normaliser: sanitise a hand-supplied fraction
+/// before a centred consumer formula reads it (SIM-036).
+///
+/// The four public attribute-modifier functions (\c effectivePerceptionRange,
+/// \c movementSpeed, \c planningBoundsFor, \c exertionScale) take fractions
+/// as values — the same purity discipline as \c attributeFraction — so a
+/// caller can hand them anything. This is the one rule keeping that open
+/// door fail-closed:
+///
+/// - a value within [0, 1] passes through bit-exactly (every
+///   \c attributeFraction result and every \c attributeFractionsOf entry);
+/// - a finite value outside [0, 1] clamps to the bound ("maximally aware"
+///   survives — the \c kUnitClamp philosophy: the exact magnitude was
+///   out-of-scale anyway);
+/// - a **non-finite** value (NaN, ±inf) becomes the neutral 0.5f: the
+///   no-modulation input of every centred consumer formula
+///   (\c 1 + (f − 0.5) × 2 × w), so a broken input cannot fail a domain
+///   open — e.g. a NaN perception range would make \c separation > range
+///   false for every target, silently detecting everyone.
+///
+/// The neutral fallback matches \c attributeFractionsOf's fail-closed
+/// doctrine (an unresolvable agent is average, never extreme) and
+/// \c AttributeSet::neutral()'s billing ("unauthored means average, not
+/// degenerate"). Valid inputs — every value a resolver or a validated set
+/// can produce — never reach the branches, so the normaliser is free for
+/// hot consumer sites.
+constexpr float attributeFractionNormalised(float fraction) noexcept {
+  if (std::isfinite(fraction)) {
+    // Finite out-of-range clamps to the bound (the kUnitClamp philosophy:
+    // "maximally aware" survives — the exact magnitude was out of scale
+    // anyway).
+    if (fraction < 0.0f) {
+      return 0.0f;
+    }
+    if (fraction > 1.0f) {
+      return 1.0f;
+    }
+    return fraction;
+  }
+  // NaN fails both bounds; ±inf fails one. Neutral is the no-effect
+  // input of every centred formula.
+  return 0.5f;
 }
 
 } // namespace barricade

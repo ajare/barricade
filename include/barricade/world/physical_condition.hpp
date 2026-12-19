@@ -36,7 +36,12 @@
 /// over the scenario. The separation is structural: no code path derives
 /// one from another, and \c conditionPermitsAction's signature takes the
 /// condition value alone — independence from attributes is a type fact,
-/// not a convention. Condition says how the body *currently allows* the
+/// not a convention. SIM-036's one contact is the exertion side: \c
+/// applyActionConditionEffects scales the positive (exertion) deltas by
+/// the agent's strength (\c exertionScale), while the rule keeps its
+/// condition-only signature — feasibility follows indirectly (weaker
+/// agents tire into the same gate sooner), and recovery deltas pass
+/// unscaled. Condition says how the body *currently allows* the
 /// agent to act.
 ///
 /// \par The rule and the two questions
@@ -87,6 +92,7 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/status.hpp"
 #include "barricade/world/action.hpp"
+#include "barricade/world/attribute.hpp"
 
 #include <array>
 #include <cstddef>
@@ -289,6 +295,35 @@ inline constexpr ConditionValue kMinHealthForAction = 25;
 /// or above cannot attempt exertion. Same isolation as
 /// \c kMinHealthForAction.
 inline constexpr ConditionValue kMaxFatigueForAction = 90;
+
+/// \brief How strongly strength scales exertion (SIM-036 D8).
+///
+/// **Gameplay placeholder** (SIM-036 proposal, flagged): \c exertionScale
+/// is the inverted centred multiplier \c (1 − (f − 0.5) × 2 × this) —
+/// neutral (50) is \c × 1.0f exactly; strength 100 halves the exertion
+/// delta, strength 0 raises it by half. One number, isolated here,
+/// editable in one place (the SIM-032 Q3 precedent).
+inline constexpr float kStrengthExertionWeight = 0.5f;
+
+/// \brief The exertion scale from an agent's strength fraction (SIM-036 D8).
+///
+/// Stronger agents tire less from the same physical action: the scale is
+/// applied to the positive (exertion) deltas of \c kActionConditionEffects
+/// at the module's single mutation path (\c applyActionConditionEffects).
+/// **Feasibility follows through the existing gate, deliberately** —
+/// \c conditionPermitsAction keeps its condition-only signature (SIM-032's
+/// "independence from attributes is a type fact" survives): a weak agent
+/// exhausts sooner and is refused by the *same* gate sooner, so the
+/// ticket's "feasibility and exertion" arrive with one mechanism and no
+/// duplicated gate. Negative (recovery) deltas pass unscaled — recovery is
+/// the reserved treatment channel (SIM-051), not strength-governed
+/// exertion. The fraction is sanitised through
+/// \c attributeFractionNormalised; pure and \c constexpr: no world, no
+/// agent.
+constexpr float exertionScale(float strengthFraction) noexcept {
+  const float strength = attributeFractionNormalised(strengthFraction);
+  return 1.0f - (strength - 0.5f) * 2.0f * kStrengthExertionWeight;
+}
 
 /// \brief Whether each action kind is gated by physical condition, indexed
 ///   by \c ActionKind (completeness-asserted).

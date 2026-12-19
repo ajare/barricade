@@ -943,21 +943,33 @@ TEST_CASE("fear-scenario: fear damps the risk factor in the world-driven "
   REQUIRE(gapFrightened < gapCalm);
 
   // The chain wiring: the traced chain resolves the world's fear into the
-  // context itself — its recorded scores carry the damped raw.
+  // context itself — its recorded scores carry the damped raw. SIM-036:
+  // the chain resolves the agent's attribute set too, so the manual
+  // comparison mirrors the full resolution (fear + attributes): the
+  // hand-computed 0.15f above is the scorer's arithmetic under a
+  // fear-only context; the chain's context is the hero's authored one
+  // (bravery 0 → the centred risk multiplier rides along).
+  EvaluationContext resolvedContext{fearFraction(world, fx.heroId)};
+  if (const AttributeSet *attributes = findAttributeSet(world, fx.heroId)) {
+    resolvedContext.attributes = *attributes;
+  }
+  const ObjectiveScoreSet chainMirror =
+      scoreObjectiveSet(set, kDefaultEvaluationTerms, resolvedContext);
   const SelectionDiagnostics pipeline =
       runDecisionSelectionTraced(world, fx.heroId);
   REQUIRE(pipeline.scores.size() ==
           calm.held.size() + calm.generated.size());
   REQUIRE(bitsEqual(pipeline.scores[investigateIndex].factors[riskF].raw,
-                    0.15f));
+                    chainMirror.held[investigateIndex].factors[riskF].raw));
 }
 
 // ---------------------------------------------------------------------------
 // T16 — Neutral compatibility, end to end
 // ---------------------------------------------------------------------------
 
-TEST_CASE("fear-scenario: a fear-silent world scores and decides exactly "
-          "as before SIM-033",
+TEST_CASE("fear-scenario: a fear-silent world's chain scores equal the "
+          "manual resolution of the same state — SIM-036's attributes ride "
+          "the context too",
           "[fear-scenario]") {
   Fixture fx;
   WorldState &world = fx.world();
@@ -974,12 +986,20 @@ TEST_CASE("fear-scenario: a fear-silent world scores and decides exactly "
               StayTarget{}, ObjectiveSource::kPlayer, 0.6f, stayId) ==
           ObjectiveInsertResult::kInserted);
 
-  // The manual neutral scoring and the chain's recorded scores agree
-  // bit-for-bit — the chain's context resolution is the neutral value,
-  // so every score equals its pre-SIM-033 computation.
+  // The manual scoring and the chain's recorded scores agree bit-for-bit —
+  // the chain's context resolution mirrors the manual one. SIM-036: the
+  // chain resolves the hero's authored attribute set too (the hero is
+  // bravery 0 — not neutral), so the manual context carries it; the
+  // pre-SIM-033 bit-identity now lives at the formula level (a neutral
+  // attribute set is × 1.0f exactly — pinned per domain by the
+  // attribute-modifiers suite).
   const ObjectiveCandidateSet set = collectObjectiveCandidates(world, fx.heroId);
+  EvaluationContext resolvedContext{fearFraction(world, fx.heroId)};
+  if (const AttributeSet *attributes = findAttributeSet(world, fx.heroId)) {
+    resolvedContext.attributes = *attributes;
+  }
   const ObjectiveScoreSet manual =
-      scoreObjectiveSet(set, kDefaultEvaluationTerms, EvaluationContext{});
+      scoreObjectiveSet(set, kDefaultEvaluationTerms, resolvedContext);
   const SelectionDiagnostics pipeline =
       runDecisionSelectionTraced(world, fx.heroId);
   REQUIRE(pipeline.scores.size() >= manual.held.size());

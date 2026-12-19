@@ -77,7 +77,7 @@ its age exceeds that fact kind's window:
 
 | Piece | Role |
 |---|---|
-| `kKnowledgeStaleDuration` | the default window (30 s; the seam SIM-030 attributes replace) |
+| `kKnowledgeStaleDuration` | the default window (30 s; the seam SIM-030 attributes reserved — **deferred** by SIM-036 D10, see below) |
 | `kFactStaleDurations` | per-fact-kind windows, indexed by `KnowledgeFact` (M1: every kind defaults) |
 | `staleDurationFor(fact)` | the lookup (fail-closed on the sentinel) |
 | `factIsStale(entry, fact, now)` | `age > window` — stale is *strictly* past the window (an age equal to it is still fresh, deliberately the other way round from the range gate) |
@@ -93,6 +93,19 @@ of `(lastObserved, window, now)`.
 There is deliberately no per-record TTL on `Observation`: staleness is a
 relationship between a record and *now*, not a property of the record, and
 reliability policy belongs to the knowledge layer, not perception.
+
+**The awareness seam is deferred, with a record** (SIM-036 D10).
+`kKnowledgeStaleDuration` was billed among the three named-constant seams
+attributes replace (SIM-030's proposal), and SIM-036 shipped the other two
+(`kPerceptionRange`, `kDefaultMovementSpeed`) as neutral anchors of
+attribute-scaled functions — but not this one. A fact's staleness window is
+memory retention, downstream of detection, and the ticket's awareness
+domain is "perception and detection calculations"; wiring it would mean
+per-agent resolution inside knowledge's query and prune paths (consulted
+by planner, generation and executor) for a mapping the ticket does not ask
+for. Awareness → per-agent windows stays a future ruling; the deferral is
+recorded here and in `knowledge.hpp`'s seam note so the reservation does
+not rot silently.
 
 ## Belief versus truth
 
@@ -128,8 +141,11 @@ M1 knowledge is deliberately small:
   SIM-047's territory, communication).
 - Two fact kinds (`kPosition`, `kRoom`), both on the default window;
   per-entity staleness overrides are not proposed.
-- Constant confidence (`1.0f`) until attribute-driven perception (SIM-030)
-  gives the field graded semantics.
+- Constant confidence (`1.0f`) — SIM-036 gave perception its attribute
+  half (the detection range); confidence stays flat until a ticket gives
+  the field graded semantics.
+- No attribute-modulated staleness — the deferral above (SIM-036 D10);
+  awareness → per-agent windows is a future ruling, not a silent gap.
 - `knownRooms` cumulative and never aged; the observation log unbounded.
 - The destroy-invalidation walk is O(K) per destroyed entity (K =
   knowledge holders at that moment) — fine at M1 scale; a note on record
@@ -142,7 +158,9 @@ M1 knowledge is deliberately small:
 
 ## References
 
-- Proposal and decisions: `docs/proposals/sim-014-character-knowledge.md`
+- Proposal and decisions: `docs/proposals/sim-014-character-knowledge.md`,
+  `docs/proposals/sim-036-attribute-modifiers.md` (the deferred staleness
+  seam, D10)
 - Tests: `tests/test_knowledge.cpp`
 - Related: `docs/systems/perception.md` (the observation channel this
   subscribes to), `docs/systems/characters.md` (the authoritative location

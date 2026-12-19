@@ -164,12 +164,19 @@ system. Identical operation sequences on identically seeded worlds produce
 bit-identical position histories and event logs — pinned by
 `tests/test_movement.cpp`.
 
-## Speed seam
+## Speed: the agility-scaled budget (SIM-036)
 
-`kDefaultMovementSpeed = 1.0` m/s is a single constant read at step time;
-per-character speeds (from `CharacterProperties`, SIM-030/032) replace the
-read without touching the loop. The doorway clearance `kDoorwayClearance`
-is geometry, not speed, and stays a constant.
+The budget is `movementSpeed(agilityFraction) × elapsed`, where
+`movementSpeed` is `kDefaultMovementSpeed × (1 + (f − 0.5) × 2 ×
+kAgilitySpeedWeight)` — 0.5–1.5 m/s over the authored range, neutral
+(agility 50) exactly `1.0` m/s. The agent's own definition resolves
+through `attributeFractionsOf` (fail-closed to the neutral set — exactly
+the pre-SIM-036 baseline); the multiply happens per agent inside the
+existing token-ordered loop, so movement reads no cross-agent state and
+determinism holds by construction. `kDefaultMovementSpeed` survives as the
+neutral anchor, not as the read. The doorway clearance `kDoorwayClearance`
+is geometry, not speed, and stays a constant. See
+[attribute-modifiers.md](attribute-modifiers.md) (D9).
 
 ## Boundaries
 
@@ -178,21 +185,28 @@ is geometry, not speed, and stays a constant.
 - **No steering or avoidance**: legs are straight segments validated
   against room interiors; door-aware routing is navigation's, not
   movement's.
-- **No per-character speeds yet** — the seam exists, the properties do
-  not (SIM-030/032).
+- **No evasion** — agility's second ticket domain is recorded, not built:
+  no evasion mechanic exists (SIM-045 owns hiding/detection interactions);
+  the hook is agility as a target-side detection term alongside stealth, or
+  a dodge roll (SIM-036's change-map entry).
 - **No door events**: the doors.md boundary stands; restoration is
   silent bookkeeping.
 - **No multi-floor or elevation**: one shared coordinate plane
   (characters.md).
-- **Extension points**: the speed seam, and the per-agent time anchor
-  (a future stamina system could gate `budget` without touching the
-  loop).
+- **Extension points**: the per-agent time anchor (a future stamina system
+  could gate `budget` without touching the loop); the speed read is now
+  attribute-driven (SIM-036), so further speed shaping lands in
+  `movementSpeed`, not at the budget site.
 
 ## References
 
 - Ticket: [#12 — SIM-012](https://github.com/ajare/barricade/issues/12)
-- Proposal: `docs/proposals/sim-012-movement-system.md`
+- Proposal: `docs/proposals/sim-012-movement-system.md`,
+  `docs/proposals/sim-036-attribute-modifiers.md` (the agility-scaled
+  budget, D9)
 - Tests: `tests/test_movement.cpp` (tag `[movement]`),
+  `tests/test_attribute_modifiers.cpp` (the speed arithmetic and arrival
+  timing),
   `tests/test_navigation.cpp` (tag `[navigation]` — the edge-overload and
   door-index amendments)
 - Related: [turn-resolution.md](turn-resolution.md) (the canonical turn

@@ -128,6 +128,16 @@ completion only. Negative deltas are the **reserved recovery channel**:
 SIM-051's medical actions and any later rest mechanics express treatment
 through the same operation.
 
+**Strength scales the exertion deltas** (SIM-036 D8): at the mutation
+path, each positive (exertion) delta is multiplied by
+`exertionScale(strengthFraction)` — `1 − (f − 0.5) × 2 × 0.5`, so strength
+100 halves the delta and strength 0 raises it by half — rounded with
+`lround` (half away from zero; the neutral scale is exact, `delta × 1.0 ⇒
+lround(delta) ⇒ the shipped delta`). Negative (recovery) deltas pass
+unscaled: recovery is treatment, not strength-governed exertion. The table
+itself is untouched — the scale is one multiplier at the single place the
+table lands.
+
 ## The mutation path: `applyConditionDelta`
 
 ```cpp
@@ -156,7 +166,14 @@ producer knows, and diagnostics read the stream.
 `applyActionConditionEffects(world, id, kind)` reads the effect table and
 routes each entry through the operation — the clamping and event rules are
 `applyConditionDelta`'s, not duplicated. The executor calls it at
-successful completion only.
+successful completion only. Since SIM-036 the path scales positive
+(exertion) deltas by the agent's own `exertionScale` (the definition
+resolves through `attributeFractionsOf` — fail-closed to the neutral set,
+which is `× 1.0` exactly); the executor's two call sites needed no change,
+because they already route here. The gate (`conditionPermitsAction`) keeps
+its condition-only signature — feasibility follows *indirectly*: weaker
+agents tire into the same gate sooner. See
+[attribute-modifiers.md](attribute-modifiers.md) (D8).
 
 ## The query: `findPhysicalCondition`
 
@@ -206,6 +223,11 @@ the goal unreachable while the body refuses), a transient one is abandoned.
   land as one more single function at the planner's step-cost sites
   (SIM-032 D11). The AC is "infeasible *or* more costly" — the refusal
   half is the load-bearing one today.
+- **No strength in the gate.** SIM-036's one contact with this module is
+  the exertion scale at the mutation path; `conditionPermitsAction` keeps
+  its condition-only signature (SIM-032's type fact survives — a test
+  pins it). Strength reaches feasibility indirectly, through the fatigue
+  the scaled exertion accumulates into the existing threshold.
 - **No recovery policy.** `kWait` ships empty; restoration is SIM-051's
   territory (Q4). The rule decides what the boundaries mean; nothing yet
   moves a body back across them.
@@ -261,14 +283,17 @@ identical state and event stream. No RNG, no clock.
 ## References
 
 - Proposal:
-  [sim-032-physical-condition.md](../proposals/sim-032-physical-condition.md)
+  [sim-032-physical-condition.md](../proposals/sim-032-physical-condition.md),
+  [sim-036-attribute-modifiers.md](../proposals/sim-036-attribute-modifiers.md)
+  (the exertion scale, D8)
 - Ticket: [#32 — SIM-032](https://github.com/ajare/barricade/issues/32)
 - Code: `include/barricade/world/physical_condition.hpp`,
   `src/world/physical_condition.cpp`, `src/world/character.cpp` (spawn
   attach), `src/world/goap_planner.cpp` + `src/world/action_executor.cpp`
   (the two integration calls), `include/barricade/world/events.hpp`
   (`PhysicalConditionChanged`)
-- Tests: `tests/test_physical_condition.cpp` (tag `[physical-condition]`)
+- Tests: `tests/test_physical_condition.cpp` (tag `[physical-condition]`),
+  `tests/test_attribute_modifiers.cpp` (the exertion scaling)
 - Related: [characters.md](characters.md) (the definition/runtime split and
   the spawn attach family), [attributes.md](attributes.md) (SIM-030's
   capability layer), [personality.md](personality.md) (SIM-031's tendency

@@ -108,9 +108,15 @@ class WorldState; ///< Free functions below take it by reference only.
 /// A placeholder for M1 (proposal D2): long enough that same-step
 /// re-observations and short harness runs never age by accident, short
 /// enough that staleness is observable within a few steps of movement. A
-/// named constant — the seam SIM-030 attributes replace, exactly like \c
-/// kPerceptionRange and \c kDefaultMovementSpeed. Every fact kind in \c
-/// kFactStaleDurations defaults to it.
+/// named constant — the seam SIM-030 attributes replace. SIM-036 shipped
+/// the other two seams (\c kPerceptionRange, \c kDefaultMovementSpeed) as
+/// neutral anchors of attribute-scaled functions but **deferred this one**
+/// (SIM-036 proposal D10): a fact's staleness window is memory retention —
+/// downstream of detection — and the ticket's awareness domain is
+/// "perception and detection calculations". Awareness → per-agent windows
+/// stays a future ruling; this note records the deferral so the reservation
+/// does not rot silently. Every fact kind in \c kFactStaleDurations
+/// defaults to it.
 inline constexpr SimDuration kKnowledgeStaleDuration{30};
 
 // ---------------------------------------------------------------------------

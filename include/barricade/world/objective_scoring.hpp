@@ -119,7 +119,9 @@
 /// are \c noexcept; the set-level one is vector-returning, the
 /// codebase-wide posture). An empty set scores to an empty scored set.
 
+#include "barricade/world/attribute.hpp"
 #include "barricade/world/objective_candidates.hpp"
+#include "barricade/world/relationship.hpp"
 
 #include <cstddef>
 #include <iterator>
@@ -409,22 +411,27 @@ constexpr float kUnitClamp(float value) noexcept {
 /// \brief The agent-state half of the decision context: what the agent
 ///   brings to the evaluation, beside the terms' model half.
 ///
-/// One field today — \c fearFraction, the agent's fear as a [0, 1] value
-/// (SIM-033's \c fearFraction resolver, fail-closed 0.0f where the
-/// component cannot be resolved). The default is **neutral** (fear 0):
-/// every score computed without a context equals its pre-SIM-033 value
-/// bit-identically, because the damping below multiplies by
-/// \c (1 − 0 × damping) = 1.0f exactly.
+/// Three fields ship: \c fearFraction (SIM-033), the \c attributes set and
+/// \c towardTarget (SIM-036, by owner ruling — the decision context carries
+/// attributes, fear and relationships; at minimum they are passed into the
+/// choosing path even where the arithmetic lands later). Every default is
+/// **neutral**: every score computed without a context equals its
+/// pre-extension value bit-identically — fear 0's damping is \c × 1.0f
+/// exactly, the neutral attribute set's centred modulations are \c × 1.0f
+/// exactly, and \c towardTarget carries no arithmetic until SIM-037.
 ///
 /// Plain data — trivially copyable, aggregate, the \c EvaluationTerms
 /// discipline. Later tickets extend it additively with neutral defaults
-/// (SIM-037's personality/relationship/condition fields; SIM-036's
-/// attribute fields): each field's absence is the neutral behaviour, so
-/// adding one never changes a score computed without it. The context is a
-/// **value the caller supplies** — the world-side resolution happens at
-/// the chain tier (SIM-029's traced chain reads \c fearFraction from the
-/// world), and the scorer's purity is untouched (no world, no agent, no
-/// clock in any signature).
+/// (SIM-037's personality/condition fields): each field's absence is the
+/// neutral behaviour, so adding one never changes a score computed without
+/// it. The context is a **value the caller supplies** — the world-side
+/// resolution happens at the chain tier (SIM-029's traced chain resolves
+/// \c fearFraction from the world, \c findAttributeSet for the attribute
+/// set, and \c findRelationship per candidate for \c towardTarget), and
+/// the scorer's purity is untouched (no world, no agent, no clock in any
+/// signature). The include direction holds: \c attribute.hpp and
+/// \c relationship.hpp are world-free value modules (both forward-declare
+/// \c WorldState), so this header still cannot name a world type.
 ///
 /// Why fear rides risk and is not a seventh factor: fear is per-agent,
 /// so its raw would be constant across one evaluation set — a constant
@@ -434,13 +441,44 @@ constexpr float kUnitClamp(float value) noexcept {
 /// harder in absolute terms than a low-risk one), which is exactly the
 /// ticket's "input to decision evaluation rather than directly forcing an
 /// action" (SIM-033 proposal §3.5; Q2 records the risk-semantics
-/// assumption).
+/// assumption). Bravery (risk) and leadership (social benefit) ride the
+/// same relatively-moving shape for the same reason; \c towardTarget's
+/// future arithmetic must respect it too (a per-candidate constant is
+/// decision-inert across the set — SIM-037's design space).
 struct EvaluationContext {
   float fearFraction = 0.0f; ///< The agent's fear in [0, 1]; normalised at
                              ///< the arithmetic site (\c kUnitClamp —
                              ///< non-finite fails closed to 0, i.e. no
                              ///< modulation). Default-initialised neutral:
                              ///< an unmentioned context is fear 0.
+
+  AttributeSet attributes =
+      AttributeSet::neutral(); ///< The agent's authored attribute set
+                               ///< (SIM-036). All seven ride in; the
+                               ///< scorer's arithmetic reads exactly two —
+                               ///< bravery (risk) and leadership (social
+                               ///< benefit) — the other five are inert at
+                               ///< the scorer by design (their effects live
+                               ///< in the responsible systems). The default
+                               ///< is the neutral set: every score computed
+                               ///< without an authored set is bit-identical
+                               ///< to the pre-SIM-036 value (the centred
+                               ///< modulations are \c × 1.0f exactly at
+                               ///< fraction 0.5).
+
+  Relationship towardTarget =
+      Relationship::neutral(); ///< The agent's relationship toward **this
+                               ///< candidate's target** (SIM-036, owner
+                               ///< ruling; SIM-035's directed-pair value).
+                               ///< Resolved per candidate at the chain tier
+                               ///< through \c findRelationship — an
+                               ///< \c EntityTarget's agent when the
+                               ///< candidate carries one, neutral for every
+                               ///< other target payload and every fail-safe
+                               ///< miss (absent pair *is* neutral). The
+                               ///< default is neutral. **Score-inert until
+                               ///< SIM-037**: no arithmetic reads it yet,
+                               ///< and the suite pins the inertness.
 };
 
 static_assert(std::is_trivially_copyable_v<EvaluationContext>,
@@ -462,6 +500,64 @@ static_assert(std::is_aggregate_v<EvaluationContext>,
 /// (SIM-033 Q2: if review rules repulsion semantics, this single site
 /// flips).
 inline constexpr float kFearRiskDamping = 0.75f;
+
+// ---------------------------------------------------------------------------
+// The attribute modulations — SIM-036
+// ---------------------------------------------------------------------------
+
+/// \brief How strongly bravery shifts the risk factor's raw.
+///
+/// **Gameplay placeholder** (SIM-036 proposal D3, flagged): the risk raw
+/// is scaled by the centred multiplier \c (1 + (braveryFraction − 0.5) ×
+/// 2 × this), composed with the fear damping in pinned order (fear →
+/// bravery → \c kUnitClamp). Neutral bravery (0.5) is \c × 1.0f exactly;
+/// bravery 100 scales risk by \c (1 + this), bravery 0 by \c (1 − this).
+/// One number, isolated here, editable in one place (the SIM-032 Q3 /
+/// SIM-033 Q4 precedent). The centred shape reads as *bravery strengthens
+/// the risk pull, timidity weakens it* — the personality-side counterweight
+/// to the shipped fear damping (risk is a pull, not a penalty:
+/// psychology.md's SIM-033 billing) — never immunity, never a probability
+/// (SIM-022 §3.9's posture).
+inline constexpr float kBraveryRiskWeight = 0.25f;
+
+/// \brief How strongly leadership shifts the benefit raw of social goals.
+///
+/// **Gameplay placeholder** (SIM-036 proposal D4, flagged): the same
+/// centred shape as \c kBraveryRiskWeight, applied to the benefit raw of
+/// the goal types \c kSocialObjectiveTypes marks — "coordination" today
+/// means following-with-the-group; a future coordination goal extends the
+/// table with one entry, never a scattered conditional.
+inline constexpr float kLeadershipSocialBenefitWeight = 0.25f;
+
+/// \brief Which goal types count as social/coordination, indexed by
+///   \c ObjectiveType (completeness-asserted — the \c kActionConditionGated
+///   pattern: the enum is the policy key, the table is the declaration).
+///
+/// Today exactly \c kFollow is true: staying with the group is the one
+/// coordination goal in the shipped vocabulary. \c kStay is deliberately
+/// **not** social (SIM-036 proposal Q2): staying put is safety/holding
+/// behaviour, not coordination. Extending the table is a one-entry act
+/// when a coordination goal exists.
+inline constexpr bool kSocialObjectiveTypes[kObjectiveTypeCount] = {
+    /* kMoveToLocation */ false,
+    /* kFollow         */ true,
+    /* kStay           */ false,
+    /* kInvestigate    */ false,
+    /* kAvoidArea      */ false};
+
+static_assert(std::size(kSocialObjectiveTypes) == kObjectiveTypeCount,
+              "every ObjectiveType must have exactly one entry in "
+              "kSocialObjectiveTypes");
+
+/// \brief True iff \c type is a social/coordination goal type.
+///
+/// Fail-closed on a garbage type enumerator (the \c perTypeTermsFor
+/// posture): an out-of-range index is not social — the authored tables are
+/// compile-checked in range, so the guard is defense in depth.
+constexpr bool kIsSocialObjective(ObjectiveType type) noexcept {
+  const std::size_t index = static_cast<std::size_t>(type);
+  return index < kObjectiveTypeCount && kSocialObjectiveTypes[index];
+}
 
 // ---------------------------------------------------------------------------
 // The score and the breakdown

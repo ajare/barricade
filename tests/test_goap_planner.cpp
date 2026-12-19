@@ -825,3 +825,42 @@ TEST_CASE("Planner: planning mutates nothing", "[planner]") {
       GOAPPlanner::plan(ctxFor(fx, ObjectiveType::kMoveToLocation, toB));
   REQUIRE(resultsEqual(r1, r2));
 }
+
+// ---------------------------------------------------------------------------
+// SIM-036: intelligence-scaled search bounds (D7)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Planner: intelligence-scaled bounds degrade a 4-step plan "
+          "decisively below neutral — neutral plans it",
+          "[planner][attribute-modifiers]") {
+  // Both doors closed: reaching C needs [open, move, open, move] — the
+  // 4-step chain the depth-cap tests above use. The bounds come from
+  // planningBoundsFor — the very function the plan manager feeds the
+  // context from the planner's own intelligence.
+  ChainWorld fx;
+  const RoomTarget toC{fx.c};
+
+  // Intelligence 0 → the floor (1 step): the search terminates
+  // decisively one step short of the chain (kDepthLimit — no hang, no
+  // ambiguity; SIM-025's termination guarantee under a scaled bound).
+  const PlanResult low =
+      GOAPPlanner::plan(ctxFor(fx, ObjectiveType::kMoveToLocation, toC,
+                               planningBoundsFor(0.0f)));
+  REQUIRE(low.status == PlanStatus::kNoPlan);
+  REQUIRE(low.diagnostics.noPlan == NoPlanReason::kDepthLimit);
+
+  // Below neutral but above the floor (0.25 → 16 steps): the chain fits —
+  // the bound degrades reach, it does not break planning that fits.
+  const PlanResult mid =
+      GOAPPlanner::plan(ctxFor(fx, ObjectiveType::kMoveToLocation, toC,
+                               planningBoundsFor(0.25f)));
+  REQUIRE(mid.status == PlanStatus::kSuccess);
+
+  // Neutral → the shipped default caps, bit-for-bit: the pre-SIM-036 plan,
+  // 4 steps (shrink-only, capped at the default — SIM-036 proposal Q4).
+  const PlanResult neutral =
+      GOAPPlanner::plan(ctxFor(fx, ObjectiveType::kMoveToLocation, toC,
+                               planningBoundsFor(0.5f)));
+  REQUIRE(neutral.status == PlanStatus::kSuccess);
+  REQUIRE(neutral.plan->steps.size() == 4);
+}

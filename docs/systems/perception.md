@@ -43,8 +43,19 @@ Each kind is one free function taking the world state and the observer
 | Existence | observer and target resolve through `findAgent`; null anywhere → no detection, never throws |
 | Not self | rule-level exclusion |
 | Same room | one `RoomId` compare — M1 detection never crosses rooms |
-| Range | Euclidean distance ≤ `kPerceptionRange` (inclusive; the seam SIM-030 attributes replace, like `kDefaultMovementSpeed` is to movement) |
+| Range | Euclidean distance ≤ `effectivePerceptionRange(observerAwareness, targetStealth)` (inclusive; SIM-036 — `kPerceptionRange` survives as the neutral anchor, 10 m at awareness 50 / stealth 50) |
 | Line of sight | the observer→target segment against every wall of the room's boundary (`hasLineOfSight`, via `segmentsIntersect`); any intersection blocks |
+
+The range bound is the **one shared detection calculation** (SIM-036 D6):
+`effectivePerceptionRange(awareness, stealth) = kPerceptionRange × (1 +
+(a − 0.5) × 2 × 0.3) × (1 − (s − 0.5) × 2 × 0.3)` — observer awareness and
+observed stealth, two inputs to one function, never a stack of per-
+attribute bonuses. The observer's awareness resolves once per observer,
+the target's stealth per target, both through `attributeFractionsOf`
+(fail-closed to the neutral set — exactly the pre-SIM-036 behaviour); both
+fractions pass through `attributeFractionNormalised` so a non-finite input
+can never fail the gate open. At neutral/neutral the function returns
+`kPerceptionRange` bit-for-bit.
 
 Same-room does not imply visible: rooms may be concave, and in a U-shaped
 room a wall corner stands between occupants. The LOS test closes that gap —
@@ -126,8 +137,12 @@ M1 perception is deliberately small:
 - No cross-room sight, no sound, no lighting, no object occlusion —
   SIM-048/054/055.
 - No target selection or pursuit — SIM-015+.
-- Constant confidence (`1.0f`) until attribute-driven perception (SIM-030)
+- Constant confidence (`1.0f`) — SIM-036 gave perception its attribute
+  half (the detection range) but confidence stays flat until a ticket
   gives the field graded semantics.
+- No noise model — M1 detection is visual and same-room only; stealth's
+  noise half waits for the ticket that introduces sound (SIM-036's
+  change-map entry).
 
 The update ordering of perception beside movement and knowledge updates —
 and the snapshot-fairness guarantees around it — is SIM-016's, not this
@@ -135,8 +150,11 @@ ticket's (resolved: [turn-resolution.md](turn-resolution.md)).
 
 ## References
 
-- Proposal and decisions: `docs/proposals/sim-013-basic-perception.md`
-- Tests: `tests/test_perception.cpp`
+- Proposal and decisions: `docs/proposals/sim-013-basic-perception.md`,
+  `docs/proposals/sim-036-attribute-modifiers.md` (the detection range,
+  D6)
+- Tests: `tests/test_perception.cpp`,
+  `tests/test_attribute_modifiers.cpp` (the range arithmetic and gate)
 - Related: `docs/systems/movement.md` (the precedent system),
   `docs/systems/characters.md` (the observables `findAgent` resolves),
   `docs/systems/event-system.md` (the delivery model),

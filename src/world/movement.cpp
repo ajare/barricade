@@ -389,7 +389,17 @@ void processAgent(WorldState &world, CharacterId id) {
     return;
   }
   state->lastUpdateAt = now;
-  float budget = kDefaultMovementSpeed * static_cast<float>(elapsed.count());
+  // SIM-036 D9: the budget is the agent's own agility-scaled speed ×
+  // elapsed. The definition resolves through the centralised resolver
+  // (attributeFractionsOf — the agent's OWN definition: movement reads no
+  // cross-agent state, simulation.hpp invariant 5); fail-closed to the
+  // neutral set means an unresolvable definition moves at exactly the
+  // pre-SIM-036 baseline. The multiply happens per agent inside the
+  // existing token-ordered loop — determinism by construction.
+  const float speed =
+      movementSpeed(attributeFractionsOf(world, id)
+                        [static_cast<std::size_t>(AttributeKind::kAgility)]);
+  float budget = speed * static_cast<float>(elapsed.count());
 
   // Pre-check (D2 safety net; R3 relocation/recompile trigger): the
   // position must still be strictly inside the current leg's room.
@@ -537,6 +547,21 @@ void processAgent(WorldState &world, CharacterId id) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// The speed function (SIM-036 D9)
+// ---------------------------------------------------------------------------
+
+float movementSpeed(float agilityFraction) noexcept {
+  // SIM-036 D9: the baseline scaled by the agility-scaled centred
+  // multiplier. The fraction is sanitised through the fail-closed
+  // normaliser (a hand-supplied non-finite fraction fails closed to the
+  // neutral speed); neutral agility is × 1.0f exactly, so
+  // movementSpeed(0.5f) == kDefaultMovementSpeed bit-for-bit.
+  const float agility = attributeFractionNormalised(agilityFraction);
+  const float multiplier = 1.0f + (agility - 0.5f) * 2.0f * kAgilitySpeedWeight;
+  return kDefaultMovementSpeed * multiplier;
+}
 
 // ---------------------------------------------------------------------------
 // Controlled operations
