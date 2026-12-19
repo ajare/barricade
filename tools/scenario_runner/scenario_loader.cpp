@@ -1,0 +1,689 @@
+// The scenario loader: the one door into the format (SIM-038, D1/D2/D6).
+
+#include "scenario_loader.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace barricade::scenario {
+namespace {
+
+using json = nlohmann::json;
+
+// ---------------------------------------------------------------------------
+// The v1 vocabulary. Every executable position in the format is one of these
+// fixed sets; anything else fails closed (D2).
+// ---------------------------------------------------------------------------
+
+const std::vector<std::string> kTopLevelKeys = {
+    "format", "version", "name", "notes", "seed", "run",
+    "blueprint", "characters", "instances", "assertions"};
+const std::vector<std::string> kRunKeys = {"turnLimit"};
+const std::vector<std::string> kBlueprintKeys = {"file"};
+const std::vector<std::string> kCharacterKeys = {"name", "attributes", "personality"};
+const std::vector<std::string> kAttributeKeys = {
+    "bravery", "intelligence", "awareness", "strength", "agility", "stealth",
+    "leadership"};
+const std::vector<std::string> kPersonalityKeys = {
+    "riskPreference", "sociability", "caution", "emotionalStability"};
+const std::vector<std::string> kInstanceKeys = {
+    "name", "character", "room", "position", "state", "objectives"};
+const std::vector<std::string> kStateKeys = {"fear", "health", "fatigue"};
+const std::vector<std::string> kObjectiveKeys = {"label", "type", "target"};
+const std::vector<std::string> kObjectiveTypes = {
+    "moveToLocation", "follow", "stay", "investigate", "avoidArea"};
+const std::vector<std::string> kAssertionKeys = {"check", "instance", "objective", "expect"};
+const std::vector<std::string> kOutcomes = {"completed", "rejected", "planFailed"};
+
+std::string join(const std::vector<std::string> &values) {
+  std::string out;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i != 0) {
+      out += ", ";
+    }
+    out += values[i];
+  }
+  return out;
+}
+
+bool contains(const std::vector<std::string> &haystack, const std::string &needle) {
+  for (const std::string &s : haystack) {
+    if (s == needle) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void rejectUnknown(const json &object, const std::vector<std::string> &known,
+                   const std::string &where, std::vector<std::string> &errors) {
+  for (auto it = object.begin(); it != object.end(); ++it) {
+    if (!contains(known, it.key())) {
+      errors.push_back(where + ": unknown field \"" + it.key() +
+                       "\"; supported: " + join(known));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small typed accessors. Each records a precise error and returns false rather
+// than throwing, so one load reports every problem it can still see.
+// ---------------------------------------------------------------------------
+
+const json *asObject(const json &value, const std::string &where,
+                     std::vector<std::string> &errors) {
+  if (!value.is_object()) {
+    errors.push_back(where + ": expected an object");
+    return nullptr;
+  }
+  return &value;
+}
+
+bool requireString(const json &object, const std::string &key,
+                   const std::string &where, std::vector<std::string> &errors,
+                   std::string &out) {
+  if (!object.contains(key)) {
+    errors.push_back(where + ": missing required field \"" + key + "\"");
+    return false;
+  }
+  const json &value = object[key];
+  if (!value.is_string()) {
+    errors.push_back(where + ": \"" + key + "\" must be a string");
+    return false;
+  }
+  out = value.get<std::string>();
+  return true;
+}
+
+bool requireInt(const json &object, const std::string &key, int low, int high,
+                const std::string &where, std::vector<std::string> &errors,
+                int &out) {
+  if (!object.contains(key)) {
+    errors.push_back(where + ": missing required field \"" + key + "\"");
+    return false;
+  }
+  const json &value = object[key];
+  if (!value.is_number_integer()) {
+    errors.push_back(where + ": \"" + key + "\" must be an integer");
+    return false;
+  }
+  const long long raw = value.get<long long>();
+  if (raw < low || raw > high) {
+    errors.push_back(where + ": \"" + key + "\" must be within [" +
+                     std::to_string(low) + ", " + std::to_string(high) + "]");
+    return false;
+  }
+  out = static_cast<int>(raw);
+  return true;
+}
+
+bool requireDouble(const json &object, const std::string &key,
+                   const std::string &where, std::vector<std::string> &errors,
+                   double &out) {
+  if (!object.contains(key)) {
+    errors.push_back(where + ": missing required field \"" + key + "\"");
+    return false;
+  }
+  const json &value = object[key];
+  if (!value.is_number()) {
+    errors.push_back(where + ": \"" + key + "\" must be a number");
+    return false;
+  }
+  out = value.get<double>();
+  return true;
+}
+
+// A [x, y] position pair.
+bool requireVec2(const json &object, const std::string &key,
+                 const std::string &where, std::vector<std::string> &errors,
+                 double &x, double &y) {
+  if (!object.contains(key)) {
+    errors.push_back(where + ": missing required field \"" + key + "\"");
+    return false;
+  }
+  const json &value = object[key];
+  if (!value.is_array() || value.size() != 2) {
+    errors.push_back(where + ": \"" + key + "\" must be a [x, y] array");
+    return false;
+  }
+  if (!value[0].is_number() || !value[1].is_number()) {
+    errors.push_back(where + ": \"" + key + "\" must contain two numbers");
+    return false;
+  }
+  x = value[0].get<double>();
+  y = value[1].get<double>();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Per-structure parsers. Each fills its struct and appends to `errors`; the
+// caller decides whether the accumulated errors make the load fail.
+// ---------------------------------------------------------------------------
+
+Attributes parseAttributes(const json &value, const std::string &where,
+                           std::vector<std::string> &errors) {
+  Attributes attributes;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return attributes;
+  }
+  rejectUnknown(*object, kAttributeKeys, where, errors);
+  requireInt(*object, "bravery", 0, 100, where, errors, attributes.bravery);
+  requireInt(*object, "intelligence", 0, 100, where, errors, attributes.intelligence);
+  requireInt(*object, "awareness", 0, 100, where, errors, attributes.awareness);
+  requireInt(*object, "strength", 0, 100, where, errors, attributes.strength);
+  requireInt(*object, "agility", 0, 100, where, errors, attributes.agility);
+  requireInt(*object, "stealth", 0, 100, where, errors, attributes.stealth);
+  requireInt(*object, "leadership", 0, 100, where, errors, attributes.leadership);
+  return attributes;
+}
+
+Personality parsePersonality(const json &value, const std::string &where,
+                             std::vector<std::string> &errors) {
+  Personality personality;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return personality;
+  }
+  rejectUnknown(*object, kPersonalityKeys, where, errors);
+  requireInt(*object, "riskPreference", -100, 100, where, errors, personality.riskPreference);
+  requireInt(*object, "sociability", -100, 100, where, errors, personality.sociability);
+  requireInt(*object, "caution", -100, 100, where, errors, personality.caution);
+  requireInt(*object, "emotionalStability", -100, 100, where, errors, personality.emotionalStability);
+  return personality;
+}
+
+CharacterType parseCharacter(const json &value, std::size_t index,
+                             std::vector<std::string> &errors) {
+  CharacterType character;
+  const std::string where = "characters[" + std::to_string(index) + "]";
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return character;
+  }
+  rejectUnknown(*object, kCharacterKeys, where, errors);
+  requireString(*object, "name", where, errors, character.name);
+  if (object->contains("attributes")) {
+    character.attributes =
+        parseAttributes((*object)["attributes"], where + ".attributes", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"attributes\"");
+  }
+  if (object->contains("personality")) {
+    character.personality =
+        parsePersonality((*object)["personality"], where + ".personality", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"personality\"");
+  }
+  return character;
+}
+
+State parseState(const json &value, const std::string &where,
+                 std::vector<std::string> &errors) {
+  State state;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return state;
+  }
+  rejectUnknown(*object, kStateKeys, where, errors);
+  requireInt(*object, "fear", 0, 100, where, errors, state.fear);
+  requireInt(*object, "health", 0, 100, where, errors, state.health);
+  requireInt(*object, "fatigue", 0, 100, where, errors, state.fatigue);
+  return state;
+}
+
+// Maps the objective-type string to the enum; records an error if unknown.
+bool objectiveKindFromString(const std::string &type, ObjectiveKind &out) {
+  if (type == "moveToLocation") { out = ObjectiveKind::kMoveToLocation; return true; }
+  if (type == "follow") { out = ObjectiveKind::kFollow; return true; }
+  if (type == "stay") { out = ObjectiveKind::kStay; return true; }
+  if (type == "investigate") { out = ObjectiveKind::kInvestigate; return true; }
+  if (type == "avoidArea") { out = ObjectiveKind::kAvoidArea; return true; }
+  return false;
+}
+
+// Parses the target and validates it pairs with `type`. The target's shape is
+// read from its keys; a shape that does not belong to the objective type is a
+// load error (the engine's kTargetKindMismatch, caught at load time).
+Target parseTarget(const json &value, ObjectiveKind type,
+                   const std::string &where, std::vector<std::string> &errors) {
+  Target target;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return target;
+  }
+
+  const bool hasRoom = object->contains("room");
+  const bool hasPoint = object->contains("point");
+  const bool hasInstance = object->contains("instance");
+  const bool hasCenter = object->contains("center");
+  const bool hasRadius = object->contains("radius");
+
+  // Reject unknown target keys up front (the allowed set depends on the type,
+  // but an obviously foreign key is refused whatever the type).
+  const std::vector<std::string> allowed = {"room", "point", "instance", "center", "radius"};
+  rejectUnknown(*object, allowed, where, errors);
+
+  // A target carries exactly one kind: room, point, instance, or the
+  // center+radius area. Any mix fails closed (D2). The pair-wise checks this
+  // replaces missed combinations such as room+radius or instance+center,
+  // which would otherwise load with the extra key silently ignored.
+  const int kindCount =
+      (hasRoom ? 1 : 0) + (hasPoint ? 1 : 0) + (hasInstance ? 1 : 0) +
+      ((hasCenter || hasRadius) ? 1 : 0);
+  if (kindCount > 1) {
+    errors.push_back(where + ": target combines more than one target kind; use "
+                     "exactly one of \"room\", \"point\", \"instance\", or "
+                     "\"center\"+\"radius\"");
+    return target;
+  }
+
+  if (hasRoom) {
+    target.kind = TargetKind::kRoom;
+    requireString(*object, "room", where, errors, target.room);
+  } else if (hasPoint) {
+    target.kind = TargetKind::kPoint;
+    requireVec2(*object, "point", where, errors, target.x, target.y);
+  } else if (hasInstance) {
+    target.kind = TargetKind::kInstance;
+    requireString(*object, "instance", where, errors, target.instance);
+  } else if (hasCenter || hasRadius) {
+    target.kind = TargetKind::kArea;
+    if (!hasCenter || !hasRadius) {
+      errors.push_back(where + ": an area target needs both \"center\" and \"radius\"");
+      return target;
+    }
+    requireVec2(*object, "center", where, errors, target.x, target.y);
+    requireDouble(*object, "radius", where, errors, target.radius);
+    if (target.radius < 0.0) {
+      errors.push_back(where + ": area radius must not be negative");
+    }
+  } else if (type == ObjectiveKind::kStay) {
+    target.kind = TargetKind::kNone; // stay takes no target.
+  } else {
+    errors.push_back(where + ": target is empty but required for this objective type");
+    return target;
+  }
+
+  // Pair the resolved target kind against the objective type.
+  bool paired = false;
+  switch (type) {
+    case ObjectiveKind::kMoveToLocation:
+    case ObjectiveKind::kInvestigate:
+      paired = (target.kind == TargetKind::kRoom) || (target.kind == TargetKind::kPoint);
+      break;
+    case ObjectiveKind::kFollow:
+      paired = (target.kind == TargetKind::kInstance);
+      break;
+    case ObjectiveKind::kStay:
+      paired = (target.kind == TargetKind::kNone);
+      break;
+    case ObjectiveKind::kAvoidArea:
+      paired = (target.kind == TargetKind::kArea);
+      break;
+  }
+  if (!paired) {
+    errors.push_back(where + ": target kind does not pair with objective type \"" +
+                     (type == ObjectiveKind::kMoveToLocation ? "moveToLocation"
+                      : type == ObjectiveKind::kFollow       ? "follow"
+                      : type == ObjectiveKind::kStay         ? "stay"
+                      : type == ObjectiveKind::kInvestigate  ? "investigate"
+                                                             : "avoidArea") +
+                     "\"");
+  }
+  return target;
+}
+
+Objective parseObjective(const json &value, std::size_t index,
+                         std::vector<std::string> &errors) {
+  Objective objective;
+  const std::string where = "objectives[" + std::to_string(index) + "]";
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return objective;
+  }
+  rejectUnknown(*object, kObjectiveKeys, where, errors);
+  requireString(*object, "label", where, errors, objective.label);
+
+  if (!object->contains("type")) {
+    errors.push_back(where + ": missing required field \"type\"");
+    return objective;
+  }
+  const json &typeValue = (*object)["type"];
+  if (!typeValue.is_string()) {
+    errors.push_back(where + ": \"type\" must be a string");
+    return objective;
+  }
+  const std::string typeString = typeValue.get<std::string>();
+  if (!objectiveKindFromString(typeString, objective.type)) {
+    errors.push_back(where + ": unknown objective type \"" + typeString +
+                     "\"; supported: " + join(kObjectiveTypes));
+    return objective;
+  }
+
+  if (object->contains("target")) {
+    objective.target =
+        parseTarget((*object)["target"], objective.type, where + ".target", errors);
+  } else if (objective.type != ObjectiveKind::kStay) {
+    errors.push_back(where + ": missing required field \"target\"");
+  }
+  return objective;
+}
+
+Instance parseInstance(const json &value, std::size_t index,
+                       std::vector<std::string> &errors) {
+  Instance instance;
+  const std::string where = "instances[" + std::to_string(index) + "]";
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return instance;
+  }
+  rejectUnknown(*object, kInstanceKeys, where, errors);
+  requireString(*object, "name", where, errors, instance.name);
+  requireString(*object, "character", where, errors, instance.character);
+  requireString(*object, "room", where, errors, instance.room);
+  requireVec2(*object, "position", where, errors, instance.x, instance.y);
+  if (object->contains("state")) {
+    instance.state = parseState((*object)["state"], where + ".state", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"state\"");
+  }
+  if (object->contains("objectives") && (*object)["objectives"].is_array()) {
+    const json &list = (*object)["objectives"];
+    if (list.empty()) {
+      errors.push_back(where + ": \"objectives\" must hold at least one objective");
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      instance.objectives.push_back(
+          parseObjective(list[i], i, errors));
+    }
+  } else {
+    errors.push_back(where + ": missing required field \"objectives\" (an array)");
+  }
+  return instance;
+}
+
+Assertion parseAssertion(const json &value, std::size_t index,
+                         std::vector<std::string> &errors) {
+  Assertion assertion;
+  const std::string where = "assertions[" + std::to_string(index) + "]";
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return assertion;
+  }
+  rejectUnknown(*object, kAssertionKeys, where, errors);
+
+  if (!object->contains("check")) {
+    errors.push_back(where + ": missing required field \"check\"");
+    return assertion;
+  }
+  const json &checkValue = (*object)["check"];
+  if (!checkValue.is_string() || checkValue.get<std::string>() != "objectiveOutcome") {
+    errors.push_back(where + ": unknown check \"" +
+                     (checkValue.is_string() ? checkValue.get<std::string>() : std::string("<non-string>")) +
+                     "\"; supported: objectiveOutcome");
+    return assertion;
+  }
+
+  requireString(*object, "instance", where, errors, assertion.instance);
+  requireString(*object, "objective", where, errors, assertion.objective);
+
+  if (!object->contains("expect")) {
+    errors.push_back(where + ": missing required field \"expect\"");
+    return assertion;
+  }
+  const json &expectValue = (*object)["expect"];
+  if (!expectValue.is_string()) {
+    errors.push_back(where + ": \"expect\" must be a string");
+    return assertion;
+  }
+  const std::string expectString = expectValue.get<std::string>();
+  if (expectString == "completed") {
+    assertion.expect = Outcome::kCompleted;
+  } else if (expectString == "rejected") {
+    assertion.expect = Outcome::kRejected;
+  } else if (expectString == "planFailed") {
+    assertion.expect = Outcome::kPlanFailed;
+  } else {
+    errors.push_back(where + ": unknown expect \"" + expectString +
+                     "\"; supported: " + join(kOutcomes));
+  }
+  return assertion;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-reference validation (after every structure parsed).
+// ---------------------------------------------------------------------------
+
+void validateReferences(const ScenarioDocument &document,
+                        std::vector<std::string> &errors) {
+  // Character names unique; instances reference an existing character.
+  for (std::size_t i = 0; i < document.characters.size(); ++i) {
+    for (std::size_t j = i + 1; j < document.characters.size(); ++j) {
+      if (document.characters[i].name == document.characters[j].name) {
+        errors.push_back("characters: duplicate character name \"" +
+                         document.characters[i].name + "\"");
+      }
+    }
+  }
+  for (std::size_t i = 0; i < document.instances.size(); ++i) {
+    const Instance &instance = document.instances[i];
+    bool found = false;
+    for (const CharacterType &character : document.characters) {
+      if (character.name == instance.character) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      errors.push_back("instances[" + std::to_string(i) + "]: character \"" +
+                       instance.character + "\" does not match any characters[].name");
+    }
+    // Instance names unique; objective labels unique within the instance.
+    for (std::size_t j = i + 1; j < document.instances.size(); ++j) {
+      if (document.instances[j].name == instance.name) {
+        errors.push_back("instances: duplicate instance name \"" + instance.name + "\"");
+      }
+    }
+    for (std::size_t a = 0; a < instance.objectives.size(); ++a) {
+      for (std::size_t b = a + 1; b < instance.objectives.size(); ++b) {
+        if (instance.objectives[a].label == instance.objectives[b].label) {
+          errors.push_back("instances[" + std::to_string(i) +
+                           "]: duplicate objective label \"" + instance.objectives[a].label + "\"");
+        }
+      }
+    }
+    // A follow objective must not target its own instance.
+    for (const Objective &objective : instance.objectives) {
+      if (objective.type == ObjectiveKind::kFollow &&
+          objective.target.kind == TargetKind::kInstance &&
+          objective.target.instance == instance.name) {
+        errors.push_back("instances[" + std::to_string(i) + "]: objective \"" +
+                         objective.label + "\" follows its own instance");
+      }
+    }
+  }
+  // Assertions reference an existing instance and a label it holds.
+  for (std::size_t i = 0; i < document.assertions.size(); ++i) {
+    const Assertion &assertion = document.assertions[i];
+    const Instance *target = nullptr;
+    for (const Instance &instance : document.instances) {
+      if (instance.name == assertion.instance) {
+        target = &instance;
+        break;
+      }
+    }
+    if (target == nullptr) {
+      errors.push_back("assertions[" + std::to_string(i) + "]: instance \"" +
+                       assertion.instance + "\" does not match any instances[].name");
+      continue;
+    }
+    bool labelFound = false;
+    for (const Objective &objective : target->objectives) {
+      if (objective.label == assertion.objective) {
+        labelFound = true;
+        break;
+      }
+    }
+    if (!labelFound) {
+      errors.push_back("assertions[" + std::to_string(i) + "]: instance \"" +
+                       assertion.instance + "\" holds no objective labelled \"" +
+                       assertion.objective + "\"");
+    }
+  }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public entry points.
+// ---------------------------------------------------------------------------
+
+LoadResult parseScenarioText(const std::string &text, const std::string &sourcePath) {
+  LoadResult result;
+
+  json root;
+  try {
+    root = json::parse(text);
+  } catch (const json::exception &exception) {
+    result.errors.push_back(std::string("malformed JSON: ") + exception.what());
+    return result;
+  }
+
+  const json *object = asObject(root, "scenario", result.errors);
+  if (object == nullptr) {
+    return result;
+  }
+
+  rejectUnknown(*object, kTopLevelKeys, "scenario", result.errors);
+
+  if (!object->contains("format") || !(*object)["format"].is_string() ||
+      (*object)["format"].get<std::string>() != "barricade.scenario") {
+    result.errors.push_back(
+        "scenario: \"format\" must be the string \"barricade.scenario\"");
+  }
+  if (!object->contains("version") || !(*object)["version"].is_number_integer() ||
+      (*object)["version"].get<long long>() != 1) {
+    result.errors.push_back("scenario: \"version\" must be 1");
+  }
+
+  // Optional descriptive metadata (the only tolerated free-text fields).
+  if (object->contains("name") && (*object)["name"].is_string()) {
+    result.document.name = (*object)["name"].get<std::string>();
+  }
+  if (object->contains("notes") && (*object)["notes"].is_string()) {
+    result.document.notes = (*object)["notes"].get<std::string>();
+  }
+
+  // seed (required, unsigned).
+  if (!object->contains("seed")) {
+    result.errors.push_back("scenario: missing required field \"seed\"");
+  } else if (!(*object)["seed"].is_number_unsigned() &&
+             !(*object)["seed"].is_number_integer()) {
+    result.errors.push_back("scenario: \"seed\" must be an integer");
+  } else {
+    const long long raw = (*object)["seed"].get<long long>();
+    if (raw < 0) {
+      result.errors.push_back("scenario: \"seed\" must not be negative");
+    } else {
+      result.document.seed = static_cast<std::uint64_t>(raw);
+    }
+  }
+
+  // run.turnLimit (required, positive).
+  if (object->contains("run")) {
+    const json *run = asObject((*object)["run"], "run", result.errors);
+    if (run != nullptr) {
+      rejectUnknown(*run, kRunKeys, "run", result.errors);
+      int turnLimit = 0;
+      if (requireInt(*run, "turnLimit", 1, 1000000, "run", result.errors, turnLimit)) {
+        result.document.turnLimit = turnLimit;
+      }
+    }
+  } else {
+    result.errors.push_back("scenario: missing required field \"run\"");
+  }
+
+  // blueprint.file (required).
+  std::string blueprintFile;
+  if (object->contains("blueprint")) {
+    const json *blueprint = asObject((*object)["blueprint"], "blueprint", result.errors);
+    if (blueprint != nullptr) {
+      rejectUnknown(*blueprint, kBlueprintKeys, "blueprint", result.errors);
+      requireString(*blueprint, "file", "blueprint", result.errors, blueprintFile);
+    }
+  } else {
+    result.errors.push_back("scenario: missing required field \"blueprint\"");
+  }
+
+  // characters (required, non-empty).
+  if (object->contains("characters") && (*object)["characters"].is_array()) {
+    const json &list = (*object)["characters"];
+    if (list.empty()) {
+      result.errors.push_back("scenario: \"characters\" must hold at least one character");
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      result.document.characters.push_back(parseCharacter(list[i], i, result.errors));
+    }
+  } else {
+    result.errors.push_back("scenario: missing required field \"characters\" (an array)");
+  }
+
+  // instances (required, non-empty).
+  if (object->contains("instances") && (*object)["instances"].is_array()) {
+    const json &list = (*object)["instances"];
+    if (list.empty()) {
+      result.errors.push_back("scenario: \"instances\" must hold at least one instance");
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      result.document.instances.push_back(parseInstance(list[i], i, result.errors));
+    }
+  } else {
+    result.errors.push_back("scenario: missing required field \"instances\" (an array)");
+  }
+
+  // assertions (required, non-empty).
+  if (object->contains("assertions") && (*object)["assertions"].is_array()) {
+    const json &list = (*object)["assertions"];
+    if (list.empty()) {
+      result.errors.push_back("scenario: \"assertions\" must hold at least one assertion");
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      result.document.assertions.push_back(parseAssertion(list[i], i, result.errors));
+    }
+  } else {
+    result.errors.push_back("scenario: missing required field \"assertions\" (an array)");
+  }
+
+  // Resolve the blueprint path relative to the scenario file (D6).
+  if (!blueprintFile.empty()) {
+    if (sourcePath.empty()) {
+      result.document.blueprintPath = blueprintFile;
+    } else {
+      const std::filesystem::path base = std::filesystem::path(sourcePath).parent_path();
+      result.document.blueprintPath = (base / blueprintFile).lexically_normal().string();
+    }
+  }
+
+  validateReferences(result.document, result.errors);
+  return result;
+}
+
+LoadResult loadScenarioFile(const std::string &path) {
+  LoadResult result;
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream) {
+    result.errors.push_back("cannot open scenario file: " + path);
+    return result;
+  }
+  std::ostringstream buffer;
+  buffer << stream.rdbuf();
+  return parseScenarioText(buffer.str(), path);
+}
+
+} // namespace barricade::scenario

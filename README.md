@@ -104,6 +104,29 @@ for repeatable runs, and `EventRecorder` captures delivered events. The
 conventions — unit/system/scenario test tiers, named seeds, failure
 reproduction — are in [docs/systems/test-harness.md](docs/systems/test-harness.md).
 
+### Character-differentiation scenarios
+
+The scenario suite (`tests/scenarios/*.json`, SIM-038) describes small simulation
+runs and asserts the fate of each given objective. It runs through the
+`barricade_scenario` CLI, gated behind `BARRICADE_BUILD_TOOLS` like the editor.
+Each scenario file is registered as a CTest test (`scenario_<name>`) at configure
+time — re-run cmake after adding one:
+
+```sh
+cmake -S . -B build-scenario -DBARRICADE_BUILD_TOOLS=ON
+cmake --build build-scenario -j
+ctest --test-dir build-scenario -R scenario --output-on-failure
+```
+
+Or run one scenario directly (exit `0` when every assertion held):
+
+```sh
+./build-scenario/tools/scenario_runner/barricade_scenario tests/scenarios/completed-move.json
+```
+
+The scenario file format and the assertion model are documented in
+[docs/systems/scenarios.md](docs/systems/scenarios.md).
+
 ## Run
 
 The project is currently at milestone M0 (architecture and foundations): a
@@ -146,8 +169,10 @@ include/barricade/core/   # core simulation types and entity registry
 include/barricade/world/  # WorldState: authoritative simulation state
 src/                      # implementations (entity registry, world state)
 tools/blueprint_editor/   # optional desktop editor (BARRICADE_BUILD_TOOLS)
+tools/scenario_runner/    # scenario runner CLI (BARRICADE_BUILD_TOOLS)
 tests/                    # unit tests (Catch2) + support/ fixtures (SIM-007)
 tests/fixtures/blueprints/ # blueprint editor fixture files (*.json)
+tests/scenarios/          # character-differentiation scenarios (SIM-038)
 docs/types/               # type reference documentation
 docs/systems/             # high-level system documentation
 docs/proposals/           # implementation proposals

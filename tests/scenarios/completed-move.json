@@ -1,0 +1,49 @@
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "scout-completes-move",
+  "notes": "Worked example from the SIM-038 proposal: a scout given a move-to-location objective walks to the target room and completes it.",
+  "seed": 1,
+  "run": { "turnLimit": 300 },
+  "blueprint": { "file": "../fixtures/blueprints/two_rooms_door.json" },
+  "characters": [
+    {
+      "name": "scout",
+      "attributes": {
+        "bravery": 50,
+        "intelligence": 50,
+        "awareness": 50,
+        "strength": 50,
+        "agility": 50,
+        "stealth": 50,
+        "leadership": 50
+      },
+      "personality": {
+        "riskPreference": 0,
+        "sociability": 0,
+        "caution": 0,
+        "emotionalStability": 0
+      }
+    }
+  ],
+  "instances": [
+    {
+      "name": "scout-1",
+      "character": "scout",
+      "room": "west",
+      "position": [5.0, 5.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "move-east", "type": "moveToLocation", "target": { "room": "east" } }
+      ]
+    }
+  ],
+  "assertions": [
+    {
+      "check": "objectiveOutcome",
+      "instance": "scout-1",
+      "objective": "move-east",
+      "expect": "completed"
+    }
+  ]
+}

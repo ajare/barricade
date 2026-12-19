@@ -98,6 +98,19 @@ add_library(catch2 INTERFACE)
 target_include_directories(catch2 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/catch2)
 
 # ---------------------------------------------------------------------------
+# Vendored nlohmann/json v3.11.3 (single header). See third_party/nlohmann/
+# VERSION + the imgui MANIFEST.sha256 convention. Header-only consumption;
+# included as <nlohmann/json.hpp>, so the include root is third_party/. This
+# lives at the root (not under tools/) because both the blueprint editor and
+# the scenario runner consume it.
+# ---------------------------------------------------------------------------
+add_library(nlohmann_json INTERFACE)
+target_include_directories(nlohmann_json INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_compile_features(nlohmann_json INTERFACE cxx_std_20)
+
+# ---------------------------------------------------------------------------
 # Desktop tooling (blueprint editor, issue #69). Default OFF keeps core,
 # test and sanitizer builds hermetic: nothing under tools/ (imgui, GLFW,
 # OpenGL) is ever configured unless the option is explicitly enabled.
@@ -109,3 +122,13 @@ endif()
 
 enable_testing()
 add_subdirectory(tests)
+
+# ---------------------------------------------------------------------------
+# barricade_scenario: character-differentiation scenario runner (SIM-038).
+# Needs editor_lib (blueprint load/rebuild, from tools/) and
+# barricade_test_support (SimHarness, from tests/), so it is configured only
+# when the tools are enabled.
+# ---------------------------------------------------------------------------
+if(BARRICADE_BUILD_TOOLS)
+  add_subdirectory(tools/scenario_runner)
+endif()

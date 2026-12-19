@@ -1,0 +1,158 @@
+# Character-differentiation scenarios
+
+SIM-038 adds a declarative way to describe a small, deterministic simulation run
+and assert what became of each objective a character was given. The runner is
+`barricade_scenario` (`tools/scenario_runner/`); like the blueprint editor it is
+gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**), so the default build is
+unaffected.
+
+A scenario is a test of the **decision layer**. You author a cast of characters
+(attributes and personality), place them in a blueprint's rooms with an explicit
+starting state, give each one objectives, and assert the fate of a given
+objective. Nothing that changes behaviour is hidden: every such field is
+required.
+
+Design rationale and the decision model behind the three outcomes:
+[docs/proposals/sim-038-character-differentiation-scenarios.md](../proposals/sim-038-character-differentiation-scenarios.md).
+
+## Running a scenario
+
+Build with the tools enabled, then run any scenario file:
+
+```sh
+cmake -S . -B build-scenario -DBARRICADE_BUILD_TOOLS=ON
+cmake --build build-scenario -j --target barricade_scenario
+./build-scenario/tools/scenario_runner/barricade_scenario tests/scenarios/completed-move.json
+```
+
+`--verbose` prints the parsed cast, instances and objectives before running.
+Exit codes: `0` every assertion held, `1` at least one failed, `2` the scenario
+could not be loaded or the world could not be built/run.
+
+Each `tests/scenarios/*.json` is also registered as a CTest test
+(`scenario_<name>`) at configure time, so `ctest -R scenario` runs them all. The
+glob is evaluated at configure time — re-run cmake after adding a scenario file.
+
+## The file format
+
+A scenario is one JSON object. Every field below is **required** unless marked
+optional; unknown fields are rejected (the loader is fail-closed).
+
+```text
+format:     "barricade.scenario"      # required, exact string
+version:    1                         # required
+name:       <string>                  # optional, descriptive
+notes:      <string>                  # optional, descriptive
+seed:       <uint64>                  # required — reproducibility record
+run:
+  turnLimit: <int 1..1000000>         # required — max simulation steps
+blueprint:
+  file:     <path>                    # required — resolved relative to THIS file
+characters:                           # required, ≥1
+  - name:       <string>              # required, unique
+    attributes:                       # required — all 7, integer 0..100 (neutral 50)
+      bravery intelligence awareness strength agility stealth leadership
+    personality:                      # required — all 4, integer -100..100 (neutral 0)
+      riskPreference sociability caution emotionalStability
+instances:                            # required, ≥1
+  - name:       <string>              # required, unique
+    character:  <string>              # required — a characters[].name
+    room:       <string>              # required — a blueprint room name
+    position:   [x, y]                # required — placement, world units
+    state:                            # required — all explicit
+      fear:    <int 0..100>
+      health:  <int 0..100>
+      fatigue: <int 0..100>
+    objectives:                       # required, ≥1
+      - label:  <string>              # required — unique within the instance
+        type:   <see below>
+        target: <per type — see below>
+assertions:                           # required, ≥1
+  - check:    "objectiveOutcome"      # the only check
+    instance: <string>                # an instances[].name
+    objective: <string>               # the given objective's label
+    expect:   <completed|rejected|planFailed>
+```
+
+`blueprint.file` points at a `barricade.blueprint` file (rooms and doors — see
+[blueprint-editor.md](blueprint-editor.md)). It is resolved **relative to the
+scenario file**, not the working directory, so a scenario runs the same from any
+cwd. The `seed` records reproducibility; the simulation is deterministic today,
+so it does not vary outcomes.
+
+## Objective types and targets
+
+| `type` | `target` |
+|---|---|
+| `moveToLocation` | `{ "room": <name> }` or `{ "point": [x, y] }` |
+| `follow` | `{ "instance": <name> }` |
+| `stay` | *(omit `target`)* |
+| `investigate` | `{ "room": <name> }` or `{ "point": [x, y] }` |
+| `avoidArea` | `{ "center": [x, y], "radius": <r ≥ 0> }` |
+
+A target carries exactly one kind — `room`, `point`, `instance`, or
+`center`+`radius` — and the kind must pair with the objective type. A `follow`
+may not target its own instance.
+
+## The assertion model
+
+One check, `objectiveOutcome`, asserts the fate of one given objective (named by
+its `label`, so the reference stays unambiguous even when an instance holds
+several objectives):
+
+| `expect` | Meaning |
+|---|---|
+| `completed` | The objective was committed and its plan ran to completion. |
+| `rejected` | It was never committed; the character committed a personal (self-generated) objective instead. |
+| `planFailed` | It was pursued but its plan failed, and it did not go on to complete. |
+
+A `rejected` expectation is only meaningful when the scenario places a second
+character the subject can perceive — perception is same-room, and a personal
+objective only exists if the generation rule fires. Otherwise nothing competes
+with the given objective and `rejected` could never occur.
+
+## Fail-closed loading
+
+The loader reports every problem it can see and refuses the scenario otherwise:
+unknown fields, missing required fields, out-of-range values, an unknown
+objective `type` or `expect`, a target that does not pair with its type, a target
+mixing kinds, duplicate character/instance names or objective labels, and
+dangling references (an instance naming a character that does not exist, an
+assertion naming an instance or label that does not). Each error names the
+construct and lists the supported vocabulary.
+
+## Worked example
+
+`tests/scenarios/completed-move.json` — a scout is given a move-to-location
+objective and is expected to carry it out:
+
+```json
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "scout-completes-move",
+  "seed": 1,
+  "run": { "turnLimit": 300 },
+  "blueprint": { "file": "../fixtures/blueprints/two_rooms_door.json" },
+  "characters": [
+    { "name": "scout",
+      "attributes": { "bravery": 50, "intelligence": 50, "awareness": 50,
+                      "strength": 50, "agility": 50, "stealth": 50, "leadership": 50 },
+      "personality": { "riskPreference": 0, "sociability": 0,
+                       "caution": 0, "emotionalStability": 0 } }
+  ],
+  "instances": [
+    { "name": "scout-1", "character": "scout", "room": "west",
+      "position": [5.0, 5.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "move-east", "type": "moveToLocation",
+          "target": { "room": "east" } }
+      ] }
+  ],
+  "assertions": [
+    { "check": "objectiveOutcome", "instance": "scout-1",
+      "objective": "move-east", "expect": "completed" }
+  ]
+}
+```

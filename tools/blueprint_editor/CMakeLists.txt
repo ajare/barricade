@@ -12,15 +12,9 @@
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# Vendored nlohmann/json v3.11.3 (single header). See third_party/nlohmann/
-# VERSION + the imgui MANIFEST.sha256 convention. Header-only consumption;
-# included as <nlohmann/json.hpp>, so the include root is third_party/.
+# nlohmann/json is defined at the root CMakeLists (shared with the scenario
+# runner), so it is not redefined here; editor_lib links the root target.
 # ---------------------------------------------------------------------------
-add_library(nlohmann_json INTERFACE)
-target_include_directories(nlohmann_json INTERFACE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party
-)
-target_compile_features(nlohmann_json INTERFACE cxx_std_20)
 
 # ---------------------------------------------------------------------------
 # GLFW 3 + OpenGL 3: system packages, not vendored (proposal §3). The
