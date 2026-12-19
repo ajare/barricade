@@ -45,12 +45,12 @@ change — the validation loop and the test battery iterate the array sized
 by `kPersonalityTraitCount` (values in `kAllPersonalityTraits` order), so
 coverage follows automatically.
 
-| Trait | Read by (intent — SIM-033 shipped; SIM-036/037 pending) |
+| Trait | Read by (SIM-033 shipped; SIM-036/037 shipped) |
 |---|---|
-| `kRiskPreference` | SIM-036/037: risk evaluation — pull toward uncertain outcomes (a choice tendency) |
-| `kSociability` | No consumer yet — pull toward company and cooperation. SIM-035 shipped the relationship data model but reads no personality; SIM-037's evaluation context and the cooperation/cohesion tickets (SIM-049/050) are the first candidates |
-| `kCaution` | SIM-036/037: risk evaluation — harm-averse conduct (an execution tendency); the "without becoming reckless" counterweight |
-| `kEmotionalStability` | SIM-033 (shipped): fear accumulation (signed) and recovery — composure under emotional load |
+| `kRiskPreference` | SIM-037 (shipped): the risk composition — `1 + fraction × kRiskPreferenceRiskWeight` scales the risk raw (a choice tendency: the pull toward uncertain outcomes) |
+| `kSociability` | SIM-037 (shipped): the social types' benefit raw — `1 + fraction × kSociabilitySocialWeight`, beside leadership's capacity half (the disposition half). SIM-049/050 (cooperation/cohesion) remain the other consumers |
+| `kCaution` | SIM-037 (shipped): the risk composition — `1 − fraction × kCautionRiskWeight` scales the risk raw (harm-averse conduct); the "without becoming reckless" counterweight, structurally independent of bravery |
+| `kEmotionalStability` | SIM-033 (shipped): fear accumulation (signed) and recovery — composure under emotional load. Scorer-inert by design (SIM-037's ruling: the fear dynamics own the trait) |
 
 There is deliberately **no trait-level Id domain**: traits are not issued
 and not looked up individually — they are addressed by kind within a
@@ -234,15 +234,22 @@ Pure data: no randomness, no clock, no hidden state, no iteration-order
 dependence. Identical authored values produce equal definitions
 (`operator==` is value comparison); every operation is `constexpr`-able, so
 authored definitions can be compile-time constants where it matters.
-Personality's *influence* may be probabilistic downstream (SIM-037 via the
-sim's RNG); the data itself is deterministic. The catalog hop in
+Personality's *influence* shipped deterministic (SIM-037: fixed signed
+multipliers at the scorer's arithmetic site — no RNG in the decision
+path); the data itself was always deterministic. The catalog hop in
 `findPersonalityDefinition` inherits the catalog's ordered-map determinism
 ([characters](characters.md)).
 
 ## Boundaries
 
-- **No decision wiring** — personality influences nothing yet; SIM-036/037
-  land the influence through the recorded terms seam, with their tests.
+- **Decision wiring shipped (SIM-037)** — three of the four traits reach
+  the scorer through `EvaluationContext.personality`: risk preference and
+  caution compose onto the risk raw, sociability onto the social types'
+  benefit raw (pinned orders, neutral-preserving; the chain tier resolves
+  the definition with a neutral fallback on a miss). Emotional stability
+  stays inert at the scorer — SIM-033's fear dynamics own it. SIM-036
+  landed the attribute side of the same seam; SIM-049/050 will read the
+  traits again for cooperation/cohesion.
 - **No psychology/fear content** — SIM-033/034's billing; this module is
   what they may read, never what they are.
 - **No runtime personality state** — no mutation API, no progression path

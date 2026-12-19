@@ -144,11 +144,14 @@ other target payload (a room, a point or an area has no social state) and
 every fail-safe miss (an absent pair *is* neutral). The chain therefore
 scores through the existing per-candidate entry point in a
 mirror-preserving loop (held slots first, then generated production order
-— exactly the shape `scoreObjectiveSet` produces). The value is
-**score-inert until SIM-037** writes the arithmetic; the suite pins both
-the inertness and the per-candidate resolution. This amends SIM-035's
-written reservation ("no decision seam until SIM-037") for the plumbing:
-SIM-036 ships the seam, SIM-037 keeps the arithmetic.
+— exactly the shape `scoreObjectiveSet` produces). SIM-036 shipped the
+value **score-inert**; SIM-037 shipped the arithmetic that reads it (the
+affinity pull modulates the benefit raw — a neutral relationship pulls
+0, so the inertness moved to the neutral case, where it is exact), and
+the suite pins both the per-candidate resolution and the authored-vs-
+neutral differential. This amends SIM-035's written reservation ("no
+decision seam until SIM-037") for the plumbing: SIM-036 ships the seam,
+SIM-037 keeps the arithmetic — both shipped.
 
 ## Detection: one range calculation, two inputs (D6)
 
@@ -255,8 +258,10 @@ reservations do not rot silently:
   per-agent windows stays a future ruling; `knowledge.hpp`'s seam note
   carries the deferral.
 - **Relationship arithmetic** — SIM-037 owns which dimensions modulate
-  which factors (ruling 13's arithmetic half); this ticket passes the
-  value, no formula reads it.
+  which factors (ruling 13's arithmetic half); SIM-036 passed the value,
+  no formula read it. SIM-037 shipped: the affinity pull (`objective_scoring.hpp`)
+  reads all five dimensions — the four attachment axes raise the benefit,
+  hostility lowers it.
 - **Objective generation is invariant** — SIM-020's D5 read contract
   (own `AgentState`, own `KnowledgeBase`, own holdings) is belief-driven
   and untouched: attributes are capabilities, not beliefs. The candidate
@@ -313,10 +318,10 @@ scores, observations, routes and plans.
   overlay, a ticket of its own.
 - **No attribute reads in generation** — the candidate set is
   belief-driven (SIM-020 D5); attributes affect choice, never proposal.
-- **No relationship arithmetic** — the seam ships score-inert
-  (SIM-037's billing).
+- **No relationship arithmetic** — the seam shipped score-inert; SIM-037
+  discharged the billing (the affinity pull).
 - **No personality or condition fields** in `EvaluationContext` — SIM-037's
-  additive extension.
+  additive extension, shipped.
 - **No threat attributes** — SIM-039's billing; the resolution signatures
   (`EntityId` parameters) are already widened for it.
 - **No universal performance modifier** — the AC's structural guarantee

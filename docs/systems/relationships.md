@@ -35,11 +35,14 @@ that stance, as runtime state:
 - **Queried, never assumed.** No system, decision or objective reads a
   relationship automatically. SIM-036 shipped the first AI-side contact —
   the decision seam: `EvaluationContext.towardTarget`, resolved per
-candidate at the chain tier through `findRelationship` (an `EntityTarget`'s
-  agent, neutral otherwise; owner ruling 13) — score-inert until SIM-037
-  writes the arithmetic. SIM-049 (cooperation) and SIM-050 (group cohesion)
-  consume the iteration surface. The data exists before its consumers,
-  and every consumer is a deliberate read.
+  candidate at the chain tier through `findRelationship` (an `EntityTarget`'s
+  agent, neutral otherwise; owner ruling 13). SIM-037 wrote the
+  arithmetic that reads it: `relationshipAffinityPull` modulates the
+  benefit raw (the four attachment dimensions raise, hostility lowers);
+  a neutral relationship pulls 0, so every fail-safe miss stays inert.
+  SIM-049 (cooperation) and SIM-050 (group cohesion) consume the
+  iteration surface. The data exists before its consumers, and every
+  consumer is a deliberate read.
 
 ## The dimensions: a closed vocabulary
 
@@ -201,15 +204,18 @@ makes the hazard structural: a reused slot mints a *different* token (the
 entt version bits differ), so a stale entry can never alias the new
 occupant.
 
-No fraction-style resolver ships yet (the `fearFraction` precedent: that
-shipped because SIM-033's decision seam consumed it in the same ticket).
-SIM-036's decision seam reads pairs directly instead — the chain tier
-resolves `findRelationship(world, agent, target)` per candidate into
-`EvaluationContext.towardTarget` (a `.cpp`-local helper, the
-`braveryFractionOf` posture; an absent pair *is* neutral, so no fallback
-value exists to name). A fraction-style resolver — if one lands at all —
-remains SIM-037's call against its `EvaluationContext` fields
-(first-consumer rule).
+No fraction-style resolver ships in this module (the `fearFraction`
+precedent: that shipped because SIM-033's decision seam consumed it in
+the same ticket). SIM-036's decision seam reads pairs directly instead —
+the chain tier resolves `findRelationship(world, agent, target)` per
+candidate into `EvaluationContext.towardTarget` (a `.cpp`-local helper,
+the `braveryFractionOf` posture; an absent pair *is* neutral, so no
+fallback value exists to name). SIM-037's call, now shipped: the
+per-dimension conversion (`relationshipDimensionFraction`) and the
+affinity pull (`relationshipAffinityPull`) live on the **scoring side**
+(`objective_scoring.hpp`), beside the arithmetic that consumes them —
+this module stays a pure data module, and the validated values need no
+resolver of their own.
 
 ## Lifecycle cleanup: `installRelationships`
 
@@ -245,12 +251,13 @@ idempotent.
   ([personality.md](personality.md), [attributes.md](attributes.md));
   relationships ship the data model those consumers read, and reading one
   would require specifying a dynamics rule the ticket does not contain.
-- **No arithmetic on relationships yet.** The queries are the contract;
-  no decision, objective or order surface *computes* with a relationship.
-  SIM-036 passed the value into the choosing path (owner ruling 13 —
-  `EvaluationContext.towardTarget`, resolved per candidate, score-inert);
-  SIM-037 owns the arithmetic that reads it (the SIM-033 `fearFraction`
-  seam precedent); SIM-049 and SIM-050 consume the iteration surface.
+- **Arithmetic lives in the scorer, not here.** The queries are the
+  contract; no decision, objective or order surface *computes* with a
+  relationship. SIM-036 passed the value into the choosing path (owner
+  ruling 13 — `EvaluationContext.towardTarget`, resolved per candidate);
+  SIM-037 shipped the arithmetic that reads it — the affinity pull in
+  `objective_scoring.hpp` (the SIM-033 `fearFraction` seam precedent);
+  SIM-049 and SIM-050 consume the iteration surface.
 - **No events beyond `RelationshipChanged`.** The cleanup handler consumes
   `EntityDestroyed`; nothing else subscribes.
 - **No group-level state.** Cohesion and group sentiment are SIM-050's,

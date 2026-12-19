@@ -43,42 +43,90 @@ PerTypeTerms perTypeTermsFor(ObjectiveType type,
 /// weighs risk-attractive goals lower relative to safe ones. SIM-036:
 /// bravery shifts the same raw (centred multiplier, composed after the
 /// fear damping in pinned order) and leadership shifts the **benefit** raw
-/// of the social goal types; no other factor reads the context.
+/// of the social goal types. SIM-037 completes the context's reach: risk
+/// preference and caution (signed, personality) join the risk composition
+/// (pinned order fear → bravery → risk preference → caution → clamp);
+/// leadership → sociability (signed, social types only) → the relationship
+/// affinity pull compose onto the **benefit** raw; and the **effort** raw
+/// of the exerting goal types is strained by the agent's physical
+/// condition. No other factor reads the context, and every neutral input
+/// is \c × 1.0f exactly, so the neutral context reproduces every
+/// pre-SIM-037 score bit-identically.
 UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
                               float commitment,
                               const EvaluationTerms &terms,
                               const EvaluationContext &context) noexcept {
   const PerTypeTerms row = perTypeTermsFor(type, terms);
-  // The risk composition (SIM-033 §3.5 + SIM-036 D3), order pinned
-  // fear → bravery → clamp: the fear fraction passes through the existing
-  // fail-closed normaliser first (non-finite → 0 → no modulation), then
-  // scales the clamped prior; the centred bravery multiplier
-  // (1 + (f − 0.5) × 2 × w) scales the fear-damped product. Neutral fear
-  // and neutral bravery are each × 1.0f exactly, so the neutral context
-  // reproduces the pre-SIM-033 factor bit-identically (multiply-by-1.0f
-  // is exact; left-to-right association is the documented order).
+  // The risk composition (SIM-033 §3.5 + SIM-036 D3 + SIM-037 D2), order
+  // pinned fear → bravery → risk preference → caution → clamp: the fear
+  // fraction passes through the existing fail-closed normaliser first
+  // (non-finite → 0 → no modulation), then scales the clamped prior; the
+  // centred bravery multiplier (1 + (f − 0.5) × 2 × w) scales the
+  // fear-damped product; SIM-037's signed personality multipliers —
+  // risk preference (1 + pref × w) and caution (1 − caution × w) —
+  // complete the chain. Neutral fear, neutral bravery and neutral traits
+  // are each × 1.0f exactly, so the neutral context reproduces the
+  // pre-SIM-033 factor bit-identically (multiply-by-1.0f is exact;
+  // left-to-right association is the documented order). The weights are
+  // bounded so every multiplier stays positive across the whole authored
+  // range — the product cannot invert a factor's sign before the clamp.
   const float fear = kUnitClamp(context.fearFraction);
   const float bravery =
       attributeFraction(context.attributes.get(AttributeKind::kBravery));
   const float braveryRiskMod =
       1.0f + (bravery - 0.5f) * 2.0f * kBraveryRiskWeight;
-  const float risk = kUnitClamp(kUnitClamp(row.risk) *
-                                (1.0f - fear * kFearRiskDamping) *
-                                braveryRiskMod);
-  // The benefit modulation (SIM-036 D4): leadership shifts the benefit raw
-  // of social/coordination types only (kSocialObjectiveTypes is the
-  // declaration; a garbage type is not social — fail-closed). Neutral
-  // leadership is × 1.0f exactly, so every non-social type and every
-  // neutral-leadership evaluation is bit-identical to the unmodulated
-  // value.
+  const float riskPreference = tendencyFraction(
+      context.personality.get(PersonalityTraitKind::kRiskPreference));
+  const float riskPreferenceRiskMod =
+      1.0f + riskPreference * kRiskPreferenceRiskWeight;
+  const float caution = tendencyFraction(
+      context.personality.get(PersonalityTraitKind::kCaution));
+  const float cautionRiskMod = 1.0f - caution * kCautionRiskWeight;
+  const float risk =
+      kUnitClamp(kUnitClamp(kUnitClamp(row.risk) *
+                            (1.0f - fear * kFearRiskDamping) *
+                            braveryRiskMod * riskPreferenceRiskMod *
+                            cautionRiskMod));
+  // The benefit composition (SIM-036 D4 + SIM-037 D3), order pinned
+  // leadership → sociability → relationship → clamp. Leadership shifts
+  // the benefit raw of social/coordination types only
+  // (kSocialObjectiveTypes is the declaration; a garbage type is not
+  // social — fail-closed); SIM-037's sociability (signed, social types
+  // only — the disposition beside leadership's capacity) and the
+  // relationship affinity pull (every type — \c towardTarget is neutral
+  // for non-agent targets and every fail-safe miss, so the pull is 0
+  // there and the multiplier × 1.0f exactly) join. Neutral leadership,
+  // neutral sociability and a neutral relationship are each × 1.0f
+  // exactly, so every non-social type and every neutral-context evaluation
+  // is bit-identical to the unmodulated value.
   const float leadership =
       attributeFraction(context.attributes.get(AttributeKind::kLeadership));
   const float leadershipBenefitMod =
       1.0f + (leadership - 0.5f) * 2.0f * kLeadershipSocialBenefitWeight;
-  const float benefit = kIsSocialObjective(type)
-                            ? kUnitClamp(kUnitClamp(row.benefit) *
-                                         leadershipBenefitMod)
-                            : kUnitClamp(row.benefit);
+  const float sociability =
+      tendencyFraction(context.personality.get(
+          PersonalityTraitKind::kSociability));
+  const float sociabilityBenefitMod =
+      1.0f + sociability * kSociabilitySocialWeight;
+  const float relationshipBenefitMod =
+      1.0f + relationshipAffinityPull(context.towardTarget);
+  const float benefit =
+      kIsSocialObjective(type)
+          ? kUnitClamp(kUnitClamp(row.benefit) * leadershipBenefitMod *
+                       sociabilityBenefitMod * relationshipBenefitMod)
+          : kUnitClamp(kUnitClamp(row.benefit) * relationshipBenefitMod);
+  // The effort composition (SIM-037 D4): the agent's physical condition
+  // strains the effort raw of the exerting goal types only
+  // (kExertingObjectiveTypes is the declaration; a garbage type is not
+  // exerting — fail-closed). Strain is the body's worst limitation
+  // (max of the fatigue fraction and the hurt fraction); a healthy
+  // condition strains exactly 0, so it is × 1.0f. Feasibility lives in
+  // SIM-032's gates — this is the preference half only.
+  const float strain = conditionStrain(context.condition);
+  const float effortMod = 1.0f + strain * kConditionEffortWeight;
+  const float effort = kIsExertingObjective(type)
+                           ? kUnitClamp(kUnitClamp(row.effort) * effortMod)
+                           : kUnitClamp(row.effort);
   // Deduced-size array + size assert (the kGenerationRules precedent,
   // applied locally): a new factor whose raw entry is forgotten here would
   // otherwise value-initialise to 0.0f — silently invisible, the same
@@ -88,10 +136,12 @@ UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
   const float raws[] = {
       kUnitClamp(priority), // kPriority
       kUnitClamp(urgency),  // kUrgency
-      benefit,              // kExpectedBenefit (leadership-modulated for
-                            //   social types, above)
-      risk,                 // kRisk (fear-damped, bravery-modulated, above)
-      kUnitClamp(row.effort), // kTimeEffort
+      benefit,              // kExpectedBenefit (leadership/sociability/
+                            //   relationship-modulated, above)
+      risk,                 // kRisk (fear-damped, bravery/risk-preference/
+                            //   caution-modulated, above)
+      effort,               // kTimeEffort (condition-strained for the
+                            //   exerting types, above)
       kUnitClamp(commitment)}; // kCommitment
   static_assert(std::size(raws) == kUtilityFactorCount,
                 "scoreFromFactors must supply one raw per UtilityFactor, in "

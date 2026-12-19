@@ -180,7 +180,8 @@ worlds yields identical ids and state (pinned by
   [attribute-modifiers.md](attribute-modifiers.md)).
 - No personality effects or runtime personality state — personality is
   definition-side data (SIM-031, see [personality.md](personality.md));
-  wiring it into decisions is SIM-037's.
+  SIM-037 wired three of its traits into the decision evaluation (the
+  scorer's risk/benefit composition, resolved with a neutral fallback).
 - No physical-condition content on the definition side — condition is
   runtime state, attached at spawn beside `CharacterState` and never part
   of `CharacterDefinition` (SIM-032, see

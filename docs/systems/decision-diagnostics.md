@@ -44,7 +44,7 @@ one engaged payload (the typed appenders make the one-of structural):
 
 | Kind | Payload | What it answers |
 |---|---|---|
-| `kSelection` | `SelectionDiagnostics` | What was decided, from what: the collection record (swept ids, evaluated entries with identity, exclusion lists), every score with its per-factor breakdown, the suppression list, the `SelectionDecision` itself, and what the commit did (`SelectionCommitResult` — the record never claims a commit the manager rejected). |
+| `kSelection` | `SelectionDiagnostics` | What was decided, from what: the collection record (swept ids, evaluated entries with identity, exclusion lists), every score with its per-factor breakdown, the resolved decision context and the per-candidate relationship values (SIM-037 — the inputs that produced the modulated raws, so "why was risk damped?" answers from the record alone), the suppression list, the `SelectionDecision` itself, and what the commit did (`SelectionCommitResult` — the record never claims a commit the manager rejected). |
 | `kHold` | `HoldRecord` | Why the loop skipped this agent: the suspended primary that holds it (SIM-028's guard semantics, recorded). |
 | `kPlanReconciliation` | `PlanReconciliationRecord` | What reconciliation did to the primary: the outcome row (the matrix's closed enum), the validity verdict when the engaged row ran the check, the replan result when it replanned. |
 | `kPlanFailure` | `PlanFailureRecord` | Why a plan failed: the objective, the failure reason, and the planner's `NoPlanReason`/`InvalidContextReason` detail — event-derived (below). |
@@ -93,7 +93,11 @@ one tier deeper than the loop calls:
   intermediates: a before/after holding-id snapshot brackets the sweep
   and the diff becomes `sweptInvalid`; collection runs in its detailed
   variant; scoring and selection are the shipped calls; the decision is
-  committed exactly as before.
+  committed exactly as before. SIM-037 extended the record with two
+  more fields — the resolved `EvaluationContext` and the per-candidate
+  `towardTargets` vector — captured from the chain's own context
+  resolution (nothing re-derived; the mirror contract holds: both are
+  index-aligned with `collection.evaluated`).
 - `collectObjectiveCandidatesDetailed(world, agent)` — the same
   collection, returning the `CollectionResult`: the evaluation set plus
   the exclusion lists (held entries filtered with the filter reason and,

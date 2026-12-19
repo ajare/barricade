@@ -282,10 +282,21 @@ The seam is structural, not incidental:
 - A seventh "fear" factor was considered and rejected: a constant raw
   across a candidate set changes no ranking and no margin — decision-inert.
   Damping the risk factor is the only arithmetic that moves decisions.
-- Diagnostics are unchanged (the proposal's Q6 disposition): fear's
-  contribution is visible through the damped risk raw and its contribution
-  in the existing per-factor accounting; SIM-037 owns any richer
-  diagnostics recording.
+- Diagnostics (the proposal's Q6 disposition): fear's contribution is
+  visible through the damped risk raw and its contribution in the existing
+  per-factor accounting; SIM-037 shipped the richer recording — the
+  pipeline record carries the resolved `EvaluationContext` (the fear
+  level itself included), so the trace answers "why was risk damped?"
+  from the record alone ([decision-diagnostics.md](decision-diagnostics.md)).
+
+**SIM-037's extension** (shipped): fear still modulates risk only — but
+the risk raw's composition grew beside it. SIM-037 added the personality
+and condition fields to the context and wrote the benefit/effort
+arithmetic, and the risk site now composes fear → bravery → risk
+preference → caution → clamp (pinned order; see
+[objectives.md](objectives.md)'s seam section). The fear damping itself
+is untouched: `1 − fear × kFearRiskDamping`, first in the chain, neutral
+at `× 1.0f` exactly.
 
 ## The producer posture — what this is not
 
@@ -328,12 +339,12 @@ journal → identical state and event stream. No RNG, no clock.
   stays this module's alone (SIM-036 did not double-wire it); the
   remaining mappings live in the responsible systems
   ([attribute-modifiers.md](attribute-modifiers.md)).
-- **SIM-037 (decision diagnostics)**: `EvaluationContext`'s attribute and
-  relationship fields shipped with SIM-036 (bravery/leadership get scorer
-  arithmetic; `towardTarget` stays score-inert); SIM-037 adds the
-  personality/condition fields, the relationship arithmetic and the
-  diagnostics recording of them; fear's contribution is visible through
-  the damped risk raw meanwhile.
+- **SIM-037 (decision diagnostics)**: **shipped** — the context gained
+  the personality and condition fields, the relationship arithmetic reads
+  `towardTarget` (the affinity pull modulates benefit), and the pipeline
+  record carries the resolved context and the per-candidate relationship
+  values. Fear's contribution stays visible through the damped risk raw —
+  and now through the record's context field as well.
 - **SIM-039/040 (threats)**: the first production danger classification —
   feeds `accumulateFear` with the classified magnitude; owns threat
   perception.

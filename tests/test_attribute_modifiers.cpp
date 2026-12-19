@@ -5,7 +5,8 @@
 // The suite's jobs, in the proposal's order:
 //   T1/T2   the central resolver and the scale normaliser;
 //   T3–T8   each attribute's domain, pure arithmetic + world integration;
-//   T9–T12  the chain tier: resolution, the relationship seam's inertness,
+//   T9–T12  the chain tier: resolution, the relationship seam's arithmetic
+//           (SIM-037: the seam shipped inert, the arithmetic lands here),
 //           the mirror shape — and T10, the "no universal bonus" AC as a
 //           per-attribute domain-isolation pin.
 //
@@ -41,6 +42,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -696,12 +698,15 @@ TEST_CASE("attribute-modifiers: agility scales the movement budget — fast "
 }
 
 // ---------------------------------------------------------------------------
-// T9/T11/T12 — The chain tier: resolution, inertness, mirror shape
+// T9/T11/T12 — The chain tier: resolution, relationship arithmetic, mirror
+// shape (SIM-037: the seam SIM-036 shipped inert now reads — the pin
+// inverts from "passed but reads nothing" to "the per-candidate mirror
+// reproduces the chain, and the authored value moves the benefit raw")
 // ---------------------------------------------------------------------------
 
 TEST_CASE("attribute-modifiers: the chain resolves the authored attributes "
-          "(observable in the recorded scores) and passes the relationship "
-          "value inertly, in the mirror shape",
+          "and the per-candidate relationship (SIM-037: the relationship "
+          "is read), in the mirror shape",
           "[attribute-modifiers]") {
   SimHarness harness(kAttrModSeed);
   WorldState &world = harness.world();
@@ -740,17 +745,53 @@ TEST_CASE("attribute-modifiers: the chain resolves the authored attributes "
           Status::kOk);
 
   // The manual expectations: the chain's context resolution, mirrored.
-  // withAuthoredAttrs carries alpha's authored set (what the chain must
-  // produce); withNeutralAttrs is the un-resolved comparison (what the
-  // chain must NOT produce — bravery 100 changes the risk raw).
+  // withAuthoredAttrs carries alpha's authored set AND the per-candidate
+  // relationship resolution (what the chain must produce — SIM-037: the
+  // affinity arithmetic reads towardTarget, so a set-level mirror under a
+  // neutral relationship no longer reproduces the chain); withNeutralAttrs
+  // is the un-resolved comparison (what the chain must NOT produce —
+  // bravery 100 changes the risk raw).
   const ObjectiveCandidateSet set = collectObjectiveCandidates(world, alpha);
   REQUIRE(set.held.size() == 2);
   EvaluationContext resolved{fearFraction(world, alpha)};
   const AttributeSet *alphaAttributes = findAttributeSet(world, EntityId(alpha));
   REQUIRE(alphaAttributes != nullptr);
   resolved.attributes = *alphaAttributes;
-  const ObjectiveScoreSet withAuthoredAttrs =
-      scoreObjectiveSet(set, kDefaultEvaluationTerms, resolved);
+  // The mirror of the chain's per-candidate loop (held slots first, then
+  // generated production order): an EntityTarget's agent reads through
+  // findRelationship exactly like relationshipTowardTarget does; every
+  // other target payload stays neutral (the fail-safe miss is neutral).
+  const auto mirrorScores = [&](const ObjectiveCandidateSet &s) {
+    ObjectiveScoreSet mirrored;
+    mirrored.held.reserve(s.held.size());
+    mirrored.generated.reserve(s.generated.size());
+    for (const ObjectiveEntry &entry : s.held) {
+      EvaluationContext c = resolved;
+      if (const EntityTarget *entity =
+              std::get_if<EntityTarget>(&entry.instance.target)) {
+        if (const Relationship *rel =
+                findRelationship(world, alpha, entity->entity)) {
+          c.towardTarget = *rel;
+        }
+      }
+      mirrored.held.push_back(
+          scoreObjective(entry, kDefaultEvaluationTerms, c));
+    }
+    for (const ObjectiveCandidate &candidate : s.generated) {
+      EvaluationContext c = resolved;
+      if (const EntityTarget *entity =
+              std::get_if<EntityTarget>(&candidate.target)) {
+        if (const Relationship *rel =
+                findRelationship(world, alpha, entity->entity)) {
+          c.towardTarget = *rel;
+        }
+      }
+      mirrored.generated.push_back(
+          scoreObjective(candidate, kDefaultEvaluationTerms, c));
+    }
+    return mirrored;
+  };
+  const ObjectiveScoreSet withAuthoredAttrs = mirrorScores(set);
   const ObjectiveScoreSet withNeutralAttrs = scoreObjectiveSet(
       set, kDefaultEvaluationTerms, EvaluationContext{fearFraction(world, alpha)});
 
@@ -761,11 +802,12 @@ TEST_CASE("attribute-modifiers: the chain resolves the authored attributes "
           withAuthoredAttrs.held.size() + withAuthoredAttrs.generated.size());
   const std::size_t riskF = factorIndex(UtilityFactor::kRisk);
 
-  // (T12 mirror shape + T9 relationship inertness): the chain's recorded
-  // scores equal the set-level scoring under the resolved context, across
-  // every factor and both holdings, bit-for-bit — the per-candidate loop
-  // reproduces scoreObjectiveSet's mirror exactly, and the authored
-  // relationship is passed but reads nothing (SIM-037 owns the arithmetic).
+  // (T12 mirror shape + T9 relationship arithmetic — SIM-037): the
+  // chain's recorded scores equal the per-candidate mirror, across every
+  // factor and both holdings, bit-for-bit — the chain's loop reproduces
+  // the mirror exactly, and the authored relationship is now read (its
+  // affinity pull modulates the follow candidate's benefit raw; the
+  // point-targeted candidate stays neutral — pull 0, × 1.0f exactly).
   for (std::size_t i = 0; i < set.held.size(); ++i) {
     REQUIRE(bitsEqual(pipeline.scores[i].total,
                       withAuthoredAttrs.held[i].total));
@@ -780,7 +822,8 @@ TEST_CASE("attribute-modifiers: the chain resolves the authored attributes "
   // (T11 observable resolution): the chain's risk raws differ from the
   // neutral-attribute scoring — alpha's authored bravery 100 rides the
   // context the chain resolved. (The follow candidate's target is an
-  // agent, so its relationship resolves too — inertly, as pinned above.)
+  // agent, so its relationship resolves too — and, since SIM-037, it is
+  // read.)
   bool riskMoved = false;
   for (std::size_t i = 0; i < set.held.size(); ++i) {
     if (!bitsEqual(pipeline.scores[i].factors[riskF].raw,
@@ -789,6 +832,33 @@ TEST_CASE("attribute-modifiers: the chain resolves the authored attributes "
     }
   }
   REQUIRE(riskMoved);
+
+  // (T9 inverted — SIM-037 shipped the arithmetic): the authored
+  // relationship is now read. Scoring the same set under the same
+  // authored attributes but a neutral relationship (the set-level path —
+  // every candidate neutral) moves the agent-targeted candidate's
+  // benefit raw and leaves the point-targeted one bit-identical: the
+  // inertness moved to the neutral case, where it is exact (pull 0).
+  const std::size_t benefitF = factorIndex(UtilityFactor::kExpectedBenefit);
+  const ObjectiveScoreSet neutralRelationship =
+      scoreObjectiveSet(set, kDefaultEvaluationTerms, resolved);
+  bool relationshipMoved = false;
+  bool pointTargetUnmoved = false;
+  for (std::size_t i = 0; i < set.held.size(); ++i) {
+    const bool moved = !bitsEqual(withAuthoredAttrs.held[i].factors[benefitF].raw,
+                                  neutralRelationship.held[i].factors[benefitF].raw);
+    if (moved) {
+      relationshipMoved = true;
+    }
+    // The point-targeted holding (kInvestigate — inserted second): its
+    // relationship resolves neutral at both tiers, so the two scorings
+    // must agree bit-for-bit there.
+    if (set.held[i].instance.definition.type == ObjectiveType::kInvestigate) {
+      pointTargetUnmoved = !moved;
+    }
+  }
+  REQUIRE(relationshipMoved);
+  REQUIRE(pointTargetUnmoved);
 }
 
 // ---------------------------------------------------------------------------

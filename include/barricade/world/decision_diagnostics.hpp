@@ -49,7 +49,10 @@
 ///   excluded and why, every score with its breakdown, the same-type
 ///   suppressions, and the \c SelectionDecision itself — the whole decision
 ///   in one value (AC1's "traced through candidate generation, evaluation
-///   and selection");
+///   and selection"). SIM-037: the record also carries the resolved decision
+///   context and the per-candidate relationship values, so the store answers
+///   "why was risk damped?" and "why did this goal score higher?" from the
+///   record alone;
 /// - \c kHold — SIM-028's hold guard skipped selection during a suspended
 ///   primary (the record says *why* the agent was silent);
 /// - \c kPlanReconciliation — the matrix row the agent's primary took
@@ -95,6 +98,7 @@
 #include "barricade/world/objective_selection.hpp"
 #include "barricade/world/plan.hpp"
 #include "barricade/world/plan_manager.hpp"
+#include "barricade/world/relationship.hpp"
 
 #include <cstddef>
 #include <deque>
@@ -219,7 +223,9 @@ static_assert(std::is_aggregate_v<CollectionRecord>,
 
 /// \brief The whole decision in one value (D3): the collection record, the
 /// full scored set (every candidate's \c UtilityScore with its breakdown),
-/// the same-type suppressions, and the \c SelectionDecision itself.
+/// the resolved decision context and the per-candidate relationship values
+/// (SIM-037), the same-type suppressions, and the \c SelectionDecision
+/// itself.
 ///
 /// AC1's trace, assembled from intermediates the chain already holds —
 /// nothing is recomputed, nothing is re-derived:
@@ -245,6 +251,31 @@ struct SelectionDiagnostics {
                                           /// order, then generated production
                                           /// order), the SIM-022 mirror
                                           /// contract extended.
+  EvaluationContext context;              ///< The agent-level resolved
+                                          ///< decision context the scoring
+                                          ///< ran under (SIM-037): fear,
+                                          ///< attributes, personality and
+                                          ///< condition exactly as the chain
+                                          ///< tier resolved them. \c
+                                          ///< towardTarget stays neutral at
+                                          ///< this level — it is
+                                          ///< per-candidate, and rides
+                                          ///< \c towardTargets below. The
+                                          ///< breakdown carries the
+                                          ///< modulated raws; this carries
+                                          ///< the inputs that produced them
+                                          ///< (SIM-033 Q6's billing: the
+                                          ///< fear level itself, and its
+                                          ///< companions).
+  std::vector<Relationship> towardTargets; ///< The per-candidate
+                                           ///< relationship values the chain
+                                           ///< resolved — index-aligned with
+                                           ///< \c collection.evaluated and
+                                           ///< \c scores (the mirror contract
+                                           ///< once more). Neutral for
+                                           ///< non-agent targets and every
+                                           ///< fail-safe miss (an absent pair
+                                           ///< *is* neutral).
   std::vector<SuppressedCandidate> suppressed; ///< Same-type declines
                                                /// (selection-side).
   SelectionDecision decision;             ///< The decision itself, by value.
@@ -264,9 +295,9 @@ struct SelectionDiagnostics {
 };
 
 static_assert(std::is_aggregate_v<SelectionDiagnostics>,
-              "SelectionDiagnostics must be a pure aggregate: all four "
-              "fields are data, supplied by the traced chain — no "
-              "constructor, no behaviour");
+              "SelectionDiagnostics must be a pure aggregate: every field "
+              "is data, supplied by the traced chain — no constructor, no "
+              "behaviour");
 
 // ---------------------------------------------------------------------------
 // The loop's own records (D5)

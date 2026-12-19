@@ -27,9 +27,10 @@
 ///   \c EntityDestroyed cleanup handler (the knowledge proposal D1
 ///   precedent — registry integrity, not gameplay).
 ///
-/// The planner, the executor, the scorer and the decision loop contain
-/// **no** relationship logic — nothing reads relationships until SIM-037
-/// wires them into \c EvaluationContext (that ticket owns the seam);
+/// The planner and the executor contain **no** relationship logic; the
+/// scorer reads them through \c EvaluationContext — SIM-037's affinity
+/// arithmetic (\c relationshipAffinityPull modulates the benefit raw; a
+/// neutral relationship pulls 0, so every fail-safe miss stays inert).
 /// SIM-049's cooperation and SIM-050's cohesion read them through the
 /// query pair.
 ///
@@ -76,10 +77,10 @@
 /// The decision seam ships with SIM-036 (owner ruling 13): \c
 /// EvaluationContext carries \c towardTarget, resolved per candidate at
 /// the chain tier through \c findRelationship (an \c EntityTarget's agent,
-/// neutral for every other target payload and every fail-safe miss). The
-/// value is score-inert until SIM-037 — the first-consumer rule governs
-/// the arithmetic, not the plumbing. No personality or attribute
-/// read: there is no dynamics to modulate, and the layer-independence
+/// neutral for every other target payload and every fail-safe miss).
+/// SIM-037 discharged the seam: the affinity arithmetic reads the value
+/// (the first-consumer rule governed the plumbing until then). No
+/// personality or attribute read: there is no dynamics to modulate, and the layer-independence
 /// ruling extends. No threat relationships: the write path validates both
 /// endpoints as live characters (the ticket's scope is "between individual
 /// characters"); the \c EntityId parameters mean SIM-039 can widen the

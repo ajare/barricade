@@ -40,7 +40,13 @@
 ///   **risk** raw is damped by the agent context's fear fraction (the
 ///   \c EvaluationContext input below) before it enters the arithmetic —
 ///   a frightened agent weighs risk-attractive goals lower; fear 0 leaves
-///   every score bit-identical (multiply-by-1.0f is exact).
+///   every score bit-identical (multiply-by-1.0f is exact). SIM-037
+///   completes the modulations: risk preference and caution (personality)
+///   join the risk composition, the candidate's relationship toward its
+///   target modulates **benefit**, and the agent's physical condition
+///   strains the **effort** raw of exerting goal types — every site
+///   neutral-preserving, every composition order pinned (the SIM-037
+///   section below; docs/systems/objectives.md).
 /// - commitment — standing, not duration: held-primary > held-secondary >
 ///   unheld, from the terms table. A scoring-side bias; SIM-023's
 ///   hysteresis (switching policy) is a separate, selector-side mechanism.
@@ -72,11 +78,12 @@
 /// context"*) is structural — there is no convention to uphold, only a
 /// signature to violate. The set's filters are not re-litigated either:
 /// collection already applied eligibility, validity and premise; scoring
-/// trusts its input. The context (SIM-033's seam) is agent state the
-/// **caller** resolved from the world before calling — the chain tier
-/// reads it, the scorer still sees values only — and it is neutral by
-/// default: an unmentioned context is fear 0, which reproduces the
-/// pre-SIM-033 scores bit-identically.
+/// trusts its input. The context (SIM-033's seam, completed by SIM-037)
+/// is agent state the **caller** resolved from the world before calling
+/// — the chain tier reads it, the scorer still sees values only — and it
+/// is neutral by default: an unmentioned context is fear 0 with a neutral
+/// personality, a neutral relationship and a healthy condition, which
+/// reproduces the pre-SIM-033 scores bit-identically.
 /// Consequences recorded, not overlooked: elapsed-time factors would need
 /// a clock the set deliberately does not carry; distance-based effort
 /// would need the agent's position; knowledge reads belong to collection.
@@ -121,6 +128,8 @@
 
 #include "barricade/world/attribute.hpp"
 #include "barricade/world/objective_candidates.hpp"
+#include "barricade/world/personality.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/relationship.hpp"
 
 #include <cstddef>
@@ -411,27 +420,32 @@ constexpr float kUnitClamp(float value) noexcept {
 /// \brief The agent-state half of the decision context: what the agent
 ///   brings to the evaluation, beside the terms' model half.
 ///
-/// Three fields ship: \c fearFraction (SIM-033), the \c attributes set and
-/// \c towardTarget (SIM-036, by owner ruling — the decision context carries
-/// attributes, fear and relationships; at minimum they are passed into the
-/// choosing path even where the arithmetic lands later). Every default is
-/// **neutral**: every score computed without a context equals its
-/// pre-extension value bit-identically — fear 0's damping is \c × 1.0f
-/// exactly, the neutral attribute set's centred modulations are \c × 1.0f
-/// exactly, and \c towardTarget carries no arithmetic until SIM-037.
+/// Five fields ship: \c fearFraction (SIM-033), the \c attributes set and
+/// \c towardTarget (SIM-036, by owner ruling), and — completing the seam
+/// (SIM-037) — the \c personality definition and the \c condition state.
+/// The agent's emotional, dispositional, social and bodily state are all
+/// here. Every default is **neutral**: every score computed without a
+/// context equals its pre-extension value bit-identically — fear 0's
+/// damping is \c × 1.0f exactly, the neutral attribute set's centred
+/// modulations are \c × 1.0f exactly, a neutral personality's signed
+/// modulations are \c × 1.0f exactly (tendency 0), a neutral
+/// relationship's affinity pull is 0, and a healthy condition's strain is
+/// 0.
 ///
 /// Plain data — trivially copyable, aggregate, the \c EvaluationTerms
-/// discipline. Later tickets extend it additively with neutral defaults
-/// (SIM-037's personality/condition fields): each field's absence is the
-/// neutral behaviour, so adding one never changes a score computed without
-/// it. The context is a **value the caller supplies** — the world-side
-/// resolution happens at the chain tier (SIM-029's traced chain resolves
-/// \c fearFraction from the world, \c findAttributeSet for the attribute
-/// set, and \c findRelationship per candidate for \c towardTarget), and
-/// the scorer's purity is untouched (no world, no agent, no clock in any
-/// signature). The include direction holds: \c attribute.hpp and
-/// \c relationship.hpp are world-free value modules (both forward-declare
-/// \c WorldState), so this header still cannot name a world type.
+/// discipline. The fields were added additively, each with a neutral
+/// default, so each field's absence is the neutral behaviour and adding one
+/// never changes a score computed without it. The context is a **value the
+/// caller supplies** — the world-side resolution happens at the chain tier
+/// (SIM-029's traced chain resolves \c fearFraction from the world,
+/// \c findAttributeSet for the attribute set, \c findPersonalityDefinition
+/// for the personality, \c findPhysicalCondition for the condition, and
+/// \c findRelationship per candidate for \c towardTarget), and the
+/// scorer's purity is untouched (no world, no agent, no clock in any
+/// signature). The include direction holds: \c attribute.hpp,
+/// \c personality.hpp, \c physical_condition.hpp and \c relationship.hpp
+/// are world-free value modules (all forward-declare \c WorldState), so
+/// this header still cannot name a world type.
 ///
 /// Why fear rides risk and is not a seventh factor: fear is per-agent,
 /// so its raw would be constant across one evaluation set — a constant
@@ -443,8 +457,12 @@ constexpr float kUnitClamp(float value) noexcept {
 /// action" (SIM-033 proposal §3.5; Q2 records the risk-semantics
 /// assumption). Bravery (risk) and leadership (social benefit) ride the
 /// same relatively-moving shape for the same reason; \c towardTarget's
-/// future arithmetic must respect it too (a per-candidate constant is
-/// decision-inert across the set — SIM-037's design space).
+/// arithmetic had to respect it too (a per-candidate constant is
+/// decision-inert across the set — SIM-037's design space). SIM-037: the
+/// relationship pull varies per candidate (the targets differ), so it
+/// moves rankings; the personality and condition modulations ride the
+/// relatively-moving shapes as well — they scale per-type priors (risk,
+/// benefit and effort vary per type), never a constant across the set.
 struct EvaluationContext {
   float fearFraction = 0.0f; ///< The agent's fear in [0, 1]; normalised at
                              ///< the arithmetic site (\c kUnitClamp —
@@ -476,9 +494,45 @@ struct EvaluationContext {
                                ///< candidate carries one, neutral for every
                                ///< other target payload and every fail-safe
                                ///< miss (absent pair *is* neutral). The
-                               ///< default is neutral. **Score-inert until
-                               ///< SIM-037**: no arithmetic reads it yet,
-                               ///< and the suite pins the inertness.
+                               ///< default is neutral. SIM-037: the
+                               ///< arithmetic reads it — \c
+                               ///< relationshipAffinityPull modulates the
+                               ///< benefit raw; a neutral relationship
+                               ///< pulls 0 (\c × 1.0f exactly), so
+                               ///< non-agent targets and every fail-safe
+                               ///< miss stay bit-identical.
+
+  PersonalityDefinition personality =
+      PersonalityDefinition::neutral(); ///< The agent's authored personality
+                                        ///< (SIM-037; SIM-031's validated
+                                        ///< value). All four traits ride in;
+                                        ///< the scorer's arithmetic reads
+                                        ///< exactly three — risk preference
+                                        ///< and caution (the risk
+                                        ///< composition), sociability (the
+                                        ///< social types' benefit) —
+                                        ///< emotional stability is inert at
+                                        ///< the scorer by design (SIM-033's
+                                        ///< fear dynamics own it). The
+                                        ///< default is the neutral
+                                        ///< definition: every tendency 0
+                                        ///< makes every signed modulation
+                                        ///< \c × 1.0f exactly.
+
+  PhysicalCondition condition =
+      PhysicalCondition::healthy(); ///< The agent's current physical
+                                    ///< condition (SIM-037; SIM-032's
+                                    ///< validated value). Both axes ride
+                                    ///< in; \c conditionStrain turns them
+                                    ///< into the effort-side strain of the
+                                    ///< exerting goal types.
+                                    ///< **Feasibility lives elsewhere**
+                                    ///< (SIM-032's planner/executor gates —
+                                    ///< untouched); this field is the
+                                    ///< preference half. The default is the
+                                    ///< healthy state: strain 0 makes the
+                                    ///< effort modulation \c × 1.0f
+                                    ///< exactly.
 };
 
 static_assert(std::is_trivially_copyable_v<EvaluationContext>,
@@ -557,6 +611,187 @@ static_assert(std::size(kSocialObjectiveTypes) == kObjectiveTypeCount,
 constexpr bool kIsSocialObjective(ObjectiveType type) noexcept {
   const std::size_t index = static_cast<std::size_t>(type);
   return index < kObjectiveTypeCount && kSocialObjectiveTypes[index];
+}
+
+// ---------------------------------------------------------------------------
+// The psychological modulations — SIM-037
+// ---------------------------------------------------------------------------
+
+// The three remaining context families meet the arithmetic here: the
+// personality's signed traits (risk preference, caution, sociability), the
+// per-candidate relationship value, and the agent's physical condition.
+// Every modulation is a pure function of context values (the validate-once
+// types guarantee in-range inputs — no normaliser is needed, the same
+// posture as the shipped attribute reads), every multiplier is × 1.0f
+// exactly at its neutral input, and the composition orders are pinned in
+// scoreFromFactors (fear → bravery → risk preference → caution for risk;
+// leadership → sociability → relationship for benefit).
+
+/// \brief How strongly risk preference shifts the risk factor's raw.
+///
+/// **Gameplay placeholder** (SIM-037 Q6, flagged): the risk raw is scaled
+/// by the signed multiplier \c (1 + riskPreferenceFraction × this), so
+/// risk-seeking (fraction +1) raises the pull toward risk-attractive goals
+/// and risk-averse (−1) lowers it; neutral (0) is \c × 1.0f exactly. The
+/// sign does signed work — neither pole is \"better\" (SIM-031 D3). Bounded
+/// by 0.5: the multiplier stays ≥ 0.5 across the whole authored range,
+/// positive by construction (the constant-range pin, T2). One number,
+/// isolated here, editable in one place (the SIM-032 Q3 / SIM-033 Q4 /
+/// SIM-036 D3 precedent).
+inline constexpr float kRiskPreferenceRiskWeight = 0.25f;
+
+/// \brief How strongly caution shifts the risk factor's raw.
+///
+/// **Gameplay placeholder** (SIM-037 Q6, flagged): the same signed shape
+/// as \c kRiskPreferenceRiskWeight with the sign flipped — \c (1 −
+/// cautionFraction × this): harm-averse caution (fraction +1) *weakens*
+/// the risk pull, recklessness (−1) strengthens it; neutral (0) is \c
+/// × 1.0f exactly. Caution is the restraint mechanism the AC's \"tolerate
+/// greater risk **without becoming reckless**\" requires (personality.md's
+/// billing), and it is structurally independent of bravery — no code path
+/// derives one from the other. Same bound: ≥ 0.5 across the authored
+/// range.
+inline constexpr float kCautionRiskWeight = 0.25f;
+
+/// \brief How strongly sociability shifts the benefit raw of social goals.
+///
+/// **Gameplay placeholder** (SIM-037 Q6, flagged): the signed multiplier
+/// \c (1 + sociabilityFraction × this) applies to the benefit raw of the
+/// \c kSocialObjectiveTypes table's types — the disposition half beside
+/// leadership's capacity half (attribute vs. trait; the two compose,
+/// pinned order, and neither conflates the other). Neutral (0) is \c
+/// × 1.0f exactly; bounded as above.
+inline constexpr float kSociabilitySocialWeight = 0.25f;
+
+// The relationship weights — one per dimension, the affinity helper's
+// tuning surface. The positive weights sum to 0.60 ≤ 1.0 and the
+// hostility weight is ≤ 1.0, so the relationship modulation \c (1 + pull)
+// stays positive over the whole authored range (pull ∈ [−0.40, +0.60]) —
+// the constant-range pin, T2. **Gameplay placeholders** (SIM-037 Q6).
+
+/// \brief Friendship's weight in the affinity pull (raises benefit).
+inline constexpr float kRelationshipFriendshipWeight = 0.15f;
+/// \brief Trust's weight in the affinity pull (raises benefit).
+inline constexpr float kRelationshipTrustWeight = 0.20f;
+/// \brief Loyalty's weight in the affinity pull (raises benefit).
+inline constexpr float kRelationshipLoyaltyWeight = 0.10f;
+/// \brief Dependency's weight in the affinity pull (raises benefit).
+inline constexpr float kRelationshipDependencyWeight = 0.15f;
+/// \brief Hostility's weight in the affinity pull (**lowers** benefit —
+/// its own axis, never the negative of friendship).
+inline constexpr float kRelationshipHostilityWeight = 0.40f;
+
+/// \brief How strongly condition strain raises the effort raw of exerting
+///   goal types.
+///
+/// **Gameplay placeholder** (SIM-037 Q6, flagged): the effort raw of an
+/// exerting type is scaled by \c (1 + strain × this), so a degraded body
+/// (high fatigue or low health) finds exertion-heavy goals more expensive
+/// and deprioritises them; a healthy body (strain 0) is \c × 1.0f exactly.
+/// The strain itself is \c conditionStrain below. One number, isolated
+/// here.
+inline constexpr float kConditionEffortWeight = 0.75f;
+
+/// \brief Which goal types count as exerting, indexed by \c ObjectiveType
+///   (completeness-asserted — the \c kSocialObjectiveTypes pattern: the
+///   enum is the policy key, the table is the declaration).
+///
+/// The objective-level reading of SIM-032 Q2's exertion reasoning: the
+/// types that walk (travel, following, investigating a disturbance) are
+/// exerting; holding position and retreating from an area are not. The
+/// planner-level action gate (\c kActionConditionGated) is a different
+/// table for a different enum — this one never feeds it.
+inline constexpr bool kExertingObjectiveTypes[kObjectiveTypeCount] = {
+    /* kMoveToLocation */ true,
+    /* kFollow         */ true,
+    /* kStay           */ false,
+    /* kInvestigate    */ true,
+    /* kAvoidArea      */ false};
+
+static_assert(std::size(kExertingObjectiveTypes) == kObjectiveTypeCount,
+              "every ObjectiveType must have exactly one entry in "
+              "kExertingObjectiveTypes");
+
+/// \brief True iff \c type is an exerting goal type.
+///
+/// Fail-closed on a garbage type enumerator (the \c kIsSocialObjective
+/// posture): an out-of-range index is not exerting.
+inline constexpr bool kIsExertingObjective(ObjectiveType type) noexcept {
+  const std::size_t index = static_cast<std::size_t>(type);
+  return index < kObjectiveTypeCount && kExertingObjectiveTypes[index];
+}
+
+/// \brief One relationship dimension's value as a [0, 1] fraction.
+///
+/// The scale's single conversion rule (\c RelationshipValue is 0–100 —
+/// the \c attributeFraction / \c tendencyFraction precedent: unit
+/// conversion, not a probability, not a bonus). Validated inputs only —
+/// every \c Relationship instance holds in-range values by construction.
+inline constexpr float
+relationshipDimensionFraction(RelationshipValue value) noexcept {
+  return static_cast<float>(value) /
+         static_cast<float>(kMaxRelationshipValue);
+}
+
+/// \brief THE affinity pull: what one relationship value exerts on the
+///   benefit of a goal whose target is that agent.
+///
+/// \verbatim
+/// pull = friendshipF × kW_friendship + trustF × kW_trust
+///      + loyaltyF   × kW_loyalty    + dependencyF × kW_dependency
+///      − hostilityF × kW_hostility
+/// \endverbatim
+///
+/// The four attachment dimensions raise the pull; hostility lowers it —
+/// its own axis, never the negative of friendship (relationship.hpp's
+/// declaration honoured literally). Pure: no world, no agent; the
+/// summation order is fixed (declaration order of the dimensions), so the
+/// result is bit-deterministic. Neutral relationship ⇒ pull 0 ⇒ the
+/// benefit modulation \c (1 + pull) is \c × 1.0f exactly — which is why
+/// non-agent targets and every fail-safe miss (absent pair *is* neutral)
+/// need no special case at the arithmetic site. The pull's range over the
+/// authored space is [−0.40, +0.60] with the shipped weights (positive;
+/// the constant-range pin).
+inline constexpr float
+relationshipAffinityPull(const Relationship &relationship) noexcept {
+  return relationshipDimensionFraction(
+             relationship.get(RelationshipDimension::kFriendship)) *
+             kRelationshipFriendshipWeight +
+         relationshipDimensionFraction(
+             relationship.get(RelationshipDimension::kTrust)) *
+             kRelationshipTrustWeight +
+         relationshipDimensionFraction(
+             relationship.get(RelationshipDimension::kLoyalty)) *
+             kRelationshipLoyaltyWeight +
+         relationshipDimensionFraction(
+             relationship.get(RelationshipDimension::kDependency)) *
+             kRelationshipDependencyWeight -
+         relationshipDimensionFraction(
+             relationship.get(RelationshipDimension::kHostility)) *
+             kRelationshipHostilityWeight;
+}
+
+/// \brief THE strain: how much the body's worst limitation raises the
+///   effort of exerting goals. \c max(fatigue fraction, 1 − health
+///   fraction), in [0, 1].
+///
+/// The **max**, not a sum: one dominant limitation decides the cost bump
+/// (an exhausted fresh-minded body and a hurt rested one each strain
+/// once), the value stays in [0, 1] without renormalisation, and a
+/// healthy condition (fatigue 0, health 100) strains exactly 0 — the
+/// effort modulation \c (1 + strain × kW) is then \c × 1.0f bit-exactly.
+/// Pure: no world, no agent; validated inputs only. The feasibility
+/// question (\"can the body attempt the action?\") is SIM-032's rule's
+/// alone — this helper is the preference half only.
+inline constexpr float
+conditionStrain(const PhysicalCondition &condition) noexcept {
+  const float fatigue = static_cast<float>(
+      condition.get(PhysicalDimension::kFatigue)) /
+      static_cast<float>(kMaxConditionValue);
+  const float hurt =
+      1.0f - static_cast<float>(condition.get(PhysicalDimension::kHealth)) /
+                 static_cast<float>(kMaxConditionValue);
+  return fatigue > hurt ? fatigue : hurt;
 }
 
 // ---------------------------------------------------------------------------
@@ -671,8 +906,8 @@ static_assert(std::is_aggregate_v<ObjectiveScoreSet>,
 /// \param entry the held candidate (an \c ObjectiveCandidateSet entry, or
 ///   any value-constructed equivalent — scoring reads no world state)
 /// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
-/// \param context the agent-state inputs (default: neutral — fear 0,
-///   bit-identical to the pre-SIM-033 score; SIM-033)
+/// \param context the agent-state inputs (default: neutral — bit-identical
+///   to the pre-SIM-033 score; fear SIM-033, personality/condition SIM-037)
 UtilityScore scoreObjective(const ObjectiveEntry &entry,
                             const EvaluationTerms &terms = kDefaultEvaluationTerms,
                             const EvaluationContext &context = {}) noexcept;
@@ -693,7 +928,8 @@ UtilityScore scoreObjective(const ObjectiveEntry &entry,
 /// \param candidate the generated candidate (an \c
 ///   ObjectiveCandidateSet entry, or any value-constructed equivalent)
 /// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
-/// \param context the agent-state inputs (default: neutral — SIM-033)
+/// \param context the agent-state inputs (default: neutral — SIM-033;
+///   completed by SIM-037)
 UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
                             const EvaluationTerms &terms = kDefaultEvaluationTerms,
                             const EvaluationContext &context = {}) noexcept;
@@ -712,8 +948,9 @@ UtilityScore scoreObjective(const ObjectiveCandidate &candidate,
 ///
 /// \param set the evaluation set (SIM-021's output) — read-only
 /// \param terms the evaluation terms (default: \c kDefaultEvaluationTerms)
-/// \param context the agent-state inputs (default: neutral — SIM-033; the
-///   traced selection chain resolves the agent's fear into it)
+/// \param context the agent-state inputs (default: neutral — SIM-033;
+///   completed by SIM-037; the traced selection chain resolves the
+///   agent's state into it)
 ObjectiveScoreSet scoreObjectiveSet(const ObjectiveCandidateSet &set,
                                     const EvaluationTerms &terms = kDefaultEvaluationTerms,
                                     const EvaluationContext &context = {});

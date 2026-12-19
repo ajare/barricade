@@ -222,7 +222,10 @@ the goal unreachable while the body refuses), a transient one is abandoned.
   feasibility half: a condition cost factor has no consumer yet and would
   land as one more single function at the planner's step-cost sites
   (SIM-032 D11). The AC is "infeasible *or* more costly" — the refusal
-  half is the load-bearing one today.
+  half is the load-bearing one today. SIM-037 shipped the *preference*
+  half at the objective-scoring layer — the effort raw of exerting goal
+  types is strained by `conditionStrain` (the body's worst limitation) —
+  while this module's gates stay the feasibility authority, untouched.
 - **No strength in the gate.** SIM-036's one contact with this module is
   the exertion scale at the mutation path; `conditionPermitsAction` keeps
   its condition-only signature (SIM-032's type fact survives — a test
@@ -273,10 +276,11 @@ identical state and event stream. No RNG, no clock.
   shape.
 - **SIM-069 (#72 — condition-driven objective selection)**: the decision
   side consumes condition to choose objectives worth having (an exhausted
-  agent rests instead of pursuing). SIM-037 composes; issue #72 records
-  that whichever ticket lands first owns the decision-context seam —
-  SIM-069 owns the physical-condition path into decisions if it lands
-  first.
+  agent rests instead of pursuing). SIM-037 landed first and shipped the
+  decision-context condition path — the effort strain on exerting goal
+  types (the preference half; feasibility stays the gates'). Issue #72
+  records that whichever ticket lands first owns the seam; its remaining
+  scope (if any) is an owner ruling (SIM-037 proposal Q1).
 - **No definition serialisation** — the codebase has none; condition is
   runtime state and never was definition data.
 
