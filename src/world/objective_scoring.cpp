@@ -48,8 +48,9 @@ PerTypeTerms perTypeTermsFor(ObjectiveType type,
 /// (pinned order fear → bravery → risk preference → caution → clamp);
 /// leadership → sociability (signed, social types only) → the relationship
 /// affinity pull compose onto the **benefit** raw; and the **effort** raw
-/// of the exerting goal types is strained by the agent's physical
-/// condition. No other factor reads the context, and every neutral input
+/// of the exerting goal types is damped by the agent's physical condition
+/// (SIM-069 corrected the strain's direction — see the composition site).
+/// No other factor reads the context, and every neutral input
 /// is \c × 1.0f exactly, so the neutral context reproduces every
 /// pre-SIM-037 score bit-identically.
 UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
@@ -115,15 +116,20 @@ UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
           ? kUnitClamp(kUnitClamp(row.benefit) * leadershipBenefitMod *
                        sociabilityBenefitMod * relationshipBenefitMod)
           : kUnitClamp(kUnitClamp(row.benefit) * relationshipBenefitMod);
-  // The effort composition (SIM-037 D4): the agent's physical condition
-  // strains the effort raw of the exerting goal types only
-  // (kExertingObjectiveTypes is the declaration; a garbage type is not
-  // exerting — fail-closed). Strain is the body's worst limitation
-  // (max of the fatigue fraction and the hurt fraction); a healthy
-  // condition strains exactly 0, so it is × 1.0f. Feasibility lives in
-  // SIM-032's gates — this is the preference half only.
+  // The effort composition (SIM-037 D4, direction corrected by SIM-069):
+  // the agent's physical condition damps the effort raw of the exerting
+  // goal types only (kExertingObjectiveTypes is the declaration; a
+  // garbage type is not exerting — fail-closed). Strain is the body's
+  // worst limitation (max of the fatigue fraction and the hurt
+  // fraction); a healthy condition strains exactly 0, so it is × 1.0f.
+  // The damping is the only coherent direction under the
+  // positive-contribution arithmetic (SIM-033 Q2): every factor adds
+  // positively, so a degraded body deprioritises exertion-heavy goals by
+  // weighing their effort raw lower — SIM-037 shipped this site as a
+  // raise and inverted the effect. Feasibility lives in SIM-032's gates —
+  // this is the preference half only.
   const float strain = conditionStrain(context.condition);
-  const float effortMod = 1.0f + strain * kConditionEffortWeight;
+  const float effortMod = 1.0f - strain * kConditionEffortWeight;
   const float effort = kIsExertingObjective(type)
                            ? kUnitClamp(kUnitClamp(row.effort) * effortMod)
                            : kUnitClamp(row.effort);
@@ -140,7 +146,7 @@ UtilityScore scoreFromFactors(ObjectiveType type, float priority, float urgency,
                             //   relationship-modulated, above)
       risk,                 // kRisk (fear-damped, bravery/risk-preference/
                             //   caution-modulated, above)
-      effort,               // kTimeEffort (condition-strained for the
+      effort,               // kTimeEffort (condition-damped for the
                             //   exerting types, above)
       kUnitClamp(commitment)}; // kCommitment
   static_assert(std::size(raws) == kUtilityFactorCount,

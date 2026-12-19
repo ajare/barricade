@@ -10,7 +10,9 @@
 //           (AC1) and brave-without-reckless (AC2);
 //   T5–T7   per-family distinguishability: personality traits, the
 //           relationship arithmetic, sociability × leadership;
-//   T8/T9   condition: the effort strain and the feasibility regression;
+//   T8/T8b/T9 condition: the effort damping (SIM-069-corrected direction),
+//           the chain-level deprioritisation and the evaluative pin, and
+//           the feasibility regression;
 //   T10–T13 the chain tier: resolution, the diagnostics record,
 //           determinism, explainability.
 //
@@ -477,7 +479,8 @@ TEST_CASE("psychological-modifiers: every multiplier stays positive and "
   }
 
   // The condition side: the strain stays in [0, 1] and the effort raw in
-  // [0, 1] at every corner.
+  // [0, 1] at every corner. The damping multiplier (SIM-069 direction):
+  // 1 − strain × weight, positive across the whole authored range.
   for (int health : {0, 100}) {
     for (int fatigue : {0, 100}) {
       const std::optional<PhysicalCondition> condition =
@@ -486,8 +489,9 @@ TEST_CASE("psychological-modifiers: every multiplier stays positive and "
       const float strain = conditionStrain(*condition);
       REQUIRE(strain >= 0.0f);
       REQUIRE(strain <= 1.0f);
-      const float effortMod = 1.0f + strain * kConditionEffortWeight;
+      const float effortMod = 1.0f - strain * kConditionEffortWeight;
       REQUIRE(effortMod > 0.0f);
+      REQUIRE(effortMod <= 1.0f);
       EvaluationContext context;
       context.condition = *condition;
       const UtilityScore score = scoreObjective(
@@ -897,8 +901,9 @@ TEST_CASE("psychological-modifiers: leadership (capacity) and sociability "
 // ---------------------------------------------------------------------------
 
 TEST_CASE("psychological-modifiers: a degraded body finds exerting goals "
-          "more expensive — the effort raw rises for exerting types, "
-          "non-exerting types are untouched, and no other factor moves",
+          "less attractive — the effort raw damps for exerting types, "
+          "non-exerting types are untouched, and no other factor moves "
+          "(SIM-069 direction fix)",
           "[psychological-modifiers]") {
   const ObjectiveCandidate investigate =
       candidateOf(ObjectiveType::kInvestigate);
@@ -921,14 +926,18 @@ TEST_CASE("psychological-modifiers: a degraded body finds exerting goals "
                      EvaluationContext{});
   REQUIRE(bitsEqual(healthyInvestigate.factors[effortF].raw, 0.7f));
 
-  // Fatigue 90: strain 0.9 — the mirror of the shipped composition, and
-  // the clamp absorbs the excess (0.7 × 1.675 = 1.1725 → 1.0).
+  // Fatigue 90: strain 0.9 — the mirror of the shipped composition. The
+  // damping LOWERS the effort raw (SIM-069's correction: under the
+  // positive-contribution arithmetic, deprioritisation means a smaller
+  // raw), and the total follows it down — the scoring-level statement of
+  // "the exhausted agent weighs the exerting goal lower".
   const UtilityScore tired =
       scoreObjective(investigate, kDefaultEvaluationTerms,
                      degradedContext(100, 90));
   REQUIRE(bitsEqual(tired.factors[effortF].raw,
-                    kUnitClamp(0.7f * (1.0f + 0.9f * kConditionEffortWeight))));
-  REQUIRE(tired.factors[effortF].raw > healthyInvestigate.factors[effortF].raw);
+                    kUnitClamp(0.7f * (1.0f - 0.9f * kConditionEffortWeight))));
+  REQUIRE(tired.factors[effortF].raw < healthyInvestigate.factors[effortF].raw);
+  REQUIRE(tired.total < healthyInvestigate.total);
 
   // Health 10: the hurt dominates (max semantics) — the same strain as
   // fatigue 90.
@@ -943,7 +952,17 @@ TEST_CASE("psychological-modifiers: a degraded body finds exerting goals "
       scoreObjective(investigate, kDefaultEvaluationTerms,
                      degradedContext(75, 50));
   REQUIRE(bitsEqual(strained.factors[effortF].raw,
-                    kUnitClamp(0.7f * (1.0f + 0.5f * kConditionEffortWeight))));
+                    kUnitClamp(0.7f * (1.0f - 0.5f * kConditionEffortWeight))));
+
+  // Full exhaustion (0, 100): strain 1.0 — the effort raw lands at a
+  // quarter of its prior at the shipped weight, and the total is the
+  // degraded context's minimum for the type.
+  const UtilityScore exhausted =
+      scoreObjective(investigate, kDefaultEvaluationTerms,
+                     degradedContext(0, 100));
+  REQUIRE(bitsEqual(exhausted.factors[effortF].raw,
+                    kUnitClamp(0.7f * (1.0f - 1.0f * kConditionEffortWeight))));
+  REQUIRE(exhausted.total <= tired.total);
 
   // Non-exerting types: never strained, at any condition.
   const UtilityScore healthyStay =
@@ -962,6 +981,123 @@ TEST_CASE("psychological-modifiers: a degraded body finds exerting goals "
     }
     REQUIRE(bitsEqual(tired.factors[f].raw, healthyInvestigate.factors[f].raw));
   }
+}
+
+// ---------------------------------------------------------------------------
+// T8b — SIM-069: condition-driven deprioritisation at the chain level, and
+// the evaluative-not-directive pin
+// ---------------------------------------------------------------------------
+
+TEST_CASE("psychological-modifiers: an exhausted agent turns away from the "
+          "exerting goal — the chain's recorded effort raw damps and the "
+          "decision flips to the resting goal (SIM-069)",
+          "[psychological-modifiers]") {
+  SimHarness harness(kPsychModSeed + 7);
+  WorldState &world = harness.world();
+  const RoomId room = addRoom(world, roomSquare(0.0f, 0.0f));
+  const AgentDefinitionId everyman =
+      addDefinitionWithBravery(world, "Everyman", kNeutralAttributeValue);
+  const CharacterId freshAgent = spawnWith(world, everyman, room, {2.0f, 5.0f});
+  const CharacterId tiredAgent =
+      spawnWith(world, everyman, room, {8.0f, 5.0f});
+  world.events().resolve(world);
+
+  // The same holdings and priorities for both agents (Δp = −0.55: the
+  // fresh agent ranks the exerting goal above the resting one; the
+  // condition's relative shift — the exerting candidate's effort
+  // contribution damps, the resting candidate's never moves — inverts the
+  // ranking, the T3 shape with condition in place of fear).
+  const ComparisonSetup fresh =
+      setupNoIncumbent(world, freshAgent, 0.4f, 0.95f);
+  const ComparisonSetup tired =
+      setupNoIncumbent(world, tiredAgent, 0.4f, 0.95f);
+
+  // Full exhaustion through the shipped write path.
+  REQUIRE(applyConditionDelta(world, tiredAgent, PhysicalDimension::kFatigue,
+                              100) == Status::kOk);
+
+  const std::size_t effortF = factorIndex(UtilityFactor::kTimeEffort);
+
+  // The fresh agent: the exerting goal wins, and its effort raw is the
+  // shipped unmodulated prior.
+  const SelectionDiagnostics freshPipeline =
+      runDecisionSelectionTraced(world, freshAgent);
+  REQUIRE(freshPipeline.decision.winner == fresh.dangerous);
+  REQUIRE(freshPipeline.decision.reason == SelectionReason::kPromoteHeld);
+  const std::size_t freshExerting =
+      indexOfHeld(freshPipeline, fresh.dangerous);
+  const std::size_t freshSafe = indexOfHeld(freshPipeline, fresh.safe);
+  REQUIRE(freshExerting != kNotFound);
+  REQUIRE(freshSafe != kNotFound);
+  REQUIRE(bitsEqual(freshPipeline.scores[freshExerting].factors[effortF].raw,
+                    0.7f));
+  REQUIRE(freshPipeline.scores[freshExerting].total >
+          freshPipeline.scores[freshSafe].total);
+
+  // The exhausted agent: the resting goal wins — and the recorded effort
+  // raws carry the damping (the exerting goal's drops to a quarter of its
+  // prior; the resting goal's is untouched, being non-exerting).
+  const SelectionDiagnostics tiredPipeline =
+      runDecisionSelectionTraced(world, tiredAgent);
+  REQUIRE(tiredPipeline.decision.winner == tired.safe);
+  REQUIRE(tiredPipeline.decision.reason == SelectionReason::kPromoteHeld);
+  const std::size_t tiredExerting =
+      indexOfHeld(tiredPipeline, tired.dangerous);
+  const std::size_t tiredSafe = indexOfHeld(tiredPipeline, tired.safe);
+  REQUIRE(tiredExerting != kNotFound);
+  REQUIRE(tiredSafe != kNotFound);
+  REQUIRE(bitsEqual(
+      tiredPipeline.scores[tiredExerting].factors[effortF].raw,
+      kUnitClamp(0.7f * (1.0f - 1.0f * kConditionEffortWeight))));
+  REQUIRE(bitsEqual(
+      tiredPipeline.scores[tiredSafe].factors[effortF].raw, 0.1f));
+  REQUIRE(tiredPipeline.scores[tiredSafe].total >
+          tiredPipeline.scores[tiredExerting].total);
+
+  // The relative shift, stated as the gap: the exhausted agent's
+  // exerting-minus-resting gap is below the fresh agent's (it goes
+  // negative — the ranking inverts).
+  const float freshGap =
+      freshPipeline.scores[freshExerting].total -
+      freshPipeline.scores[freshSafe].total;
+  const float tiredGap =
+      tiredPipeline.scores[tiredExerting].total -
+      tiredPipeline.scores[tiredSafe].total;
+  REQUIRE(tiredGap < freshGap);
+}
+
+TEST_CASE("psychological-modifiers: condition never dictates — at full "
+          "strain a decisively prioritised exerting goal still wins, and the "
+          "strain's whole effect is the damped effort raw (SIM-069 "
+          "evaluative pin)",
+          "[psychological-modifiers]") {
+  ObjectiveCandidate exerting = candidateOf(ObjectiveType::kInvestigate);
+  exerting.priority = 1.0f;
+  ObjectiveCandidate resting = candidateOf(ObjectiveType::kStay);
+  resting.priority = 0.0f;
+
+  const std::optional<PhysicalCondition> exhaustedCondition =
+      PhysicalCondition::tryCreate(0, 100);
+  REQUIRE(exhaustedCondition.has_value());
+  EvaluationContext exhausted;
+  exhausted.condition = *exhaustedCondition;
+
+  // The strain bit: the exerting candidate's total falls under the full
+  // strain — and only through the effort raw (the independence pin, at
+  // the total level).
+  const UtilityScore healthyExerting =
+      scoreObjective(exerting, kDefaultEvaluationTerms, EvaluationContext{});
+  const UtilityScore strainedExerting =
+      scoreObjective(exerting, kDefaultEvaluationTerms, exhausted);
+  REQUIRE(strainedExerting.total < healthyExerting.total);
+
+  // Not a veto: with the explicit priority channel decisively in its
+  // favour, the exerting goal still wins at full strain — condition
+  // shifts preference between candidates, it never removes or forces one
+  // (the SIM-031 preferences-not-commands posture).
+  const UtilityScore strainedResting =
+      scoreObjective(resting, kDefaultEvaluationTerms, exhausted);
+  REQUIRE(strainedExerting.total > strainedResting.total);
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,8 +1331,9 @@ TEST_CASE("psychological-modifiers: repeat scoring and identical agents "
     REQUIRE(held != nullptr);
     if (kIsExertingObjective(held->instance.definition.type)) {
       effortFound = true;
-      // The first agent is fatigued: its effort raw exceeds the twin's.
-      REQUIRE(firstRecord.scores[i].factors[effortF].raw >
+      // The first agent is fatigued: the condition damps its effort raw
+      // below the twin's (SIM-069's corrected direction).
+      REQUIRE(firstRecord.scores[i].factors[effortF].raw <
               secondRecord.scores[i].factors[effortF].raw);
     } else {
       // The fear coordinate is identical (same fear, same definition).

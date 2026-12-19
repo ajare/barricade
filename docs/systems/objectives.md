@@ -755,9 +755,9 @@ benefitRaw = kIsSocialObjective(type)
   sociabilityMod  = 1 + sociabilityFraction × kSociabilitySocialWeight
   relationshipMod = 1 + relationshipAffinityPull(towardTarget)
 
-// Effort: exerting types only, strained by the body's worst limitation
+// Effort: exerting types only, damped by the body's worst limitation
 conditionStrain = max(fatigueFraction, 1 − healthFraction)
-effortMod       = 1 + conditionStrain × kConditionEffortWeight
+effortMod       = 1 − conditionStrain × kConditionEffortWeight
 effortRaw       = kIsExertingObjective(type)
                     ? kUnitClamp(kUnitClamp(row.effort) × effortMod)
                     : kUnitClamp(row.effort)
@@ -788,12 +788,19 @@ today only `kFollow` candidates carry an agent target in practice.
 
 The effort strain reads the condition's **worst** limitation (the max of
 the fatigue fraction and the hurt fraction — one dominant limitation
-decides the cost bump) and applies to the **exerting** goal types only:
+decides the damping) and applies to the **exerting** goal types only:
 the `kExertingObjectiveTypes` table (move/follow/investigate exert;
 stay/avoid do not) is the objective-level reading of SIM-032 Q2's
 exertion reasoning, and never feeds the planner's action gate. This is
 the preference half only — *feasibility* ("can the body attempt the
-action?") stays SIM-032's gates', untouched.
+action?") stays SIM-032's gates', untouched. SIM-069 corrected the
+strain's direction: under the positive-contribution arithmetic, a
+degraded body deprioritises exertion-heavy goals by *lowering* their
+effort raw — the same damping shape fear applies to risk (SIM-033 Q2);
+SIM-037 had shipped the multiplier inverted. The two-axis strain is a
+replaceable placeholder: richer future physiology grows custom logic
+inside the helper, over a permanent seam (the context field and its
+chain-tier resolution).
 
 Each neutral input is `× 1.0f` / pull-0 / strain-0 bit-exactly, so the
 neutral context reproduces every pre-SIM-037 score bit-identically, and
@@ -921,7 +928,8 @@ on social benefit — without the factor enum, the breakdown or SIM-023's
 consumption ever changing. SIM-037 extends the same shape to the other
 content types: personality's three read traits (risk preference, caution,
 sociability) scale their billed coordinates, the per-candidate relationship
-modulates benefit, and the condition strains the exerting types' effort —
+modulates benefit, and the condition damps the exerting types' effort
+(SIM-069 corrected the strain's direction) —
 the five attributes with no scorer read, and emotional stability, ride
 inert in the context by design (their effects live in the responsible
 systems —

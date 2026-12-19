@@ -224,8 +224,9 @@ the goal unreachable while the body refuses), a transient one is abandoned.
   (SIM-032 D11). The AC is "infeasible *or* more costly" — the refusal
   half is the load-bearing one today. SIM-037 shipped the *preference*
   half at the objective-scoring layer — the effort raw of exerting goal
-  types is strained by `conditionStrain` (the body's worst limitation) —
-  while this module's gates stay the feasibility authority, untouched.
+  types is damped by `conditionStrain` (the body's worst limitation;
+  direction corrected by SIM-069) — while this module's gates stay the
+  feasibility authority, untouched.
 - **No strength in the gate.** SIM-036's one contact with this module is
   the exertion scale at the mutation path; `conditionPermitsAction` keeps
   its condition-only signature (SIM-032's type fact survives — a test
@@ -279,8 +280,14 @@ identical state and event stream. No RNG, no clock.
   agent rests instead of pursuing). SIM-037 landed first and shipped the
   decision-context condition path — the effort strain on exerting goal
   types (the preference half; feasibility stays the gates'). Issue #72
-  records that whichever ticket lands first owns the seam; its remaining
-  scope (if any) is an owner ruling (SIM-037 proposal Q1).
+  records that whichever ticket lands first owns the seam. Owner ruling
+  recorded: the seam stays as shipped; SIM-069 corrects the strain's
+  direction (damping, not raising — see
+  [objectives.md](objectives.md)) and records the future shape — today's
+  two axes are a placeholder, and a richer set of physiological values
+  needing custom logic will replace the strain helper's internals; the
+  context field, its resolution, and the scorer's arithmetic site are
+  permanent.
 - **No definition serialisation** — the codebase has none; condition is
   runtime state and never was definition data.
 

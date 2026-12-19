@@ -44,9 +44,10 @@
 ///   completes the modulations: risk preference and caution (personality)
 ///   join the risk composition, the candidate's relationship toward its
 ///   target modulates **benefit**, and the agent's physical condition
-///   strains the **effort** raw of exerting goal types — every site
-///   neutral-preserving, every composition order pinned (the SIM-037
-///   section below; docs/systems/objectives.md).
+///   damps the **effort** raw of exerting goal types (SIM-069 corrected
+///   the strain's direction — see the SIM-037 section below) — every
+///   site neutral-preserving, every composition order pinned (the
+///   SIM-037 section below; docs/systems/objectives.md).
 /// - commitment — standing, not duration: held-primary > held-secondary >
 ///   unheld, from the terms table. A scoring-side bias; SIM-023's
 ///   hysteresis (switching policy) is a separate, selector-side mechanism.
@@ -525,7 +526,12 @@ struct EvaluationContext {
                                     ///< validated value). Both axes ride
                                     ///< in; \c conditionStrain turns them
                                     ///< into the effort-side strain of the
-                                    ///< exerting goal types.
+                                    ///< exerting goal types. SIM-069:
+                                    ///< the strain is a replaceable
+                                    ///< placeholder — richer future
+                                    ///< physiology grows custom logic
+                                    ///< inside the helper, never a new
+                                    ///< seam.
                                     ///< **Feasibility lives elsewhere**
                                     ///< (SIM-032's planner/executor gates —
                                     ///< untouched); this field is the
@@ -681,15 +687,21 @@ inline constexpr float kRelationshipDependencyWeight = 0.15f;
 /// its own axis, never the negative of friendship).
 inline constexpr float kRelationshipHostilityWeight = 0.40f;
 
-/// \brief How strongly condition strain raises the effort raw of exerting
+/// \brief How strongly condition strain damps the effort raw of exerting
 ///   goal types.
 ///
-/// **Gameplay placeholder** (SIM-037 Q6, flagged): the effort raw of an
-/// exerting type is scaled by \c (1 + strain × this), so a degraded body
-/// (high fatigue or low health) finds exertion-heavy goals more expensive
-/// and deprioritises them; a healthy body (strain 0) is \c × 1.0f exactly.
-/// The strain itself is \c conditionStrain below. One number, isolated
-/// here.
+/// **Gameplay placeholder** (SIM-037 Q6, flagged; direction corrected by
+/// SIM-069): the effort raw of an exerting type is scaled by \c (1 −
+/// strain × this), so a degraded body (high fatigue or low health) weighs
+/// exertion-heavy goals lower and deprioritises them; a healthy body
+/// (strain 0) is \c × 1.0f exactly. The damping is SIM-033's shape for
+/// fear and the only shape the six-factor arithmetic supports: every
+/// factor contributes positively, so deprioritisation means *lowering*
+/// the raw — SIM-037 shipped this site as a raise and inverted the
+/// effect; SIM-069 fixes the direction. Bounded so the multiplier stays
+/// in \c [1 − this, 1] — positive across the whole authored range (the
+/// constant-range pin, T2). The strain itself is \c conditionStrain
+/// below. One number, isolated here.
 inline constexpr float kConditionEffortWeight = 0.75f;
 
 /// \brief Which goal types count as exerting, indexed by \c ObjectiveType
@@ -771,18 +783,25 @@ relationshipAffinityPull(const Relationship &relationship) noexcept {
              kRelationshipHostilityWeight;
 }
 
-/// \brief THE strain: how much the body's worst limitation raises the
-///   effort of exerting goals. \c max(fatigue fraction, 1 − health
+/// \brief THE strain: how much the body's worst limitation discounts the
+///   effort pull of exerting goals. \c max(fatigue fraction, 1 − health
 ///   fraction), in [0, 1].
 ///
-/// The **max**, not a sum: one dominant limitation decides the cost bump
-/// (an exhausted fresh-minded body and a hurt rested one each strain
+/// The **max**, not a sum: one dominant limitation decides the damping
+/// (an exhausted but unhurt body and a hurt but rested one each strain
 /// once), the value stays in [0, 1] without renormalisation, and a
 /// healthy condition (fatigue 0, health 100) strains exactly 0 — the
-/// effort modulation \c (1 + strain × kW) is then \c × 1.0f bit-exactly.
+/// effort modulation \c (1 − strain × kW) is then \c × 1.0f bit-exactly.
 /// Pure: no world, no agent; validated inputs only. The feasibility
 /// question (\"can the body attempt the action?\") is SIM-032's rule's
 /// alone — this helper is the preference half only.
+///
+/// **Replaceable placeholder** (SIM-069 owner ruling): the two-axis
+/// strain models today's simple condition (health + fatigue). Future
+/// physiology — a richer set of values whose effects need custom logic —
+/// replaces this helper's internals; the seam around it (the context
+/// field and its chain-tier resolution) is permanent, and the scorer's
+/// arithmetic site stays as it is.
 inline constexpr float
 conditionStrain(const PhysicalCondition &condition) noexcept {
   const float fatigue = static_cast<float>(
