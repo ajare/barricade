@@ -21,9 +21,10 @@ The module (`attribute.hpp`) is pure data — no `WorldState`, no entt, no
 behaviour — so it is reusable by every agent kind (characters now, threats
 from SIM-039) and by tooling. SIM-033 is the first consumer: bravery
 modulates the fear channel (accumulation damping and recovery acceleration,
-read as a fraction through `attributeFraction`, fail-closed). SIM-036 owns
-the remaining attribute→system mappings. This ticket ships the data, the
-access path and the one scale rule.
+read as a fraction through `attributeFraction`, fail-closed). SIM-034 adds
+group reassurance (a brave source calms nearby characters' fear). SIM-036
+owns the remaining attribute→system mappings. This ticket ships the data,
+the access path and the one scale rule.
 
 ## The seven attributes: a closed vocabulary
 
@@ -37,7 +38,7 @@ follows automatically.
 
 | Kind | Read by (intent — SIM-033 shipped; SIM-036 owns the rest) |
 |---|---|
-| `kBravery` | SIM-033 (shipped): damps fear accumulation (never immunity) and accelerates recovery; SIM-034: group reassurance |
+| `kBravery` | SIM-033 (shipped): damps fear accumulation (never immunity) and accelerates recovery; SIM-034 (shipped): group reassurance |
 | `kIntelligence` | SIM-036: planning/problem-solving quality — *not* specialised skill success |
 | `kAwareness` | SIM-036: perception and detection calculations |
 | `kStrength` | SIM-036: physical action feasibility and exertion |

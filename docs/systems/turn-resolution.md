@@ -20,7 +20,7 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the eight installed
+Phase 4 of the step lifecycle (the system update) runs the nine installed
 systems in the canonical order:
 
 | Phase | What runs | Fairness role |
@@ -28,7 +28,7 @@ systems in the canonical order:
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
 | 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed intention is selected and planned by *this* turn's decision loop |
-| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `updateFear` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
+| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `updateFear` → `updateGroupFear` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
 | 5. Event resolution | `EventBus::resolve()` — the action executor's stamps and the decision loop's discards deliver here | the turn's remaining events resolve after every phase-4 system |
 
 Two timeline properties:
@@ -49,7 +49,7 @@ Two timeline properties:
 
 The ticket requires that one character's update order grant no other
 character unfair access to newly generated information. The guarantee is
-structural, in eight points:
+structural, in nine points:
 
 1. **Movement completes before any observation is sampled.** Every
    position write, door crossing and arrival of the turn is final before
@@ -95,13 +95,22 @@ structural, in eight points:
    rule, explicit sort) and every agent's plan sees the same physical
    snapshot.
 8. **Psychological recovery is self-contained per agent.** `updateFear`
-   (SIM-033) runs after knowledge and before generation, reading only the
-   processed agent's own psychology state and its own authored layers — no
-   cross-agent reads, and it writes nothing perception samples (fear is
+   (SIM-033) runs after knowledge and before the group system, reading only
+   the processed agent's own psychology state and its own authored layers —
+   no cross-agent reads, and it writes nothing perception samples (fear is
    decision-side state, read back only by the *same* agent's evaluation).
    Recovery is unconditional and constant per turn, so the order agents
    recover in is unobservable to any other agent within a turn: the
    ascending-token walk is a determinism rule, not a fairness lever.
+9. **Group influence is computed from a frozen snapshot.** `updateGroupFear`
+   (SIM-034) is the one cross-agent system in phase 4: it reads nearby
+   characters' fear, bravery and position to propagate and reassure. But it
+   collects every character's state into a frozen snapshot before computing
+   any influence, so a turn's writes never feed the same turn's reads — fear
+   diffuses one hop per turn, and the outcome is invariant to processing
+   order. Processing order is therefore a determinism rule for the writes,
+   not a fairness lever: no agent gains an advantage by being processed
+   earlier, and no cascade runs through a chain within a turn.
 
 Candidates considered and dismissed: an earlier-processed observer sees
 more (no — point 2); an observer sees a mover's stale position (no —
@@ -112,7 +121,8 @@ triggered only by that character's own leg/crossing infeasibility);
 execution biases perception (no — it publishes no observations, point 6);
 the decision loop biases perception (no — it writes decision state only,
 point 7); fear recovery leaks an advantage to an earlier-processed agent
-(no — self-contained per agent, point 8).
+(no — self-contained per agent, point 8); group influence cascades through
+a chain within a turn (no — frozen snapshot, point 9).
 
 ## Orders across turns
 
@@ -162,7 +172,7 @@ work survives.
 ## The installer and the setup recipe
 
 `installSimulationSystems(Scheduler&)` makes the canonical order
-executable rather than conventional: seven `addSystem` calls in the
+executable rather than conventional: nine `addSystem` calls in the
 documented sequence — which, by SIM-004's registration-order semantics,
 *are* the order. It registers systems and nothing else: no world-level
 bus subscriptions, no tasks, no time. Call it **once per scheduler**;
@@ -179,7 +189,7 @@ installKnowledge(world);             // once per world, before first resolve
 installActionExecutor(world);        // movement-outcome stamps (SIM-027)
 installDecisionLoop(world);          // objective-end -> discardPlan (SIM-028)
 Scheduler scheduler;                 // fixed step, default 1 s
-installSimulationSystems(scheduler); // the canonical order (seven systems)
+installSimulationSystems(scheduler); // the canonical order (nine systems)
 // ... author rooms, spawn characters, issue orders ...
 scheduler.step(world);               // the canonical turn
 ```
@@ -203,7 +213,7 @@ completion. The three installs are one recipe, not three options.
   and the belief prune — it reads each agent's own state, own *fresh*
   beliefs and own holdings only, writes only to that agent's set and the
   world's candidate pool, and walks agents in ascending token order — and
-  the decision loop (`runDecisionLoop`, SIM-028) runs last, seventh. The
+  the decision loop (`runDecisionLoop`, SIM-028) runs last, ninth. The
   former one-turn belief lag is **gone**: `resolveObservations` (system 4)
   installs this turn's observations as belief before generation runs, so
   both act on the turn's own resolution. (The one-turn engage→execute lag

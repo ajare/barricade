@@ -66,7 +66,18 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    finalised facts, current before every consumer later in the turn
   //    (the decision loop reads the fear fraction at selection).
   scheduler.addSystem(updateFear);
-  // 7. Generation seventh (SIM-020): the first producer — self-generated
+  // 7. Group influence seventh (SIM-034): the psychology module's group
+  //    system — nearby characters' fear propagates and bravery reassures, in
+  //    one frozen-snapshot pass that writes one aggregated delta per agent.
+  //    It runs right after recovery, so the social layer acts on the turn's
+  //    finalised positions and post-recovery fear, and every consumer later
+  //    in the turn reads fear that is both recovered and socially updated.
+  //    The snapshot makes the result token-order-invariant and cascade-free:
+  //    influence is computed from start-of-pass values, so no agent's write
+  //    leaks into the same turn's reads and processing order grants no
+  //    advantage (the fairness argument extends — simulation.hpp).
+  scheduler.addSystem(updateGroupFear);
+  // 8. Generation eighth (SIM-020): the first producer — self-generated
   //    objectives. Reads each agent's own state, own fresh beliefs and own
   //    holdings only; writes only to the generating agent's set and the
   //    world's candidate pool; ascending token order. Runs after the belief
@@ -78,7 +89,7 @@ void installSimulationSystems(Scheduler &scheduler) {
   // two, so the registration names the world-wide form explicitly.
   scheduler.addSystem(
       [](WorldState &world) { generatePersonalObjectives(world); });
-  // 8. Decision loop eighth (SIM-028): the integration — the per-agent unit
+  // 9. Decision loop ninth (SIM-028): the integration — the per-agent unit
   //    of work (selection + reconciliation) that connects the whole M2
   //    decision pipeline. It runs last in phase 4 so it reads the turn's
   //    finalized facts (positions, door states and movement outcomes after

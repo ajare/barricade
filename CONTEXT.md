@@ -122,7 +122,9 @@ afraid. Accumulated from perceived danger through the accumulation channel,
 modulated by the agent's authored layers (bravery damps; emotional stability
 is signed), decayed unconditionally each turn by the recovery rule, and
 entering decisions through the evaluation context (damping risk-attractive
-goals).
+goals). It spreads and recedes through the group (SIM-034): nearby
+characters' fear propagates between them and bravery reassures, one
+snapshot pass per turn — without any of it commanding an objective.
 _Avoid_: panic, terror, fright
 
 ### Movement
@@ -216,7 +218,7 @@ _Avoid_: layout, scheme, schedule, intention
 
 **Decision loop**:
 The per-turn composition that selects, plans, reconciles and completes —
-the eighth canonical system: over each live agent in ascending token
+the ninth canonical system: over each live agent in ascending token
 order, selection decides what is pursued, reconciliation reads the
 primary objective's plan state and acts per the reconciliation matrix
 (replan, wait on the record at hand, complete), and the discard handlers

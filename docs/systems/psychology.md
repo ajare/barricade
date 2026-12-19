@@ -12,9 +12,10 @@ that moves them. The design proposal is
 **Psychology** is how an agent *currently feels*: one number today — **fear**
 (0–100, 0 calm, 100 maximally afraid) — and the rule-set that turns the
 authored layers into modulation of it. Fear responds to perceived danger
-(the accumulation channel), recovers over time (the recovery rule), is
-modulated by the agent's own authored layers (bravery, emotional stability),
-and enters decisions through one narrow seam (the evaluation context).
+(the accumulation channel), recovers over time (the recovery rule), spreads
+and recedes through the group (SIM-034's `updateGroupFear`), is modulated by
+the agent's own authored layers (bravery, emotional stability), and enters
+decisions through one narrow seam (the evaluation context).
 
 Psychology is distinct from its neighbours by construction:
 **attributes** ([attributes.md](attributes.md)) say what an agent *can do*
@@ -35,8 +36,8 @@ never detached — and drifts over the scenario through the mutation path.
 
 The module (`psychology.hpp`/`.cpp`) is the **single home** of all
 psychology logic, by design: the value type, the dimension vocabulary, the
-accumulation rule, the recovery rule, the write path and the decision seam's
-input live in one file pair. Each consumer side holds **one contact** —
+accumulation rule, the recovery rule, the group-influence rules, the write
+path and the decision seam's input live in one file pair. Each consumer side holds **one contact** —
 the accumulation channel for producers, the evaluation context for the
 scorer — and neither side holds psychology arithmetic of its own.
 
@@ -46,10 +47,11 @@ scorer — and neither side holds psychology arithmetic of its own.
 [objectives](objectives.md)/[actions](actions.md)/[attributes](attributes.md)
 completeness discipline: `kFear` today, a `kCount` sentinel, and a
 `kAllPsychologyDimensions` array with a `static_assert` catching any omission
-at compile time. One dimension ships; group fear (SIM-034), morale and the
-rest of the emotional vocabulary append here later — the write path, the
-event payload and the completeness battery all iterate the array, so
-coverage follows automatically.
+at compile time. One dimension ships; group fear (SIM-034) moves `kFear`
+rather than appending an axis, and morale and the rest of the emotional
+vocabulary would append here later — the write path, the event payload and
+the completeness battery all iterate the array, so coverage follows
+automatically.
 
 `PsychologyValue` is `std::int32_t` over [0, 100] — the same unsigned scale
 as physical condition, deliberately: the two runtime state layers share a
@@ -120,14 +122,86 @@ sweep of the full input space.
 `updateFear(WorldState&)` is the canonical system that applies it: over
 each live character in ascending token order (the SIM-012 rule), it
 resolves the agent's fractions fail-closed and routes `−recovery` through
-the write path. It is registered **sixth of the eight** canonical systems
+the write path. It is registered **sixth of the nine** canonical systems
 ([turn-resolution.md](turn-resolution.md)) — after `updateKnowledge`,
-before generation — so the turn's knowledge state is final when fear
+before the group system — so the turn's knowledge state is final when fear
 decays, and the decision loop downstream reads the turn's settled fear.
 Each system's per-agent work touches only the processed agent's state
 (own-state-only, the movement/executor precedent), and the ascending-token
 walk is a determinism rule, not a fairness lever: recovery reads nothing
 another agent wrote this turn.
+
+## Group influence and `updateGroupFear`
+
+SIM-034 extends psychology from the individual to the group: characters who
+are **nearby** influence one another's fear. A frightened neighbour's fear
+**propagates**; a brave neighbour **reassures**. Both effects move the same
+`kFear` axis through the same write path — no new dimension, no new event
+(`PsychologyChanged` is cause-agnostic by construction).
+
+### The proximity rule
+
+Two characters influence one another when they share a **room** and lie within
+`kGroupInfluenceRadiusMetres` of each other:
+
+- **The room gate** is structural. Positions are global world-space, so a
+  radius alone would let characters influence each other *through walls*; the
+  room gate is what makes "nearby" mean nearby with no wall in between.
+- **The radius** sets the reach; strength decays **linearly** with distance
+  (`groupInfluenceProximityFactor` is 1.0 at zero separation and 0.0 at the
+  radius), so influence fades continuously rather than cutting off at a cliff.
+
+The temporal decay is SIM-033's unconditional recovery; the two compose — a
+silent group cools back toward calm.
+
+### The two effects
+
+```verbatim
+propagation(s→r) = 100 × sourceFearFraction    × kFearPropagationWeight × proximity
+reassurance(s→r) = 100 × sourceBraveryFraction × kReassuranceWeight     × proximity
+```
+
+- **Propagation** needs a frightened source (calm does not spread). The
+  receiver's aggregated signal is capped at the scale's cap and then damped by
+  the **receiver's** own bravery and emotional stability through
+  `accumulateFearDelta` — the one accumulation arithmetic site, reused
+  unmodified.
+- **Reassurance** needs a brave source; the **source's** bravery drives
+  emission (a calm brave neighbour still reassures). It is applied as a signed
+  negative delta through the raw write path (`accumulateFear` rejects negative
+  signals by contract). This takes the reassurance half of `kBravery`'s
+  billing ([attributes.md](attributes.md)).
+
+### The snapshot pass — why update order grants no advantage
+
+`updateGroupFear` runs in three phases over the ascending-token walk:
+
+1. **Collect** — freeze every live character's fear, bravery, stability, room
+   and position.
+2. **Compute** — accumulate each ordered pair's influence into the receiver's
+   totals, reading the frozen values only.
+3. **Apply** — route **one aggregated, clamped delta per agent** through
+   `applyPsychologyDelta`.
+
+Because every influence is computed from the frozen snapshot, a turn's writes
+can never feed the same turn's reads: fear diffuses **one hop per turn**
+through a group, and the outcome is invariant to the order agents are
+processed in. The ascending walk is a determinism rule for the writes, not a
+fairness lever. This is the ticket's "update order does not produce unintended
+cascading advantages", made structural.
+
+`updateGroupFear` is registered **seventh of the nine** canonical systems
+([turn-resolution.md](turn-resolution.md)) — right after `updateFear`, so the
+social layer acts on post-recovery fear and every consumer later in the turn
+reads fear that is both recovered and socially updated.
+
+### Distinct from leadership and relationships
+
+The system's only write surface is `PsychologyState`'s fear. It reads fear,
+location, bravery and stability, and nothing else: leadership (`kLeadership`,
+SIM-035/050) and relationships (`RelationshipMap`, SIM-035) are never read,
+and no objective, plan, action or order surface is touched — "group influence
+does not imply automatic obedience" holds structurally.
 
 ## The write path: `applyPsychologyDelta`
 
@@ -225,8 +299,9 @@ first real producer, not before. Until then:
 - SIM-039/040 (threats) will classify danger and feed `accumulateFear`
   with the classified magnitude; SIM-044 (attacks) raises fear through the
   same channel when an agent is hurt.
-- SIM-034 (group fear) reads and writes individual fear through the shipped
-  channel — it does not open a second write surface.
+- SIM-034 (group fear) **ships**: `updateGroupFear` propagates and reassures
+  nearby characters' fear through the shipped rules and write path — it does
+  not open a second write surface.
 - SIM-036 (attribute wiring) must not double-wire bravery into the fear
   path: the bravery→fear modulation already ships here; SIM-036 owns the
   *remaining* attribute→system mappings.
@@ -243,8 +318,9 @@ journal → identical state and event stream. No RNG, no clock.
 
 ## Boundaries
 
-- **SIM-034 (group fear)**: reads and writes individual fear through the
-  shipped channel; owns the group-level composition.
+- **SIM-034 (group fear)**: **shipped** — `updateGroupFear` owns the
+  group-level composition (propagation and reassurance), reading and writing
+  individual fear through the shipped rules and write path.
 - **SIM-036 (attribute wiring)**: the bravery→fear path already ships here
   — SIM-036 must not double-wire it; it owns the remaining mappings.
 - **SIM-037 (decision diagnostics)**: extends `EvaluationContext` with
@@ -267,17 +343,22 @@ journal → identical state and event stream. No RNG, no clock.
 ## References
 
 - Proposal:
-  [sim-033-individual-fear.md](../proposals/sim-033-individual-fear.md)
-- Ticket: [#33 — SIM-033](https://github.com/ajare/barricade/issues/33)
+  [sim-033-individual-fear.md](../proposals/sim-033-individual-fear.md);
+  group influence:
+  [sim-034-group-fear-influence.md](../proposals/sim-034-group-fear-influence.md)
+- Ticket: [#33 — SIM-033](https://github.com/ajare/barricade/issues/33);
+  [#34 — SIM-034](https://github.com/ajare/barricade/issues/34)
 - Code: `include/barricade/world/psychology.hpp`,
   `src/world/psychology.cpp`, `src/world/character.cpp` (spawn attach),
   `include/barricade/world/objective_scoring.hpp` +
   `src/world/objective_scoring.cpp` (`EvaluationContext`, the damping
   site), `src/world/objective_selection.cpp` (the traced chain's context
-  fill), `src/world/simulation.cpp` (the sixth-of-eight registration),
+  fill), `src/world/simulation.cpp` (the sixth-of-nine recovery and the
+  seventh-of-nine group registrations),
   `include/barricade/world/events.hpp` (`PsychologyChanged`)
 - Tests: `tests/test_psychology.cpp` (tags `[psychology]`,
-  `[fear-system]`, `[fear-scenario]`) and the seam cases in
+  `[fear-system]`, `[fear-scenario]`), `tests/test_group_psychology.cpp`
+  (tag `[group-psychology]`) and the seam cases in
   `tests/test_objective_scoring.cpp` (tag `[scoring]`)
 - Related: [characters.md](characters.md) (the definition/runtime split and
   the spawn attach family), [attributes.md](attributes.md) (SIM-030's

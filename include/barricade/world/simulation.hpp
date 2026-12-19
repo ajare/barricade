@@ -48,9 +48,18 @@
 ///    state only, in ascending token order — the fairness argument extends
 ///    unchanged — and runs after the belief prune so psychology is
 ///    refreshed on the turn's finalised facts, current before every
-///    consumer later in the turn (generation reads none of it today; the
+///    consumer later in the turn (the group system follows at 7; the
 ///    decision loop reads the fear fraction at selection).
-/// 7. \c generatePersonalObjectives (SIM-020) — the first producer: every
+/// 7. \c updateGroupFear (SIM-034) — the group system: nearby characters'
+///    fear propagates and bravery reassures, in one frozen-snapshot pass
+///    that writes one aggregated delta per agent through the single write
+///    path. It runs right after recovery, so the social layer acts on the
+///    turn's finalised positions and post-recovery fear. The snapshot makes
+///    the result token-order-invariant and cascade-free — influence is
+///    computed from start-of-pass values, so no agent's write leaks into the
+///    same turn's reads and processing order grants no advantage. It writes
+///    only each agent's own psychology.
+/// 8. \c generatePersonalObjectives (SIM-020) — the first producer: every
 ///    live character proposes, dedups and commits (or pools) its
 ///    self-generated objectives. Fairness follows the same rules — each
 ///    agent's generation reads its own state, own fresh beliefs and own
@@ -59,7 +68,7 @@
 ///    no agent's generation can observe or influence another's. It runs
 ///    after the belief prune and after \c resolveObservations, so it acts
 ///    on **this turn's** resolution (the one-turn belief lag is gone).
-/// 8. \c runDecisionLoop (SIM-028) — the integration: every live
+/// 9. \c runDecisionLoop (SIM-028) — the integration: every live
 ///    character's unit of work (selection + reconciliation), ascending
 ///    token order. It runs last in phase 4 so it reads the turn's
 ///    **finalized** facts (positions, door states and movement outcomes
@@ -133,7 +142,7 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all eight
+/// Nothing new is introduced: the canonical order is fixed, all nine
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield
@@ -156,18 +165,19 @@ class Scheduler; ///< The installer below takes it by reference only.
 /// \brief Register the canonical simulation systems, in canonical order.
 ///
 /// Calls \c Scheduler::addSystem for \c updateMovement, \c updateActions, \c
-/// updatePerception, \c resolveObservations, \c updateKnowledge, \c
-/// generatePersonalObjectives and \c runDecisionLoop, in that order — which,
-/// by SIM-004's registration-order semantics, *is* the canonical order:
-/// movement completes before any observation is sampled, the action executor
-/// runs against the finalized movement facts, perception samples the final
-/// world, \c resolveObservations installs this turn's observations as belief,
-/// the knowledge prune runs, generation reads this turn's resolution and
-/// commits, the decision loop selects, plans and reconciles against the
-/// finalized facts, and the turn's remaining events resolve (phase 5), where
-/// the action executor's handlers stamp the in-flight records and the
-/// decision loop's handlers discard orphaned plans. See the file-level
-/// documentation for the fairness argument.
+/// updatePerception, \c resolveObservations, \c updateKnowledge, \c updateFear,
+/// \c updateGroupFear, \c generatePersonalObjectives and \c runDecisionLoop, in
+/// that order — which, by SIM-004's registration-order semantics, *is* the
+/// canonical order: movement completes before any observation is sampled, the
+/// action executor runs against the finalized movement facts, perception
+/// samples the final world, \c resolveObservations installs this turn's
+/// observations as belief, the knowledge prune runs, fear recovers, group
+/// influence propagates, generation reads this turn's resolution and commits,
+/// the decision loop selects, plans and reconciles against the finalized
+/// facts, and the turn's remaining events resolve (phase 5), where the action
+/// executor's handlers stamp the in-flight records and the decision loop's
+/// handlers discard orphaned plans. See the file-level documentation for the
+/// fairness argument.
 ///
 /// The function registers systems and nothing else: it does not call \c
 /// installKnowledge, \c installActionExecutor or \c installDecisionLoop

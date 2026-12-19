@@ -430,9 +430,10 @@ scheduled work, system update, event resolution), each with a **Run** button.
   there are no per-task Run buttons — phase 3's Run button executes the whole
   due batch.
 - **Expandable system update** — phase 4 carries a `[+]` toggle that expands
-  its seven systems (`updateMovement`, `updateActions`, `updatePerception`,
-  `resolveObservations`, `updateKnowledge`, `generatePersonalObjectives`,
-  `runDecisionLoop` — the `installSimulationSystems` registration order), each individually runnable
+  its nine systems (`updateMovement`, `updateActions`, `updatePerception`,
+  `resolveObservations`, `updateKnowledge`, `updateFear`, `updateGroupFear`,
+  `generatePersonalObjectives`, `runDecisionLoop` — the
+  `installSimulationSystems` registration order), each individually runnable
   via `SimSession::runSystemThrough`. A system that has run is disabled like
   a past phase.
 - **Gating** — the panel reads its state from the session (`walkPhase`,

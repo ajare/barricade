@@ -75,7 +75,7 @@ constexpr const char *kWindowStatus = "Status";
 // turn walk has run every system before it (walkSystemsDone() >= this):
 // fresh beliefs exist by then, so the decision pipeline has something to
 // work from.
-constexpr std::size_t kSystemIndexObjectives = 5;
+constexpr std::size_t kSystemIndexObjectives = 7;
 
 /// \brief Join load errors into one status-bar message.
 std::string joinErrors(const std::vector<std::string> &errors) {
@@ -1689,15 +1689,17 @@ void drawTurnPanel(AppState &state) {
       "the event bus delivers the turn's queued events"};
 
   // The phase-4 systems, in installSimulationSystems' registration order.
-  static constexpr const char *kSystemLabel[7] = {
+  static constexpr const char *kSystemLabel[9] = {
       "Movement", "Actions", "Perception", "Beliefs", "Knowledge",
-      "Objectives", "Decision loop"};
-  static constexpr const char *kSystemDesc[7] = {
+      "Fear", "Group fear", "Objectives", "Decision loop"};
+  static constexpr const char *kSystemDesc[9] = {
       "updateMovement: positions, door crossings, arrivals finalize",
       "updateActions: start / progress / clear against final movement",
       "updatePerception: read-only; enqueues ObservationMade",
       "resolveObservations: this turn's observations become beliefs now",
       "updateKnowledge: time-driven belief prune",
+      "updateFear: fear recovery toward calm (SIM-033)",
+      "updateGroupFear: group fear influence and reassurance (SIM-034)",
       "generatePersonalObjectives: per-agent self-generated objectives",
       "runDecisionLoop: selection + reconciliation (the M2 pipeline)"};
 
@@ -1824,7 +1826,7 @@ void drawTurnPanel(AppState &state) {
 
           ImGui::TableSetColumnIndex(0);
           ImGui::TextDisabled("    - %s",
-                              sys < 7 ? kSystemLabel[sys] : "System");
+                              sys < 9 ? kSystemLabel[sys] : "System");
 
           // A system is past when the walk is through it: already in phase
           // 5, or in phase 4 with this system's index below the run count.
@@ -1846,7 +1848,7 @@ void drawTurnPanel(AppState &state) {
           }
 
           ImGui::TableSetColumnIndex(2);
-          const char *desc = sys < 7 ? kSystemDesc[sys] : "a registered system";
+          const char *desc = sys < 9 ? kSystemDesc[sys] : "a registered system";
           if (systemPast) {
             ImGui::TextDisabled("%s  - done", desc);
           } else {

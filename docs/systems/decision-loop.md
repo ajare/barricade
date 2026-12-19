@@ -16,7 +16,7 @@ types (CONTEXT.md, *Decision loop*).
 
 Two free functions, no components, no state of their own:
 
-- **`runDecisionLoop(WorldState&)`** — the **eighth canonical system**
+- **`runDecisionLoop(WorldState&)`** — the **ninth canonical system**
   ([turn-resolution.md](turn-resolution.md)'s order): the per-turn walk
   over live characters, in ascending token order (the SIM-012 rule,
   explicit sort), running each agent's unit of work.

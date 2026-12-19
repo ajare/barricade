@@ -20,7 +20,10 @@
 ///   accelerated by stability and bravery, with constant ranges that make
 ///   eventual recovery structural;
 /// - \c updateFear — **the system**: the canonical per-turn recovery tick,
-///   sixth of eight;
+///   sixth of nine;
+/// - \c updateGroupFear — **the group system** (SIM-034): the per-turn social
+///   layer — nearby characters' fear propagates and bravery reassures, in one
+///   frozen-snapshot pass that grants update order no advantage;
 /// - \c applyPsychologyDelta — **the mutation path**: the only writes,
 ///   clamped, announced by \c PsychologyChanged;
 /// - \c findPsychologyState / \c fearFraction — the query pair: runtime
@@ -46,12 +49,13 @@
 /// another, and the independence is structural.
 ///
 /// \par The producer question
-/// At M3 no automatic fear producer exists: characters perceive only
-/// characters, no threat classification exists, and \c ThreatDetected has
-/// no emitter. \c accumulateFear is therefore the channel scenario authors
-/// and tests drive today; the automatic producers land where they belong —
-/// SIM-034's group propagation, SIM-040/042's threat detection, SIM-044's
-/// attacks (the change map: proposal §3.8). This is the first-consumer
+/// Fear producers arrive across M3. SIM-033 shipped the channel
+/// (\c accumulateFear) with scenario authors and tests as its drivers — no
+/// threat classification exists yet, and \c ThreatDetected has no emitter.
+/// SIM-034 adds the first automatic producer: \c updateGroupFear's social
+/// layer (group propagation and reassurance, below). The remaining automatic
+/// producers land where they belong — SIM-040/042's threat detection, SIM-044's
+/// attacks (the change map: SIM-033 proposal §3.8). This is the first-consumer
 /// rule applied exactly as SIM-032 applied it to authored starting
 /// condition.
 ///
@@ -68,8 +72,10 @@
 ///
 /// \par Boundaries
 /// No perception→fear wiring (Q1/D14 — the observation-reading danger rule
-/// has no classification to read until SIM-039/040). No group effects
-/// (SIM-034). No fear in generation rules, planning or execution (SIM-037
+/// has no classification to read until SIM-039/040). Group effects ship as
+/// SIM-034's \c updateGroupFear (below); the system stays distinct from
+/// leadership (\c kLeadership, SIM-035/050) and relationships (SIM-035) — it
+/// reads neither. No fear in generation rules, planning or execution (SIM-037
 /// composes; the evaluative-not-directive posture is proposal guarantee 5).
 /// No fear-level diagnostics records (the damped risk raw is already in the
 /// existing breakdowns; SIM-037 owns the context record — Q6). No
@@ -81,10 +87,14 @@
 /// \par Determinism
 /// The state is integer and the rules are pure functions of their value
 /// inputs; \c updateFear walks in ascending token order and writes only the
-/// processed agent's component. Same setup + same operation journal ⇒
-/// identical psychology state and identical event stream.
+/// processed agent's component, and \c updateGroupFear computes every
+/// influence from a frozen snapshot before writing one aggregated delta per
+/// agent — token order cannot leak an advantage (SIM-034). Same setup +
+/// same operation journal ⇒ identical psychology state and identical event
+/// stream.
 ///
-/// See docs/proposals/sim-033-individual-fear.md and
+/// See docs/proposals/sim-033-individual-fear.md,
+/// docs/proposals/sim-034-group-fear-influence.md and
 /// docs/systems/psychology.md.
 
 #include "barricade/core/ids.hpp"
@@ -483,8 +493,9 @@ Status accumulateFear(WorldState &world, CharacterId id,
 /// resolved fail-closed (0.0f fractions where the definition cannot be
 /// resolved — the neutral recovery).
 ///
-/// **Placement**: sixth of eight in the canonical order (registered after
-/// \c updateKnowledge, before generation — simulation.hpp): psychology is
+/// **Placement**: sixth of nine in the canonical order (registered after
+/// \c updateKnowledge, before \c updateGroupFear and generation —
+/// simulation.hpp): psychology is
 /// agent state refreshed on the turn's finalised facts (positions, doors
 /// and beliefs all settled), current before every consumer in the turn.
 /// Own-state-only writes: the fairness argument extends unchanged.
@@ -494,5 +505,150 @@ Status accumulateFear(WorldState &world, CharacterId id,
 /// the accumulation-vs-recovery equilibrium is the model's answer to
 /// sustained danger.
 void updateFear(WorldState &world);
+
+// ---------------------------------------------------------------------------
+// Group influence (SIM-034)
+// ---------------------------------------------------------------------------
+
+// The social layer: nearby characters influence one another's fear — a
+// frightened neighbour's fear propagates, a brave neighbour reassures. It
+// moves the same kFear axis through the same write path (no new dimension, no
+// new event); the concept discussion lives in docs/systems/psychology.md and
+// docs/proposals/sim-034-group-fear-influence.md.
+
+/// \brief The influence radius, in metres.
+///
+/// **Gameplay placeholder** (SIM-034 Q3, flagged): the distance within which
+/// characters influence one another. At the radius the proximity factor is
+/// 0.0, so influence fades to nothing at the boundary rather than cutting off.
+/// One number, isolated here, editable in one place (the SIM-032 Q3 / SIM-033
+/// Q4 precedent).
+inline constexpr float kGroupInfluenceRadiusMetres = 5.0f;
+
+/// \brief How strongly a fully frightened neighbour propagates its fear.
+///
+/// **Gameplay placeholder** (SIM-034 Q3): the propagation signal is
+/// \c 100 × sourceFearFraction × this × proximity, so a source at fear 100 at
+/// zero separation signals \c 100 × 1.0 × 0.25 × 1.0 = 25 fear points per turn
+/// before the receiver's own damping — visible against SIM-033's recovery
+/// range [3, 11], not overwhelming.
+inline constexpr float kFearPropagationWeight = 0.25f;
+
+/// \brief How strongly a fully brave neighbour reassures.
+///
+/// **Gameplay placeholder** (SIM-034 Q3): the reassurance is
+/// \c 100 × sourceBraveryFraction × this × proximity, so a bravery-100 source
+/// at zero separation calms up to 25 fear points per turn.
+inline constexpr float kReassuranceWeight = 0.25f;
+
+/// \brief The proximity rule's strength factor: linear decay over the radius.
+///
+/// \verbatim
+/// factor = 1 − distance / radius      (clamped to [0, 1])
+/// \endverbatim
+///
+/// 1.0 at zero separation, 0.0 at \c kGroupInfluenceRadiusMetres and beyond,
+/// linear between — continuous, so influence fades rather than cutting off at
+/// a cliff. A negative distance (never produced by \c Vec2::distance) clamps
+/// to the full factor. Pure: no world, no component.
+inline constexpr float
+groupInfluenceProximityFactor(float distanceMetres) noexcept {
+  if (distanceMetres <= 0.0f) {
+    return 1.0f;
+  }
+  const float ratio = distanceMetres / kGroupInfluenceRadiusMetres;
+  if (ratio >= 1.0f) {
+    return 0.0f;
+  }
+  return 1.0f - ratio;
+}
+
+/// \brief The propagation signal one frightened source carries to a receiver.
+///
+/// \verbatim
+/// signal = 100 × sourceFearFraction × kFearPropagationWeight × proximityFactor
+/// \endverbatim
+///
+/// The magnitude (in fear points, pre-damping) that a source at
+/// \c sourceFearFraction — a [0, 1] fraction, the source's fear over the
+/// scale's cap — spreads to a receiver at the given \c proximityFactor. A
+/// source at fear 0 signals nothing (calm does not spread). Pure: the
+/// receiver's own bravery and stability damp the aggregated signal downstream
+/// through \c accumulateFearDelta, not here.
+inline constexpr float
+fearPropagationSignal(float sourceFearFraction, float proximityFactor) noexcept {
+  return static_cast<float>(kMaxPsychologyValue) * sourceFearFraction *
+         kFearPropagationWeight * proximityFactor;
+}
+
+/// \brief The reassurance one brave source gives a receiver.
+///
+/// \verbatim
+/// reassurance = 100 × sourceBraveryFraction × kReassuranceWeight × proximityFactor
+/// \endverbatim
+///
+/// The calming magnitude (in fear points) that a source at \c
+/// sourceBraveryFraction — a [0, 1] attribute fraction — gives a receiver at
+/// the given \c proximityFactor. The **source's** bravery drives emission; the
+/// system applies the sum as a signed negative delta. A bravery-0 source
+/// reassures nothing. Pure.
+inline constexpr float
+reassuranceAmount(float sourceBraveryFraction, float proximityFactor) noexcept {
+  return static_cast<float>(kMaxPsychologyValue) * sourceBraveryFraction *
+         kReassuranceWeight * proximityFactor;
+}
+
+/// \brief THE group system: nearby characters influence one another's fear
+///   (SIM-034's \c GroupPsychologySystem, the canonical system).
+///
+/// \par The three-phase snapshot pass
+/// Over the live characters in **ascending token order** (the SIM-012 rule):
+/// - **Collect** freezes every character's fear, bravery fraction, stability
+///   fraction, room and position into a per-pass snapshot. Nothing is written.
+/// - **Compute** accumulates each ordered pair's influence into the receiver's
+///   totals, reading the frozen values only: a source passing the proximity
+///   rule (same room and within \c kGroupInfluenceRadiusMetres) contributes
+///   \c fearPropagationSignal(source's fear, proximity) and
+///   \c reassuranceAmount(source's bravery, proximity).
+/// - **Apply** routes **one aggregated, clamped delta per agent** through
+///   \c applyPsychologyDelta: the capped propagation signal is damped by the
+///   receiver's own bravery and stability via \c accumulateFearDelta (the one
+///   accumulation arithmetic site), the reassurance sum is the signed calming
+///   term, and the two combine into a single write — at most one
+///   \c PsychologyChanged per agent per turn, silent when the net delta is
+///   zero.
+///
+/// \par Why update order grants no advantage
+/// Because every influence is computed from the frozen snapshot, a turn's
+/// writes can never feed the same turn's reads: fear diffuses **one hop per
+/// turn** through a group, and the result is invariant to the order agents are
+/// processed in. The ascending walk is a determinism rule for the writes, not
+/// a fairness lever. This is the ticket's "update order does not produce
+/// unintended cascading advantages", made structural.
+///
+/// \par Placement
+/// **Seventh of nine** in the canonical order (registered after \c updateFear,
+/// before generation — simulation.hpp): recovery decays each agent's fear on
+/// its own first, then the social layer moves it, and every consumer later in
+/// the turn (generation, the decision loop) reads fear that is both recovered
+/// and socially updated.
+///
+/// \par Boundaries
+/// The system's only write surface is \c PsychologyState's fear. It reads fear,
+/// location, bravery and stability, and nothing else: leadership
+/// (\c kLeadership, SIM-035/050) and relationships (SIM-035) are never read,
+/// and no objective, plan, action or order surface is touched — "group
+/// influence does not imply automatic obedience" holds structurally.
+///
+/// \par Determinism
+/// Integer state, frozen snapshot, ascending-token writes. Each receiver's
+/// propagation and reassurance totals are float sums of the pair
+/// contributions, accumulated in snapshot (token) order; the cap and the
+/// single rounding step absorb any last-bit reordering variation, so the
+/// outcome is invariant to the order agents are processed in. Same setup +
+/// same operation journal ⇒ identical psychology state and identical event
+/// stream; permuted spawn order produces bit-identical results (pinned in
+/// \c tests/test_group_psychology.cpp).
+void updateGroupFear(WorldState &world);
 
 } // namespace barricade

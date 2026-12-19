@@ -242,7 +242,7 @@ TEST_CASE("editor turn walk: the phase sequence is the canonical five",
   session.apply(makeBuffer());
   placeWalkerAndWatcher(session);
 
-  // 1 snapshot → 2 time → 3 scheduled → 4 system (seven substeps) → 5 resolve.
+  // 1 snapshot → 2 time → 3 scheduled → 4 system (one substep per system) → 5 resolve.
   REQUIRE(session.runNextSubstep() == Status::kOk); // phase 1.
   REQUIRE(session.walkPhase() == 2);
   REQUIRE(session.runNextSubstep() == Status::kOk); // phase 2 (time +1).
@@ -250,15 +250,18 @@ TEST_CASE("editor turn walk: the phase sequence is the canonical five",
   REQUIRE(session.world()->now().time_since_epoch() == SimDuration{1});
   REQUIRE(session.runNextSubstep() == Status::kOk); // phase 3.
   REQUIRE(session.walkPhase() == 4);
-  // Phase 4 runs seven system substeps; the walk stays in phase 4 until the
-  // last one, after which event resolution (phase 5) is next.
-  for (int system = 0; system < 6; ++system) {
+  // Phase 4 runs one substep per registered system; the walk stays in
+  // phase 4 until the last one, after which event resolution (phase 5) is
+  // next. The count is read from the session, not hardcoded — the system
+  // count itself is pinned by the "steps per system" test above.
+  const int systemCount = static_cast<int>(session.walkSystemCount());
+  for (int system = 0; system < systemCount - 1; ++system) {
     REQUIRE(session.runNextSubstep() == Status::kOk); // a phase-4 system.
     REQUIRE(session.walkPhase() == 4);
   }
-  REQUIRE(session.runNextSubstep() == Status::kOk); // the seventh system.
+  REQUIRE(session.runNextSubstep() == Status::kOk); // the last system.
   REQUIRE(session.walkPhase() == 5); // resolve is next.
-  REQUIRE(session.walkSystemsDone() == 7);
+  REQUIRE(session.walkSystemsDone() == static_cast<std::size_t>(systemCount));
   REQUIRE(session.runNextSubstep() == Status::kOk); // phase 5 (resolve).
   REQUIRE(session.walkComplete());
   REQUIRE(session.walkPhase() == 6);
@@ -301,7 +304,7 @@ TEST_CASE("editor turn walk: the system update steps per system", "[editor]") {
   session.apply(makeBuffer());
   placeWalkerAndWatcher(session);
   const std::size_t systems = session.walkSystemCount();
-  REQUIRE(systems == 7); // installSimulationSystems' canonical recipe.
+  REQUIRE(systems == 9); // installSimulationSystems' canonical recipe.
 
   // Up to the first system: phases 1-3 then system 0.
   REQUIRE(session.runSystemThrough(0) == Status::kOk);
