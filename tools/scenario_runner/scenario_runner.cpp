@@ -8,8 +8,10 @@
 #include "barricade/world/attribute.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/decision_loop.hpp"
 #include "barricade/world/events.hpp"
+#include "barricade/world/plan_manager.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/objective.hpp"
 #include "barricade/world/objective_manager.hpp"
@@ -48,8 +50,6 @@ ObjectiveType engineType(ObjectiveKind kind) {
       return ObjectiveType::kStay;
     case ObjectiveKind::kInvestigate:
       return ObjectiveType::kInvestigate;
-    case ObjectiveKind::kAvoidArea:
-      return ObjectiveType::kAvoidArea;
   }
   return ObjectiveType::kMoveToLocation;
 }
@@ -251,11 +251,6 @@ RunResult runScenario(const ScenarioDocument &document) {
           }
           break;
         }
-        case TargetKind::kArea:
-          target = AreaTarget{
-              Vec2(static_cast<float>(objective.target.x), static_cast<float>(objective.target.y)),
-              static_cast<float>(objective.target.radius)};
-          break;
         case TargetKind::kNone:
           target = StayTarget{};
           break;
@@ -376,6 +371,48 @@ RunResult runScenario(const ScenarioDocument &document) {
           verdict.detail = "the given objective was committed";
         } else {
           verdict.detail = "no personal objective was ever committed";
+        }
+        break;
+      }
+      case Outcome::kNoPlan: {
+        // The planner's no-plan verdict is not an event: a never-plannable
+        // objective engages no plan, and failPlan records only against an
+        // engaged one, so nothing is published there (SIM-026's deliberate
+        // silence — the verdict is the finding, reported by the return value
+        // and the why-log). It rides the decision diagnostics instead: the
+        // reconciliation record carries the replan result. Scan the agent's
+        // history for a row about THIS objective whose replan answered
+        // kPlannerNoPlan. The ring is bounded, but the verdict repeats every
+        // turn while the objective stays unplannable, so the recent window
+        // carries it; a later completion voids the expectation, exactly as
+        // for planFailed.
+        bool noPlanSeen = false;
+        const auto charIt = characterByInstance.find(assertion.instance);
+        if (charIt != characterByInstance.end()) {
+          for (const auto &ref : world.diagnostics().history(charIt->second)) {
+            const DiagnosticRecord &rec = ref.get();
+            if (rec.kind != DiagnosticKind::kPlanReconciliation ||
+                !rec.plan.has_value()) {
+              continue;
+            }
+            const PlanReconciliationRecord &row = *rec.plan;
+            if (!row.primary.has_value() || *row.primary != objectiveId) {
+              continue;
+            }
+            if (row.replan.has_value() &&
+                *row.replan == PlanReplanResult::kPlannerNoPlan) {
+              noPlanSeen = true;
+              break;
+            }
+          }
+        }
+        passed = noPlanSeen && !completed;
+        if (passed) {
+          verdict.detail = "the planner's no-plan verdict was recorded";
+        } else if (noPlanSeen) {
+          verdict.detail = "a no-plan verdict occurred, but the objective completed";
+        } else {
+          verdict.detail = "no no-plan verdict was recorded";
         }
         break;
       }

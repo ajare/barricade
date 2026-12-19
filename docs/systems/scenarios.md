@@ -71,7 +71,7 @@ assertions:                           # required, ≥1
   - check:    "objectiveOutcome"      # the only check
     instance: <string>                # an instances[].name
     objective: <string>               # the given objective's label
-    expect:   <completed|rejected|planFailed>
+    expect:   <completed|rejected|planFailed|noPlan>
 ```
 
 `blueprint.file` points at a `barricade.blueprint` file (rooms and doors — see
@@ -84,15 +84,24 @@ so it does not vary outcomes.
 
 | `type` | `target` |
 |---|---|
-| `moveToLocation` | `{ "room": <name> }` or `{ "point": [x, y] }` |
+| `moveToLocation` | `{ "room": <name> }` |
 | `follow` | `{ "instance": <name> }` |
 | `stay` | *(omit `target`)* |
-| `investigate` | `{ "room": <name> }` or `{ "point": [x, y] }` |
-| `avoidArea` | `{ "center": [x, y], "radius": <r ≥ 0> }` |
+| `investigate` | `{ "point": [x, y] }` |
 
-A target carries exactly one kind — `room`, `point`, `instance`, or
-`center`+`radius` — and the kind must pair with the objective type. A `follow`
-may not target its own instance.
+A target carries exactly one kind — `room`, `point`, or `instance` — and the
+pairing is the engine's `ObjectiveTargetOf` table mirrored at load time: each
+type takes one kind and only one (`moveToLocation` a room, `investigate` a
+point, `follow` an instance, `stay` none). A target that does not pair, or a
+target mixing kinds, is a load error — never a run-time refusal. A `follow` may
+not target its own instance.
+
+`avoidArea` is **deferred**: the planner has no semantics for it
+(`kGoalUnsupported` — the objective could never complete or fail
+observably), so the loader refuses the type by name rather than offering a
+construct that can never reach an assertable outcome. The area target shape
+(`center` + `radius`) is retired with it and re-enters only if the planner
+gains the semantics.
 
 ## The assertion model
 
@@ -105,21 +114,33 @@ several objectives):
 | `completed` | The objective was committed and its plan ran to completion. |
 | `rejected` | It was never committed; the character committed a personal (self-generated) objective instead. |
 | `planFailed` | It was pursued but its plan failed, and it did not go on to complete. |
+| `noPlan` | It was committed, but the planner never produced a plan for it. |
 
 A `rejected` expectation is only meaningful when the scenario places a second
 character the subject can perceive — perception is same-room, and a personal
 objective only exists if the generation rule fires. Otherwise nothing competes
 with the given objective and `rejected` could never occur.
 
+`noPlan` is the one expectation that does not read the event stream. A planner
+that cannot plan never engages a plan, and `failPlan` records only against an
+engaged one, so a never-plannable objective publishes no event at all (SIM-026
+deliberate silence: the verdict is the finding, reported by the return value and
+the why-log). The runner therefore observes it in the decision diagnostics — a
+reconciliation record whose primary is the given objective and whose replan
+result is `kPlannerNoPlan`. As with `planFailed`, a later completion voids the
+expectation: `noPlan` asserts the planner never got off the ground, not that it
+struggled on the way up.
+
 ## Fail-closed loading
 
 The loader reports every problem it can see and refuses the scenario otherwise:
 unknown fields, missing required fields, out-of-range values, an unknown
-objective `type` or `expect`, a target that does not pair with its type, a target
-mixing kinds, duplicate character/instance names or objective labels, and
-dangling references (an instance naming a character that does not exist, an
-assertion naming an instance or label that does not). Each error names the
-construct and lists the supported vocabulary.
+objective `type` or `expect`, a deferred objective `type` (`avoidArea`), a
+target that does not pair with its type, a target mixing kinds, duplicate
+character/instance names or objective labels, and dangling references (an
+instance naming a character that does not exist, an assertion naming an
+instance or label that does not). Each error names the construct and lists the
+supported vocabulary.
 
 ## Worked example
 

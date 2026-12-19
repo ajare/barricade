@@ -1,0 +1,83 @@
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "strength-demanding-action",
+  "notes": "SIM-038 comparison 4 (strength): exertion as search-independent physical cost. Strength scales how tiring an action is via exertionScale (1.5 at strength 0, 1.0 at neutral, 0.5 at 100). Both characters start at fatigue 88, one point under the action gate (kMaxFatigueForAction = 90; an action is refused at fatigue >= 90). The west->east journey is openDoor (base fatigue 1) then move (base fatigue 3). weak (strength 0): openDoor costs round(1 x 1.5) = 2, pushing fatigue to 90, so the follow-up move is refused at the gate and the plan fails -> planFailed. strong (strength 100): openDoor costs round(1 x 0.5) = 1 (fatigue 89), the move gate passes (89 < 90), move costs round(3 x 0.5) = 2 (fatigue 91), and the journey completes -> completed. Both are given the identical objective; the whole difference is strength's effect on exertion. weak-1 is listed first so it acts first each turn: it must open the door and trip the gate before strong could otherwise leave the door open for it (an open door would make weak's trip one step and let it through). Non-vacuous: set strength to 50 (exertionScale 1.0) and openDoor costs 1, the move gate passes, and weak completes, failing the planFailed assertion.",
+  "seed": 1,
+  "run": { "turnLimit": 300 },
+  "blueprint": { "file": "../fixtures/blueprints/two_rooms_door.json" },
+  "characters": [
+    {
+      "name": "weak",
+      "attributes": {
+        "bravery": 50,
+        "intelligence": 50,
+        "awareness": 50,
+        "strength": 0,
+        "agility": 50,
+        "stealth": 50,
+        "leadership": 50
+      },
+      "personality": {
+        "riskPreference": 0,
+        "sociability": 0,
+        "caution": 0,
+        "emotionalStability": 0
+      }
+    },
+    {
+      "name": "strong",
+      "attributes": {
+        "bravery": 50,
+        "intelligence": 50,
+        "awareness": 50,
+        "strength": 100,
+        "agility": 50,
+        "stealth": 50,
+        "leadership": 50
+      },
+      "personality": {
+        "riskPreference": 0,
+        "sociability": 0,
+        "caution": 0,
+        "emotionalStability": 0
+      }
+    }
+  ],
+  "instances": [
+    {
+      "name": "weak-1",
+      "character": "weak",
+      "room": "west",
+      "position": [5.0, 5.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 88 },
+      "objectives": [
+        { "label": "move-east", "type": "moveToLocation", "target": { "room": "east" } }
+      ]
+    },
+    {
+      "name": "strong-1",
+      "character": "strong",
+      "room": "west",
+      "position": [6.5, 5.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 88 },
+      "objectives": [
+        { "label": "move-east", "type": "moveToLocation", "target": { "room": "east" } }
+      ]
+    }
+  ],
+  "assertions": [
+    {
+      "check": "objectiveOutcome",
+      "instance": "weak-1",
+      "objective": "move-east",
+      "expect": "planFailed"
+    },
+    {
+      "check": "objectiveOutcome",
+      "instance": "strong-1",
+      "objective": "move-east",
+      "expect": "completed"
+    }
+  ]
+}

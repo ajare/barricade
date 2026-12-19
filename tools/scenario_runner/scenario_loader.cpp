@@ -35,10 +35,16 @@ const std::vector<std::string> kInstanceKeys = {
     "name", "character", "room", "position", "state", "objectives"};
 const std::vector<std::string> kStateKeys = {"fear", "health", "fatigue"};
 const std::vector<std::string> kObjectiveKeys = {"label", "type", "target"};
+// The executable objective-type vocabulary. The engine's fifth type,
+// avoidArea, is deliberately absent: the planner has no semantics for it
+// (kGoalUnsupported — the objective could never complete or fail
+// observably), so the loader refuses it by name (parseObjective) rather
+// than offering a construct that can never reach an assertable outcome.
 const std::vector<std::string> kObjectiveTypes = {
-    "moveToLocation", "follow", "stay", "investigate", "avoidArea"};
+    "moveToLocation", "follow", "stay", "investigate"};
 const std::vector<std::string> kAssertionKeys = {"check", "instance", "objective", "expect"};
-const std::vector<std::string> kOutcomes = {"completed", "rejected", "planFailed"};
+const std::vector<std::string> kOutcomes = {"completed", "rejected", "planFailed",
+                                            "noPlan"};
 
 std::string join(const std::vector<std::string> &values) {
   std::string out;
@@ -119,22 +125,6 @@ bool requireInt(const json &object, const std::string &key, int low, int high,
     return false;
   }
   out = static_cast<int>(raw);
-  return true;
-}
-
-bool requireDouble(const json &object, const std::string &key,
-                   const std::string &where, std::vector<std::string> &errors,
-                   double &out) {
-  if (!object.contains(key)) {
-    errors.push_back(where + ": missing required field \"" + key + "\"");
-    return false;
-  }
-  const json &value = object[key];
-  if (!value.is_number()) {
-    errors.push_back(where + ": \"" + key + "\" must be a number");
-    return false;
-  }
-  out = value.get<double>();
   return true;
 }
 
@@ -243,8 +233,33 @@ bool objectiveKindFromString(const std::string &type, ObjectiveKind &out) {
   if (type == "follow") { out = ObjectiveKind::kFollow; return true; }
   if (type == "stay") { out = ObjectiveKind::kStay; return true; }
   if (type == "investigate") { out = ObjectiveKind::kInvestigate; return true; }
-  if (type == "avoidArea") { out = ObjectiveKind::kAvoidArea; return true; }
   return false;
+}
+
+// The target kind each objective type takes — the engine's ObjectiveTargetOf
+// table (objective.hpp), mirrored exactly so a scenario can never load an
+// objective the engine would refuse at insertion (kTargetKindMismatch).
+// moveToLocation takes a room; investigate takes a point; follow takes an
+// instance; stay takes none.
+bool targetPairsWithType(TargetKind kind, ObjectiveKind type) {
+  switch (type) {
+    case ObjectiveKind::kMoveToLocation: return kind == TargetKind::kRoom;
+    case ObjectiveKind::kFollow:         return kind == TargetKind::kInstance;
+    case ObjectiveKind::kStay:           return kind == TargetKind::kNone;
+    case ObjectiveKind::kInvestigate:    return kind == TargetKind::kPoint;
+  }
+  return false;
+}
+
+// The target-kind name each objective type takes, for error messages.
+const char *requiredTargetName(ObjectiveKind type) {
+  switch (type) {
+    case ObjectiveKind::kMoveToLocation: return "room";
+    case ObjectiveKind::kFollow:         return "instance";
+    case ObjectiveKind::kStay:           return "(no target)";
+    case ObjectiveKind::kInvestigate:    return "point";
+  }
+  return "?";
 }
 
 // Parses the target and validates it pairs with `type`. The target's shape is
@@ -261,25 +276,23 @@ Target parseTarget(const json &value, ObjectiveKind type,
   const bool hasRoom = object->contains("room");
   const bool hasPoint = object->contains("point");
   const bool hasInstance = object->contains("instance");
-  const bool hasCenter = object->contains("center");
-  const bool hasRadius = object->contains("radius");
 
-  // Reject unknown target keys up front (the allowed set depends on the type,
-  // but an obviously foreign key is refused whatever the type).
-  const std::vector<std::string> allowed = {"room", "point", "instance", "center", "radius"};
+  // Reject unknown target keys up front. The area keys ("center", "radius")
+  // are no longer part of the vocabulary: their only consumer, avoidArea, is
+  // deferred (the planner answers kGoalUnsupported), so a target carrying
+  // them is refused whatever the objective type.
+  const std::vector<std::string> allowed = {"room", "point", "instance"};
   rejectUnknown(*object, allowed, where, errors);
 
-  // A target carries exactly one kind: room, point, instance, or the
-  // center+radius area. Any mix fails closed (D2). The pair-wise checks this
-  // replaces missed combinations such as room+radius or instance+center,
-  // which would otherwise load with the extra key silently ignored.
+  // A target carries exactly one kind: room, point, or instance. Any mix
+  // fails closed (D2). The pair-wise checks this replaces missed combinations
+  // such as room+instance, which would otherwise load with the extra key
+  // silently ignored.
   const int kindCount =
-      (hasRoom ? 1 : 0) + (hasPoint ? 1 : 0) + (hasInstance ? 1 : 0) +
-      ((hasCenter || hasRadius) ? 1 : 0);
+      (hasRoom ? 1 : 0) + (hasPoint ? 1 : 0) + (hasInstance ? 1 : 0);
   if (kindCount > 1) {
     errors.push_back(where + ": target combines more than one target kind; use "
-                     "exactly one of \"room\", \"point\", \"instance\", or "
-                     "\"center\"+\"radius\"");
+                     "exactly one of \"room\", \"point\", or \"instance\"");
     return target;
   }
 
@@ -292,17 +305,6 @@ Target parseTarget(const json &value, ObjectiveKind type,
   } else if (hasInstance) {
     target.kind = TargetKind::kInstance;
     requireString(*object, "instance", where, errors, target.instance);
-  } else if (hasCenter || hasRadius) {
-    target.kind = TargetKind::kArea;
-    if (!hasCenter || !hasRadius) {
-      errors.push_back(where + ": an area target needs both \"center\" and \"radius\"");
-      return target;
-    }
-    requireVec2(*object, "center", where, errors, target.x, target.y);
-    requireDouble(*object, "radius", where, errors, target.radius);
-    if (target.radius < 0.0) {
-      errors.push_back(where + ": area radius must not be negative");
-    }
   } else if (type == ObjectiveKind::kStay) {
     target.kind = TargetKind::kNone; // stay takes no target.
   } else {
@@ -310,31 +312,28 @@ Target parseTarget(const json &value, ObjectiveKind type,
     return target;
   }
 
-  // Pair the resolved target kind against the objective type.
-  bool paired = false;
-  switch (type) {
-    case ObjectiveKind::kMoveToLocation:
-    case ObjectiveKind::kInvestigate:
-      paired = (target.kind == TargetKind::kRoom) || (target.kind == TargetKind::kPoint);
-      break;
-    case ObjectiveKind::kFollow:
-      paired = (target.kind == TargetKind::kInstance);
-      break;
-    case ObjectiveKind::kStay:
-      paired = (target.kind == TargetKind::kNone);
-      break;
-    case ObjectiveKind::kAvoidArea:
-      paired = (target.kind == TargetKind::kArea);
-      break;
-  }
-  if (!paired) {
-    errors.push_back(where + ": target kind does not pair with objective type \"" +
-                     (type == ObjectiveKind::kMoveToLocation ? "moveToLocation"
-                      : type == ObjectiveKind::kFollow       ? "follow"
-                      : type == ObjectiveKind::kStay         ? "stay"
-                      : type == ObjectiveKind::kInvestigate  ? "investigate"
-                                                             : "avoidArea") +
-                     "\"");
+  // Pair the resolved target kind against the objective type — the engine's
+  // ObjectiveTargetOf table, mirrored exactly (targetPairsWithType): each
+  // type takes one kind and only one. A looser pairing here would let a
+  // scenario load an objective the engine refuses at insertion.
+  if (!targetPairsWithType(target.kind, type)) {
+    if (type == ObjectiveKind::kStay) {
+      errors.push_back(where + ": stay takes no target; remove the \"target\" field");
+    } else {
+      const char *typeName =
+          type == ObjectiveKind::kMoveToLocation ? "moveToLocation"
+          : type == ObjectiveKind::kFollow       ? "follow"
+                                                 : "investigate";
+      errors.push_back(where + ": objective type \"" + typeName +
+                       "\" takes a \"" + requiredTargetName(type) +
+                       "\" target; the target carries a \"" +
+                       (target.kind == TargetKind::kRoom
+                            ? "room"
+                            : target.kind == TargetKind::kPoint
+                                ? "point"
+                                : "instance") +
+                       "\"");
+    }
   }
   return target;
 }
@@ -360,6 +359,16 @@ Objective parseObjective(const json &value, std::size_t index,
     return objective;
   }
   const std::string typeString = typeValue.get<std::string>();
+  if (typeString == "avoidArea") {
+    // Known to the engine's vocabulary but deferred, not unknown: the
+    // planner has no semantics for it (kGoalUnsupported — the objective
+    // could never complete or fail observably), so a scenario using it
+    // could never reach an assertable outcome. Refused by name (D2).
+    errors.push_back(where + ": objective type \"avoidArea\" is deferred — "
+                     "the planner has no semantics for it (kGoalUnsupported); "
+                     "supported: " + join(kObjectiveTypes));
+    return objective;
+  }
   if (!objectiveKindFromString(typeString, objective.type)) {
     errors.push_back(where + ": unknown objective type \"" + typeString +
                      "\"; supported: " + join(kObjectiveTypes));
@@ -449,6 +458,8 @@ Assertion parseAssertion(const json &value, std::size_t index,
     assertion.expect = Outcome::kRejected;
   } else if (expectString == "planFailed") {
     assertion.expect = Outcome::kPlanFailed;
+  } else if (expectString == "noPlan") {
+    assertion.expect = Outcome::kNoPlan;
   } else {
     errors.push_back(where + ": unknown expect \"" + expectString +
                      "\"; supported: " + join(kOutcomes));

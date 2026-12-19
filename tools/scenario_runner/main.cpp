@@ -27,6 +27,8 @@ const char *outcomeName(Outcome outcome) {
       return "rejected";
     case Outcome::kPlanFailed:
       return "planFailed";
+    case Outcome::kNoPlan:
+      return "noPlan";
   }
   return "?";
 }

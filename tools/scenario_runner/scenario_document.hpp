@@ -54,23 +54,28 @@ struct CharacterType {
 };
 
 /// \brief The scenario's objective-type vocabulary — the executable subset the
-/// loader accepts. Anything outside it fails closed (D2).
+/// loader accepts. Anything outside it fails closed (D2). The set mirrors the
+/// engine's executable vocabulary: the engine's \c kAvoidArea is deliberately
+/// absent because the planner has no semantics for it (\c kGoalUnsupported —
+/// a scenario using it could never reach an assertable outcome), so the loader
+/// refuses the type by name until the planner supports it.
 enum class ObjectiveKind {
   kMoveToLocation,
   kFollow,
   kStay,
   kInvestigate,
-  kAvoidArea,
 };
 
 /// \brief Which target payload a given objective carries. The loader derives
 /// this from the target's keys and validates the pairing against the objective
-/// type (a \c moveToLocation with an \c instance target is a load error).
+/// type, mirroring the engine's \c ObjectiveTargetOf table exactly (a
+/// \c moveToLocation with a \c point target is a load error, as is an
+/// \c investigate with a \c room target — the engine refuses those at
+/// insertion, so the format refuses them at load time).
 enum class TargetKind {
-  kRoom,     ///< moveToLocation / investigate — a named blueprint room.
-  kPoint,    ///< moveToLocation / investigate — a world-space point.
+  kRoom,     ///< moveToLocation — a named blueprint room.
+  kPoint,    ///< investigate — a world-space point.
   kInstance, ///< follow — another instance's name.
-  kArea,     ///< avoidArea — a centre + radius.
   kNone,     ///< stay — no target.
 };
 
@@ -79,9 +84,8 @@ enum class TargetKind {
 struct Target {
   TargetKind kind = TargetKind::kNone;
   std::string room;      ///< kRoom: the blueprint room name.
-  double x = 0.0;        ///< kPoint / kArea: centre.
-  double y = 0.0;
-  double radius = 0.0;   ///< kArea only.
+  double x = 0.0;        ///< kPoint: the point's x.
+  double y = 0.0;        ///< kPoint: the point's y.
   std::string instance;  ///< kInstance: the followed instance's name.
 };
 
@@ -117,6 +121,11 @@ enum class Outcome {
   kCompleted,   ///< Accepted and its plan ran to completion.
   kRejected,    ///< Not pursued — a personal (kInternal) objective was.
   kPlanFailed,  ///< Pursued, but its plan failed (and it did not complete).
+  kNoPlan,      ///< Committed, but the planner never produced a plan for it.
+                ///  Observed through the decision diagnostics, not events:
+                ///  a never-plannable objective engages no plan, and
+                ///  failPlan records only against an engaged one, so the
+                ///  no-plan verdict rides the reconciliation record.
 };
 
 /// \brief One assertion: the fate expected of one given objective.

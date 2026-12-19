@@ -1,0 +1,49 @@
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "intelligence-no-plan",
+  "notes": "SIM-038 comparison 2 (intelligence, indirect): problem-solving capacity as search reach. This mind scores intelligence 2 -> fraction 0.02 -> planningBoundsFor shrinks the plan-length cap to round(64 x 0.02) = 1 step. The west->east journey is two steps (openDoor, then move), so the bounded search can never reach the goal and answers kPlannerNoPlan on every turn. That verdict is NOT an event: a never-plannable objective engages no plan, and failPlan records only against an engaged one (SIM-026's deliberate silence - the verdict is the finding). It rides the decision diagnostics instead, which is what the new noPlan outcome reads. The healthy half of the comparison - a neutral mind completes this same journey - is pinned by completed-move.json; the bound is shrink-only (>= 50 gets the shipped caps bit-for-bit), so that neutral scout is also the high-intelligence half. Why no clever companion here: any agent that completes the journey opens the door, and an open door makes the trip one step, which the reach-1 planner CAN then plan (verified) - the companion would unblock the very failure under test. Non-vacuous: raise intelligence to 50 and the journey is planned and completed, so this assertion fails.",
+  "seed": 5,
+  "run": { "turnLimit": 60 },
+  "blueprint": { "file": "../fixtures/blueprints/two_rooms_door.json" },
+  "characters": [
+    {
+      "name": "dim",
+      "attributes": {
+        "bravery": 50,
+        "intelligence": 2,
+        "awareness": 50,
+        "strength": 50,
+        "agility": 50,
+        "stealth": 50,
+        "leadership": 50
+      },
+      "personality": {
+        "riskPreference": 0,
+        "sociability": 0,
+        "caution": 0,
+        "emotionalStability": 0
+      }
+    }
+  ],
+  "instances": [
+    {
+      "name": "dim-1",
+      "character": "dim",
+      "room": "west",
+      "position": [5.0, 5.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "move-east", "type": "moveToLocation", "target": { "room": "east" } }
+      ]
+    }
+  ],
+  "assertions": [
+    {
+      "check": "objectiveOutcome",
+      "instance": "dim-1",
+      "objective": "move-east",
+      "expect": "noPlan"
+    }
+  ]
+}
