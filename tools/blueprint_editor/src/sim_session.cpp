@@ -105,6 +105,28 @@ void SimSession::apply(const EditBuffer &buffer) {
     observerDef_ = defId;
   }
 
+  // Authored character definitions (SIM-074): registered into the fresh
+  // catalog in session order — deterministic ids, and the Observer stays
+  // first, so its id is what it has always been. A definition added since
+  // the last apply is not in this world yet either (definitionIds_ answers
+  // invalid for it until the next apply); tombstoned definitions issue no
+  // world id at all.
+  definitionIds_.assign(definitions_.size(), invalidId<AgentDefinitionId>());
+  for (std::size_t i = 0; i < definitions_.size(); ++i) {
+    if (definitions_[i].deleted) {
+      continue;
+    }
+    AgentDefinitionId authoredId;
+    if (ok(world_->catalog().add<CharacterDefinition>(
+            CharacterDefinition{
+                definitions_[i].name,
+                CharacterProperties{definitions_[i].attributes,
+                                    definitions_[i].personality}},
+            authoredId))) {
+      definitionIds_[i] = authoredId;
+    }
+  }
+
   // Subscribe the collectors to the fresh bus and reset the per-step state.
   collector_.subscribe(world_->events());
   collector_.clear();
@@ -172,6 +194,10 @@ void SimSession::reset() noexcept {
   scheduler_.reset();
   nav_.reset();
   placements_.clear();
+  // Authored definitions are session state too (SIM-074): New / Load drops
+  // them — a new session starts from the shared Observer alone.
+  definitions_.clear();
+  definitionIds_.clear();
   report_ = RebuildReport{};
   observerDef_ = invalidId<AgentDefinitionId>();
   generation_ = 0;
@@ -202,13 +228,29 @@ void SimSession::reapplyPlacements() {
       placement.error = "room was skipped (invalid ring)";
       continue;
     }
-    if (!observerDef_.valid()) {
-      placement.error = "no observer definition";
-      continue;
+    // The definition the spec spawns from (SIM-074): the shared Observer by
+    // default, the authored definition by session index. A live placement
+    // never carries a deleted index (deletion refuses while in use), so
+    // the invalid-id branch is a belt-and-braces guard — a future API that
+    // dropped definitions without the guard would flag here, keep-and-flag
+    // like every other broken spec.
+    AgentDefinitionId spawnDef = observerDef_;
+    if (placement.definition == kNoCharacterDefinition) {
+      if (!spawnDef.valid()) {
+        placement.error = "no observer definition";
+        continue;
+      }
+    } else {
+      if (placement.definition >= definitionIds_.size() ||
+          !definitionIds_[placement.definition].valid()) {
+        placement.error = "character definition no longer exists";
+        continue;
+      }
+      spawnDef = definitionIds_[placement.definition];
     }
 
     CharacterId character;
-    const Status s = spawnCharacter(*world_, observerDef_, roomId,
+    const Status s = spawnCharacter(*world_, spawnDef, roomId,
                                     placement.position, character);
     if (ok(s)) {
       placement.character = character;
@@ -222,7 +264,7 @@ void SimSession::reapplyPlacements() {
 }
 
 Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
-                              std::string label) {
+                              std::string label, std::size_t definition) {
   if (world_ == nullptr) {
     return Status::kFailure;
   }
@@ -230,15 +272,33 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
       !report_.roomIds[bufferRoom].valid() || !observerDef_.valid()) {
     return Status::kFailure;
   }
+  // The definition is session state: an authored index must exist and not
+  // be tombstoned. (Deletion refuses while in use, so a *live* placement
+  // never carries a deleted index — this guards the placement call itself.
+  // A definition added since the last apply is not in the current world
+  // yet either: definitionIds_ predates it, so the lookup answers invalid
+  // and spawnCharacter rejects it, honestly — Apply & compile first.)
+  if (definition != kNoCharacterDefinition &&
+      (definition >= definitions_.size() ||
+       definitions_[definition].deleted)) {
+    return Status::kFailure;
+  }
+  const AgentDefinitionId spawnDef =
+      definition == kNoCharacterDefinition
+          ? observerDef_
+          : (definition < definitionIds_.size()
+                 ? definitionIds_[definition]
+                 : invalidId<AgentDefinitionId>());
   CharacterId character;
-  const Status s = spawnCharacter(*world_, observerDef_,
+  const Status s = spawnCharacter(*world_, spawnDef,
                                   report_.roomIds[bufferRoom], position,
                                   character);
   if (!ok(s)) {
     return s; // Validation failure: nothing appended.
   }
   placements_.push_back(AgentPlacement{std::move(label), bufferRoom, position,
-                                       character, true, std::string()});
+                                       definition, character, true,
+                                       std::string()});
   return Status::kOk;
 }
 
@@ -274,6 +334,78 @@ void SimSession::onRoomRemoved(std::size_t removedRoomIndex) {
     kept.push_back(std::move(placement));
   }
   placements_ = std::move(kept);
+}
+
+// --- Authored character definitions (SIM-074) -------------------------------
+
+std::optional<std::size_t>
+SimSession::addCharacterDefinition(
+    std::string name,
+    const std::array<AttributeValue, kAttributeCount> &attributes,
+    const std::array<PersonalityTendency, kPersonalityTraitCount> &traits) {
+  if (name.empty()) {
+    return std::nullopt;
+  }
+  // Validate-once (AttributeSet/PersonalityDefinition's posture): one
+  // out-of-range value rejects the whole definition — never clamped, never
+  // half-stored. The stored instances are valid for the list's lifetime.
+  const std::optional<AttributeSet> set = AttributeSet::tryCreate(attributes);
+  const std::optional<PersonalityDefinition> personality =
+      PersonalityDefinition::tryCreate(traits);
+  if (!set.has_value() || !personality.has_value()) {
+    return std::nullopt;
+  }
+  definitions_.push_back(
+      CharacterDefinitionSpec{std::move(name), *set, *personality, false});
+  return definitions_.size() - 1;
+}
+
+bool SimSession::updateCharacterDefinition(
+    std::size_t index, std::string name,
+    const std::array<AttributeValue, kAttributeCount> &attributes,
+    const std::array<PersonalityTendency, kPersonalityTraitCount> &traits) {
+  if (index >= definitions_.size() || definitions_[index].deleted ||
+      name.empty()) {
+    return false;
+  }
+  const std::optional<AttributeSet> set = AttributeSet::tryCreate(attributes);
+  const std::optional<PersonalityDefinition> personality =
+      PersonalityDefinition::tryCreate(traits);
+  if (!set.has_value() || !personality.has_value()) {
+    return false; // Rejected: the old definition stays untouched.
+  }
+  definitions_[index].name = std::move(name);
+  definitions_[index].attributes = *set;
+  definitions_[index].personality = *personality;
+  return true;
+}
+
+Status SimSession::removeCharacterDefinition(std::size_t index) {
+  if (index >= definitions_.size() || definitions_[index].deleted) {
+    return Status::kFailure;
+  }
+  if (characterDefinitionUseCount(index) != 0) {
+    // In use: remove or re-place its agents first. Refusing keeps the
+    // placement invariant clean — no spec ever references a deleted
+    // definition — so no keep-and-flag path is needed here.
+    return Status::kFailure;
+  }
+  // Tombstone, not erasure: the slot stays (placements' indices never
+  // shift), no world definition is issued (apply skips it), and placeAgent
+  // rejects the index.
+  definitions_[index].deleted = true;
+  return Status::kOk;
+}
+
+std::size_t SimSession::characterDefinitionUseCount(
+    std::size_t index) const noexcept {
+  std::size_t count = 0;
+  for (const AgentPlacement &placement : placements_) {
+    if (placement.definition == index) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 void SimSession::stepPerception() {

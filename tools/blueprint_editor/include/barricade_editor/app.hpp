@@ -17,6 +17,7 @@
 
 #include "imgui.h"
 
+#include <array>
 #include <string>
 
 namespace barricade {
@@ -118,6 +119,43 @@ struct AppState {
   /// a left-click that isn't a vertex drag places an agent; clicking an
   /// existing agent selects it. See sim_session.hpp.
   bool placeAgentMode = false;
+
+  // --- Character definitions (SIM-074) ---------------------------------------
+  // Session state the Characters panel authors; never serialised. The
+  // selection is what Place agent places from; the draft absorbs the
+  // panel's typed values and writes them through to the session (the
+  // validated source of truth) when valid. See sim_session.hpp (the
+  // authored character definitions).
+
+  /// Index into \c session.characterDefinitions() of the definition the
+  /// Characters panel edits and Place agent places from (-1 = none → the
+  /// shared Observer definition). Tombstoned and stale indices resolve to
+  /// none (\c placeDefinitionIndex).
+  int selectedDefinition = -1;
+
+  /// The selected definition's draft values: the editing widgets own these
+  /// (imgui needs stable addresses across frames). Synced from the session
+  /// when \c definitionDraftOwner differs from \c selectedDefinition, and
+  /// written through via \c SimSession::updateCharacterDefinition when they
+  /// differ from the session's copy.
+  std::string definitionDraftName;
+  std::array<int, kAttributeCount> definitionDraftAttributes{};
+  std::array<int, kPersonalityTraitCount> definitionDraftTraits{};
+  int definitionDraftOwner = -1;
+
+  /// \brief The definition index the Place-agent tool places from: the
+  /// selected authored definition, or \c kNoCharacterDefinition (the shared
+  /// Observer) when nothing usable is selected — tombstoned and stale
+  /// indices resolve to the fallback.
+  std::size_t placeDefinitionIndex() const noexcept {
+    const auto &defs = session.characterDefinitions();
+    if (selectedDefinition < 0 ||
+        static_cast<std::size_t>(selectedDefinition) >= defs.size() ||
+        defs[static_cast<std::size_t>(selectedDefinition)].deleted) {
+      return kNoCharacterDefinition;
+    }
+    return static_cast<std::size_t>(selectedDefinition);
+  }
 
   // --- Decision view (SIM-018–025) ------------------------------------------
   // The panel's own transient state: what the issue/planner controls are

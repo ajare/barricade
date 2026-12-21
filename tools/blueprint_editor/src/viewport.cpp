@@ -491,13 +491,20 @@ void renderViewportPanel(AppState &state) {
           if (room >= 0) {
             const std::string label =
                 "agent-" + std::to_string(state.session.placements().size());
+            // The selected authored definition (SIM-074); none selected
+            // places from the shared Observer, exactly as before.
+            const std::size_t definition = state.placeDefinitionIndex();
             const auto placed = state.session.placeAgent(
-                static_cast<std::size_t>(room), mouseWorld, label);
+                static_cast<std::size_t>(room), mouseWorld, label, definition);
             if (ok(placed)) {
               state.selectedAgent =
                   static_cast<int>(state.session.placements().size()) - 1;
               state.statusMessage =
                   "agent placed in room " + std::to_string(room);
+              if (definition != kNoCharacterDefinition) {
+                state.statusMessage += " — definition " +
+                    state.session.characterDefinitions()[definition].name;
+              }
             } else {
               // Generic wording: placeAgent can fail for several reasons
               // (room skipped as invalid, position not strictly interior,

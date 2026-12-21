@@ -93,28 +93,68 @@
 #include "barricade/world/simulation.hpp"
 #include "barricade/world/world_state.hpp"
 
+#include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace barricade {
 namespace editor {
 
+/// \brief Placement sentinel: no authored definition — the spec spawns from
+/// the shared Observer definition (the pre-SIM-074 behaviour).
+inline constexpr std::size_t kNoCharacterDefinition =
+    static_cast<std::size_t>(-1);
+
 /// \brief One transient agent placement (session state, not document state).
 ///
-/// The durable half is the spec — \c label, \c bufferRoom, \c position — which
-/// survives recompiles by being re-spawned (see \c SimSession). The live half
-/// — \c character — is the entity token in the **current** world; it is reset
-/// on every re-apply (a fresh world mints fresh tokens).
+/// The durable half is the spec — \c label, \c bufferRoom, \c position,
+/// \c definition — which survives recompiles by being re-spawned (see \c
+/// SimSession). The live half — \c character — is the entity token in the
+/// **current** world; it is reset on every re-apply (a fresh world mints
+/// fresh tokens).
 struct AgentPlacement {
   std::string label;          ///< Diagnostic label shown in the UI.
   std::size_t bufferRoom = 0; ///< Buffer room index (mapped via report.roomIds).
   Vec2 position;              ///< World-space spawn position (strict interior).
 
+  /// The authored definition the spec spawns from: an index into \c
+  /// SimSession::characterDefinitions() — a **session** index, never the
+  /// world's \c AgentDefinitionId (a fresh world mints fresh ids). \c
+  /// kNoCharacterDefinition spawns from the shared Observer definition.
+  std::size_t definition = kNoCharacterDefinition;
+
   CharacterId character = invalidId<CharacterId>(); ///< Live entity, current world.
   bool spawned = false;     ///< True iff the spec spawned into the current world.
   std::string error;        ///< Why a re-spawn failed; empty when \c spawned.
+};
+
+/// \brief One authored character definition (session state, not document
+/// state).
+///
+/// The durable half of a placed agent's kind: \c name, the validated
+/// attribute set and personality. Placements reference definitions by
+/// **session index** (never by the world's \c AgentDefinitionId), and the
+/// definition is registered into the world's catalog at apply time, in
+/// session order (deterministic ids). Edits land in the next apply:
+/// placements re-spawn from the edited definition — the spec holds the
+/// index, not a copy.
+///
+/// Validation happens once, at \c SimSession::addCharacterDefinition / \c
+/// updateCharacterDefinition (the validate-once posture of \c AttributeSet
+/// and \c PersonalityDefinition): the stored instances are always valid,
+/// and out-of-range input is rejected there, never clamped.
+struct CharacterDefinitionSpec {
+  std::string name; ///< Diagnostic label ("Guard"); duplicates allowed.
+  AttributeSet attributes = AttributeSet::neutral();
+  PersonalityDefinition personality = PersonalityDefinition::neutral();
+  bool deleted = false; ///< Tombstoned by \c
+                        ///< SimSession::removeCharacterDefinition: the slot
+                        ///< is kept (indices never shift) but no world
+                        ///< definition is issued and placements never
+                        ///< reference it (deletion refuses while in use).
 };
 
 /// \brief Collects \c ObservationMade events from a world's bus.
@@ -252,7 +292,8 @@ class SimSession {
   /// run, and every agent is back at its spec position, idle.
   void apply(const EditBuffer &buffer);
 
-  /// \brief Discard the world and the placements (New / Load).
+  /// \brief Discard the world, the placements and the authored definitions
+  /// (New / Load).
   void reset() noexcept;
 
   /// \brief The session's world, or \c nullptr when not compiled.
@@ -280,11 +321,15 @@ class SimSession {
   ///
   /// Requires a compiled world. Maps \c bufferRoom through
   /// \c report().roomIds and spawns via \c spawnCharacter (which validates the
-  /// strictly-interior position). On success the spec is appended and
-  /// \c Status::kOk returned; on failure nothing is appended and the failure
-  /// status is returned (the caller surfaces the reason).
+  /// strictly-interior position). \c definition is a \c
+  /// characterDefinitions() index (\c kNoCharacterDefinition — the default —
+  /// spawns from the shared Observer definition); an out-of-range or
+  /// deleted-index placement is a failure. On success the spec is appended
+  /// and \c Status::kOk returned; on failure nothing is appended and the
+  /// failure status is returned (the caller surfaces the reason).
   Status placeAgent(std::size_t bufferRoom, const Vec2 &position,
-                    std::string label);
+                    std::string label,
+                    std::size_t definition = kNoCharacterDefinition);
 
   /// \brief Remove a placement: destroy its entity (if live) and drop the spec.
   ///
@@ -300,6 +345,78 @@ class SimSession {
   /// Touches only the specs — the current world's entities are rebuilt on the
   /// next \c apply.
   void onRoomRemoved(std::size_t removedRoomIndex);
+
+  // --- Authored character definitions (SIM-074) ------------------------------
+  //
+  // Session state — never serialised (the blueprint v1 format is rooms +
+  // doors only). Definitions are authored here and registered into the
+  // world's catalog at the next apply, in session order; placements
+  // reference them by **session index**, so edits land in the next Apply &
+  // compile and every recompile re-spawns each agent from the (possibly
+  // edited) definition. The shared Observer definition stays the fallback:
+  // a placement without an authored definition spawns from it, exactly as
+  // before SIM-074.
+
+  /// \brief The authored definitions, in session order.
+  ///
+  /// The index into this list is what placements carry (\c
+  /// AgentPlacement::definition). Tombstoned (deleted) entries stay in
+  /// place — indices never shift — flagged \c deleted; consumers skip them.
+  const std::vector<CharacterDefinitionSpec> &
+  characterDefinitions() const noexcept {
+    return definitions_;
+  }
+
+  /// \brief Author a character definition.
+  ///
+  /// Session state: works before compiling; the definition joins the
+  /// world's catalog at the next apply, in session order (deterministic
+  /// ids). Validation is validate-once (\c AttributeSet / \c
+  /// PersonalityDefinition's posture): an empty name, an attribute outside
+  /// [0, 100] or a trait outside [-100, +100] rejects the whole
+  /// definition — nothing is appended, and out-of-range input is never
+  /// clamped.
+  ///
+  /// \return the session index of the new definition, or \c nullopt when
+  ///   the definition was rejected.
+  std::optional<std::size_t>
+  addCharacterDefinition(std::string name,
+                         const std::array<AttributeValue, kAttributeCount>
+                             &attributes,
+                         const std::array<PersonalityTendency,
+                                          kPersonalityTraitCount> &traits);
+
+  /// \brief Replace an existing definition's name and values.
+  ///
+  /// Re-validates with the same rules as \c addCharacterDefinition; a
+  /// rejection leaves the old definition untouched. In-use definitions
+  /// edit freely — placements reference the index, so the edit lands in
+  /// the next apply (from then on every agent spawns from the edited
+  /// definition; the current world keeps the old one until then — the
+  /// catalog is immutable per world).
+  ///
+  /// \return false when the index is out of range, the definition is
+  ///   deleted, or the input is rejected.
+  bool updateCharacterDefinition(
+      std::size_t index, std::string name,
+      const std::array<AttributeValue, kAttributeCount> &attributes,
+      const std::array<PersonalityTendency, kPersonalityTraitCount> &traits);
+
+  /// \brief Remove a definition.
+  ///
+  /// Refuses (\c Status::kFailure) when any placement references the
+  /// definition — remove or re-place its agents first — and when the
+  /// index is out of range or the definition is already deleted. Removal
+  /// tombstones the slot: the index stays valid for the list's lifetime
+  /// (placements' references never shift), no world definition is issued,
+  /// and \c placeAgent rejects the index.
+  Status removeCharacterDefinition(std::size_t index);
+
+  /// \brief How many placements reference a definition (deletion's guard).
+  ///
+  /// Counts specs whose \c definition is \c index, spawned or not. An
+  /// out-of-range index answers 0.
+  std::size_t characterDefinitionUseCount(std::size_t index) const noexcept;
 
   // --- Perception (time-less probe) ------------------------------------------
 
@@ -589,6 +706,16 @@ class SimSession {
   RebuildReport report_;              ///< Last rebuild (room id mapping).
   std::vector<AgentPlacement> placements_; ///< Transient specs.
   AgentDefinitionId observerDef_ = invalidId<AgentDefinitionId>();
+
+  /// Authored character definitions (SIM-074): session state, in session
+  /// order — the indices placements carry. Tombstoned entries stay in
+  /// place (indices never shift), flagged \c deleted.
+  std::vector<CharacterDefinitionSpec> definitions_;
+  /// Parallel to \c definitions_: the catalog id each live definition
+  /// carries in the **current** world (invalid for tombstoned entries and
+  /// for definitions added since the last apply). Rebuilt with every
+  /// apply; the placement-side answer to "which definition is this".
+  std::vector<AgentDefinitionId> definitionIds_;
   int generation_ = 0;                ///< \c stepPerception calls since apply.
   int turnCount_ = 0;                 ///< Turns started since apply.
 

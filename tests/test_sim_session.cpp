@@ -21,6 +21,7 @@
 
 #include <catch.hpp>
 
+#include <array>
 #include <cstddef>
 #include <string>
 #include <variant>
@@ -1064,4 +1065,294 @@ TEST_CASE("session: the decision surface fails safe without world or agent",
           ObjectiveInsertResult::kInvalidOwner);
   REQUIRE(session.commitDecision(99, SelectionDecision{}) ==
           SelectionCommitResult::kFailed);
+}
+
+// ---------------------------------------------------------------------------
+// Authored character definitions (SIM-074).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// \brief Distinctive-but-valid test values: attributes in enum order
+/// (bravery, intelligence, awareness, strength, agility, stealth,
+/// leadership), traits in enum order (risk preference, sociability,
+/// caution, emotional stability).
+std::array<AttributeValue, kAttributeCount> testAttributes() {
+  return {80, 10, 20, 30, 40, 50, 60};
+}
+std::array<PersonalityTendency, kPersonalityTraitCount> testTraits() {
+  return {15, -25, 35, -45};
+}
+
+} // namespace
+
+TEST_CASE("definitions: authored definitions validate, store in session order, "
+          "and register at apply",
+          "[editor]") {
+  SimSession session;
+  // Authoring works before compiling: definitions are session state.
+  const auto guard =
+      session.addCharacterDefinition("Guard", testAttributes(), testTraits());
+  REQUIRE(guard.has_value());
+  REQUIRE(*guard == 0);
+  const auto scout =
+      session.addCharacterDefinition("Scout", testAttributes(), testTraits());
+  REQUIRE(scout.has_value());
+  REQUIRE(*scout == 1); // Session order: append order is the index.
+  REQUIRE(session.characterDefinitions().size() == 2);
+
+  // Values stored as validated instances, read back through the public API.
+  const CharacterDefinitionSpec &spec = session.characterDefinitions()[0];
+  REQUIRE(spec.name == "Guard");
+  REQUIRE(spec.attributes.get(AttributeKind::kBravery) == 80);
+  REQUIRE(spec.attributes.get(AttributeKind::kLeadership) == 60);
+  REQUIRE(spec.personality.get(PersonalityTraitKind::kRiskPreference) == 15);
+  REQUIRE(spec.personality.get(PersonalityTraitKind::kSociability) == -25);
+  REQUIRE_FALSE(spec.deleted);
+
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+
+  // Placed from the definition, the agent's definition reference resolves
+  // through the catalog to the authored properties — the spawn carried the
+  // authored kind, not the observer placeholder.
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha", *guard)));
+  const AgentPlacement &p = session.placements()[0];
+  REQUIRE(p.spawned);
+  REQUIRE(p.definition == *guard);
+  const CharacterState *cs =
+      findCharacter(*session.world(), p.character);
+  REQUIRE(cs != nullptr);
+  const CharacterDefinition *def =
+      session.world()->catalog().get<CharacterDefinition>(cs->definition);
+  REQUIRE(def != nullptr);
+  REQUIRE(def->name == "Guard");
+  REQUIRE(def->properties.attributes.get(AttributeKind::kBravery) == 80);
+  REQUIRE(def->properties.attributes.get(AttributeKind::kLeadership) == 60);
+  REQUIRE(def->properties.personality.get(PersonalityTraitKind::kCaution) ==
+          35);
+  // The observer definition is still there, distinct from the authored one.
+  REQUIRE(session.observerDefinition().valid());
+  REQUIRE(session.observerDefinition() != cs->definition);
+}
+
+TEST_CASE("definitions: out-of-range and empty inputs are rejected and leave "
+          "nothing",
+          "[editor]") {
+  SimSession session;
+  std::array<AttributeValue, kAttributeCount> attrs = testAttributes();
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits =
+      testTraits();
+
+  // Attributes: both ends of the range, rejected — never clamped.
+  attrs[static_cast<std::size_t>(AttributeKind::kStrength)] = 101;
+  REQUIRE_FALSE(
+      session.addCharacterDefinition("x", attrs, traits).has_value());
+  attrs[static_cast<std::size_t>(AttributeKind::kStrength)] = -1;
+  REQUIRE_FALSE(
+      session.addCharacterDefinition("x", attrs, traits).has_value());
+  attrs[static_cast<std::size_t>(AttributeKind::kStrength)] = 30;
+
+  // Traits: both ends of the bipolar range, rejected.
+  traits[static_cast<std::size_t>(PersonalityTraitKind::kCaution)] = 101;
+  REQUIRE_FALSE(
+      session.addCharacterDefinition("x", attrs, traits).has_value());
+  traits[static_cast<std::size_t>(PersonalityTraitKind::kCaution)] = -101;
+  REQUIRE_FALSE(
+      session.addCharacterDefinition("x", attrs, traits).has_value());
+  traits[static_cast<std::size_t>(PersonalityTraitKind::kCaution)] = 35;
+
+  // An empty name rejects too.
+  REQUIRE_FALSE(session.addCharacterDefinition("", attrs, traits).has_value());
+
+  // Rejected, never half-stored.
+  REQUIRE(session.characterDefinitions().empty());
+
+  // The range endpoints are valid.
+  attrs.fill(0);
+  traits.fill(-100);
+  REQUIRE(
+      session.addCharacterDefinition("low", attrs, traits).has_value());
+  attrs.fill(100);
+  traits.fill(100);
+  REQUIRE(
+      session.addCharacterDefinition("high", attrs, traits).has_value());
+  REQUIRE(session.characterDefinitions().size() == 2);
+}
+
+TEST_CASE("definitions: the observer remains the fallback definition",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+
+  // The default (no definition argument) places from the observer, exactly
+  // as before SIM-074 — the pre-existing call sites are untouched.
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(session.placements()[0].definition == kNoCharacterDefinition);
+  const CharacterState *cs =
+      findCharacter(*session.world(), session.placements()[0].character);
+  REQUIRE(cs != nullptr);
+  REQUIRE(cs->definition == session.observerDefinition());
+}
+
+TEST_CASE("definitions: edits land at the next compile (the spec holds the "
+          "index, not a copy)",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  // Author first, then compile: the definition is in the world from the
+  // start (a definition added after the last apply is not placeable until
+  // the next compile — pinned by its own case below).
+  const auto def =
+      session.addCharacterDefinition("Guard", testAttributes(), testTraits());
+  REQUIRE(def.has_value());
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha", *def)));
+  const CharacterId before = session.placements()[0].character;
+
+  // Edit the definition: new name + new values.
+  std::array<AttributeValue, kAttributeCount> attrs = testAttributes();
+  attrs.fill(70);
+  REQUIRE(session.updateCharacterDefinition(*def, "Warden", attrs,
+                                            testTraits()));
+  // The current world keeps the old definition until the next apply (the
+  // catalog is immutable per world).
+  const CharacterState *cs = findCharacter(*session.world(), before);
+  REQUIRE(cs != nullptr);
+  const CharacterDefinition *old =
+      session.world()->catalog().get<CharacterDefinition>(cs->definition);
+  REQUIRE(old != nullptr);
+  REQUIRE(old->name == "Guard");
+
+  // The recompile re-spawns the agent from the edited definition. (Entity
+  // tokens are world-local: a fresh registry may legitimately re-issue the
+  // same token value, so the respawn is proven through the definition the
+  // new character resolves to, not by token inequality.)
+  session.apply(buffer);
+  REQUIRE(session.placements().size() == 1);
+  const AgentPlacement &p = session.placements()[0];
+  REQUIRE(p.spawned);
+  REQUIRE(p.definition == *def);
+  const CharacterState *cs2 = findCharacter(*session.world(), p.character);
+  REQUIRE(cs2 != nullptr);
+  const CharacterDefinition *edited =
+      session.world()->catalog().get<CharacterDefinition>(cs2->definition);
+  REQUIRE(edited != nullptr);
+  REQUIRE(edited->name == "Warden");
+  REQUIRE(edited->properties.attributes.get(AttributeKind::kBravery) == 70);
+  REQUIRE(edited->properties.attributes.get(AttributeKind::kStrength) == 70);
+}
+
+TEST_CASE("definitions: update rejects out-of-range and leaves the old "
+          "definition untouched",
+          "[editor]") {
+  SimSession session;
+  const auto def =
+      session.addCharacterDefinition("Guard", testAttributes(), testTraits());
+  REQUIRE(def.has_value());
+
+  std::array<AttributeValue, kAttributeCount> attrs = testAttributes();
+  attrs[static_cast<std::size_t>(AttributeKind::kBravery)] = 101;
+  REQUIRE_FALSE(session.updateCharacterDefinition(*def, "Guard", attrs,
+                                                  testTraits()));
+  REQUIRE_FALSE(session.updateCharacterDefinition(*def, "", testAttributes(),
+                                                  testTraits()));
+  REQUIRE_FALSE(session.updateCharacterDefinition(
+      99, "x", testAttributes(), testTraits()));
+  // The old definition is untouched.
+  REQUIRE(session.characterDefinitions()[0].name == "Guard");
+  REQUIRE(session.characterDefinitions()[0].attributes.get(
+              AttributeKind::kBravery) == 80);
+}
+
+TEST_CASE("definitions: deletion refuses in-use definitions and tombstones "
+          "unused ones",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  // Author first, then compile: both definitions are in the world from the
+  // start (a definition added after the last apply is not placeable until
+  // the next compile — pinned by its own case below).
+  const auto guard =
+      session.addCharacterDefinition("Guard", testAttributes(), testTraits());
+  const auto scout =
+      session.addCharacterDefinition("Scout", testAttributes(), testTraits());
+  REQUIRE(guard.has_value());
+  REQUIRE(scout.has_value());
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha", *guard)));
+
+  // In use: refused, and the definition stays.
+  REQUIRE(session.characterDefinitionUseCount(*guard) == 1);
+  REQUIRE_FALSE(ok(session.removeCharacterDefinition(*guard)));
+  REQUIRE(session.characterDefinitions().size() == 2);
+  REQUIRE_FALSE(session.characterDefinitions()[*guard].deleted);
+
+  // Free its agent, then remove: tombstoned — the slot stays (the other
+  // definition's index never shifts), and a second removal is refused.
+  REQUIRE(ok(session.removeAgent(0)));
+  REQUIRE(session.characterDefinitionUseCount(*guard) == 0);
+  REQUIRE(ok(session.removeCharacterDefinition(*guard)));
+  // Tombstone, not erasure: the slot stays for index stability.
+  REQUIRE(session.characterDefinitions().size() == 2);
+  REQUIRE(session.characterDefinitions()[*guard].deleted);
+  REQUIRE(session.characterDefinitions()[*scout].name == "Scout");
+  REQUIRE_FALSE(ok(session.removeCharacterDefinition(*guard)));
+
+  // Placing from a deleted or unknown definition fails; the survivor still
+  // spawns, and the recompile keeps it.
+  REQUIRE_FALSE(ok(session.placeAgent(0, {5, 5}, "x", *guard)));
+  REQUIRE_FALSE(ok(session.placeAgent(0, {5, 5}, "x", 99)));
+  REQUIRE(session.placements().empty());
+  REQUIRE(ok(session.placeAgent(0, {2, 2}, "beta", *scout)));
+  session.apply(buffer);
+  REQUIRE(session.placements().size() == 1);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[0].definition == *scout);
+}
+
+TEST_CASE("definitions: a definition added after the last apply is not "
+          "placeable until the next compile",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+
+  const auto def =
+      session.addCharacterDefinition("Guard", testAttributes(), testTraits());
+  REQUIRE(def.has_value());
+  // The current world's catalog predates the definition: placing from it
+  // fails honestly (Apply & compile first), nothing is appended.
+  REQUIRE_FALSE(ok(session.placeAgent(0, {5, 5}, "alpha", *def)));
+  REQUIRE(session.placements().empty());
+
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha", *def)));
+  REQUIRE(session.placements()[0].spawned);
+}
+
+TEST_CASE("definitions: reset drops the authored definitions (New / Load)",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(session
+              .addCharacterDefinition("Guard", testAttributes(), testTraits())
+              .has_value());
+
+  session.reset();
+  REQUIRE(session.characterDefinitions().empty());
+  REQUIRE_FALSE(session.compiled());
+  // Authoring works again after the reset.
+  REQUIRE(session
+              .addCharacterDefinition("Scout", testAttributes(), testTraits())
+              .has_value());
+  REQUIRE(session.characterDefinitions()[0].name == "Scout");
 }

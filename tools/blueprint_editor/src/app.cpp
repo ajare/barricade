@@ -67,6 +67,7 @@ constexpr const char *kWindowPaths = "Paths";
 constexpr const char *kWindowPerception = "Perception";
 constexpr const char *kWindowDecision = "Decision";
 constexpr const char *kWindowTurn = "Turn";
+constexpr const char *kWindowCharacters = "Characters";
 constexpr const char *kWindowStatus = "Status";
 
 // Phase-4 index of the Objectives system (generatePersonalObjectives) in
@@ -1048,8 +1049,10 @@ void drawModals(AppState &state) {
         state.selectedDoor = -1;
         state.selectedWall = -1;
         state.selectedAgent = -1;
+        state.selectedDefinition = -1;
         state.placeAgentMode = false;
-        state.session.reset(); // Agents are transient; New drops the runtime world.
+        state.session.reset(); // Agents and authored definitions are
+                               // transient; New drops them with the world.
         resetPathTool(state);
         resetDecisionView(state); // Nor decision picks or snapshots.
         state.confirmAction = AppState::ConfirmAction::kNone;
@@ -1289,6 +1292,206 @@ std::string objectiveIdText(ObjectiveId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
 }
 
+// ---------------------------------------------------------------------------
+// Characters panel (SIM-074): authored character definitions.
+//
+// The panel authors the session's definition list (sim_session.hpp's
+// authored character definitions) and drives the two places that read it:
+// the list's selection is what the Place-agent tool places from, and the
+// editor widgets write through to the session (validate-once lives in the
+// library — the sliders are bounded to the valid ranges, so a rejection is
+// the empty-name case in practice). Definitions are session state: they
+// apply at the next Apply & compile, like every other authoring change.
+// ---------------------------------------------------------------------------
+
+void drawCharactersPanel(AppState &state) {
+  // Display labels for the attribute kinds and personality traits, in enum
+  // order (the enums carry the kinds; the shell owns the display strings —
+  // the kSystemLabel pattern). Completeness is compile-checked upstream
+  // (the kAllAttributes/kAllPersonalityTraits static_asserts).
+  static constexpr const char *kAttributeLabel[kAttributeCount] = {
+      "Bravery", "Intelligence", "Awareness", "Strength", "Agility",
+      "Stealth", "Leadership"};
+  static constexpr const char *kTraitLabel[kPersonalityTraitCount] = {
+      "Risk preference", "Sociability", "Caution", "Emotional stability"};
+
+  const auto &defs = state.session.characterDefinitions();
+
+  ImGui::TextDisabled(
+      "Authored character definitions — session state (never serialised).\n"
+      "Place agent places the selected definition; none selected places the\n"
+      "shared Observer. Definitions and edits apply at the next Apply &\n"
+      "compile — placed agents respawn from the edited definition.");
+
+  // --- Selection resolution + draft sync ----------------------------------
+  // Tombstoned and stale indices resolve to "none" (the Observer fallback),
+  // so a deleted definition can never stay selected or be placed from.
+  int sel = state.selectedDefinition;
+  if (sel < 0 || static_cast<std::size_t>(sel) >= defs.size() ||
+      defs[static_cast<std::size_t>(sel)].deleted) {
+    sel = -1;
+    state.selectedDefinition = -1;
+  }
+  if (sel != state.definitionDraftOwner) {
+    // Selection changed: resync the draft from the session's copy (the
+    // session is the validated source of truth; the draft only absorbs
+    // typed values between frames).
+    state.definitionDraftOwner = sel;
+    if (sel >= 0) {
+      const CharacterDefinitionSpec &spec =
+          defs[static_cast<std::size_t>(sel)];
+      state.definitionDraftName = spec.name;
+      for (std::size_t i = 0; i < kAttributeCount; ++i) {
+        state.definitionDraftAttributes[i] =
+            static_cast<int>(spec.attributes.get(kAllAttributes[i]));
+      }
+      for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+        state.definitionDraftTraits[i] =
+            static_cast<int>(spec.personality.get(kAllPersonalityTraits[i]));
+      }
+    } else {
+      state.definitionDraftName.clear();
+    }
+  }
+
+  // --- Add ------------------------------------------------------------------
+  if (ImGui::Button("Add definition")) {
+    // "character-N" over the live definitions (tombstones excluded — names
+    // are diagnostic labels and duplicates are allowed, so the count need
+    // not stay unique). New definitions start neutral; the sliders below
+    // author them.
+    std::size_t live = 0;
+    for (const CharacterDefinitionSpec &d : defs) {
+      live += d.deleted ? 0 : 1;
+    }
+    std::array<AttributeValue, kAttributeCount> neutralAttrs{};
+    neutralAttrs.fill(kNeutralAttributeValue);
+    std::array<PersonalityTendency, kPersonalityTraitCount> neutralTraits{};
+    neutralTraits.fill(kNeutralPersonalityTendency);
+    if (const auto index = state.session.addCharacterDefinition(
+            "character-" + std::to_string(live), neutralAttrs,
+            neutralTraits)) {
+      state.selectedDefinition = static_cast<int>(*index);
+      state.definitionDraftOwner = -1; // Force the draft resync.
+      state.statusMessage =
+          "definition added — Apply & compile to place from it";
+    }
+  }
+
+  // --- List ------------------------------------------------------------------
+  ImGui::Separator();
+  bool anyLive = false;
+  for (const CharacterDefinitionSpec &d : defs) {
+    anyLive = anyLive || !d.deleted;
+  }
+  if (!anyLive) {
+    ImGui::TextDisabled("(no definitions yet — add one, or place agents from "
+                        "the shared Observer)");
+  }
+  for (std::size_t i = 0; i < defs.size(); ++i) {
+    const CharacterDefinitionSpec &spec = defs[i];
+    if (spec.deleted) {
+      continue; // Tombstoned: hidden (the slot stays for index stability).
+    }
+    const bool selected = static_cast<int>(i) == sel;
+    const std::size_t uses = state.session.characterDefinitionUseCount(i);
+    char label[256];
+    std::snprintf(label, sizeof(label), "%s — %zu agent(s)%s",
+                  spec.name.c_str(), uses, uses == 0 ? "" : "  [in use]");
+    if (ImGui::Selectable(label, selected)) {
+      state.selectedDefinition = selected ? -1 : static_cast<int>(i);
+    }
+  }
+
+  // --- Editor (selected definition) ------------------------------------------
+  if (sel < 0) {
+    ImGui::TextDisabled("(select a definition to edit)");
+    return;
+  }
+  ImGui::Separator();
+  // Write-through: the widgets own the draft; anything that differs from
+  // the session's copy goes through updateCharacterDefinition (validate-
+  // once lives in the library; a rejection leaves the session's copy
+  // untouched and says why).
+  char nameBuf[128];
+  std::snprintf(nameBuf, sizeof(nameBuf), "%s",
+                state.definitionDraftName.c_str());
+  if (ImGui::InputText("Name", nameBuf, IM_ARRAYSIZE(nameBuf))) {
+    state.definitionDraftName = nameBuf;
+  }
+
+  ImGui::Text("Attributes (0–100)");
+  for (std::size_t i = 0; i < kAttributeCount; ++i) {
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::SliderInt(kAttributeLabel[i], &state.definitionDraftAttributes[i],
+                     static_cast<int>(kMinAttributeValue),
+                     static_cast<int>(kMaxAttributeValue));
+  }
+
+  ImGui::Text("Personality (−100…+100)");
+  for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::SliderInt(kTraitLabel[i], &state.definitionDraftTraits[i],
+                     static_cast<int>(kMinPersonalityTendency),
+                     static_cast<int>(kMaxPersonalityTendency));
+  }
+
+  // Write through when the draft differs from the session's copy (value
+  // equality against the validated instances is the honest "changed" test).
+  const CharacterDefinitionSpec &spec = defs[static_cast<std::size_t>(sel)];
+  std::array<AttributeValue, kAttributeCount> attrs{};
+  for (std::size_t i = 0; i < kAttributeCount; ++i) {
+    attrs[i] =
+        static_cast<AttributeValue>(state.definitionDraftAttributes[i]);
+  }
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+    traits[i] =
+        static_cast<PersonalityTendency>(state.definitionDraftTraits[i]);
+  }
+  bool draftDiffers = state.definitionDraftName != spec.name;
+  for (std::size_t i = 0; i < kAttributeCount && !draftDiffers; ++i) {
+    draftDiffers = attrs[i] != spec.attributes.get(kAllAttributes[i]);
+  }
+  for (std::size_t i = 0; i < kPersonalityTraitCount && !draftDiffers; ++i) {
+    draftDiffers =
+        traits[i] != spec.personality.get(kAllPersonalityTraits[i]);
+  }
+  if (draftDiffers &&
+      !state.session.updateCharacterDefinition(
+          static_cast<std::size_t>(sel), state.definitionDraftName, attrs,
+          traits)) {
+    state.statusMessage =
+        "definition not updated — the name cannot be empty";
+  }
+
+  // Delete — the session refuses while in use (the guard lives there); the
+  // button is disabled up front so the refusal is rare, not routine.
+  const std::size_t uses =
+      state.session.characterDefinitionUseCount(static_cast<std::size_t>(sel));
+  if (uses != 0) {
+    ImGui::BeginDisabled();
+  }
+  const bool removeClicked = ImGui::Button("Delete definition");
+  if (uses != 0) {
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("in use by %zu agent(s) — remove or re-place them "
+                        "first",
+                        uses);
+  }
+  if (removeClicked) {
+    if (ok(state.session.removeCharacterDefinition(
+            static_cast<std::size_t>(sel)))) {
+      state.selectedDefinition = -1;
+      state.definitionDraftOwner = -1;
+      state.statusMessage = "definition removed";
+    } else {
+      state.statusMessage =
+          "definition in use — remove or re-place its agents first";
+    }
+  }
+}
+
 void drawPerceptionPanel(AppState &state) {
   if (!state.compiled) {
     ImGui::TextDisabled("Compile a blueprint, then place agents\n"
@@ -1333,12 +1536,25 @@ void drawPerceptionPanel(AppState &state) {
     if (placements.empty()) {
       ImGui::TextDisabled("(none — use the Place agent toggle)");
     }
+    // The definition each agent was placed from (SIM-074): the shared
+    // Observer is the fallback; a stale or tombstoned index reads as "?"
+    // (deletion refuses while in use, so it should not occur).
+    const auto &defs = state.session.characterDefinitions();
+    auto definitionNameOf = [&defs](const AgentPlacement &p) -> const char * {
+      if (p.definition == kNoCharacterDefinition) {
+        return "Observer";
+      }
+      return p.definition < defs.size() && !defs[p.definition].deleted
+                 ? defs[p.definition].name.c_str()
+                 : "?";
+    };
     for (std::size_t i = 0; i < placements.size(); ++i) {
       const AgentPlacement &p = placements[i];
       const bool selected = static_cast<int>(i) == state.selectedAgent;
       char label[192];
-      std::snprintf(label, sizeof(label), "%s%s",
+      std::snprintf(label, sizeof(label), "%s (%s)%s",
                     p.label.empty() ? "<agent>" : p.label.c_str(),
+                    definitionNameOf(p),
                     p.spawned ? "" : "  [not placed]");
       if (ImGui::Selectable(label, selected)) {
         state.selectedAgent = selected ? -1 : static_cast<int>(i);
@@ -2762,6 +2978,10 @@ int runApp(const std::string &loadPath) {
         // group), so the simulation views stay one docked region.
         ImGui::DockBuilderDockWindow(kWindowDecision, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowTurn, perceptionId);
+        // Characters panel (SIM-074): authored character definitions — a
+        // tab with the simulation views too (it is what Place agent places
+        // from, and it is authored session state like the placements).
+        ImGui::DockBuilderDockWindow(kWindowCharacters, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
         ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
         ImGui::DockBuilderDockWindow(kWindowPaths, pathsId);
@@ -2826,6 +3046,14 @@ int runApp(const std::string &loadPath) {
     // Perception / Decision).
     ImGui::Begin(kWindowTurn);
     drawTurnPanel(state);
+    ImGui::End();
+
+    // Characters panel: authored character definitions (SIM-074) — the cast
+    // Place agent places from (a tab with the simulation views). Not gated
+    // on compiling: definitions are session state, authored before or after
+    // the compile they take effect at.
+    ImGui::Begin(kWindowCharacters);
+    drawCharactersPanel(state);
     ImGui::End();
 
     // Status bar.

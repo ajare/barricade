@@ -258,8 +258,10 @@ a fresh `WorldState`* — worlds are non-movable and their blueprints only
 grow, so the session rebuilds rather than mutates. It replays the report's
 rooms and doors into the world's blueprint in ascending id order (so the
 re-issued `RoomId`s match `RebuildReport.roomIds`), compiles the environment,
-adds the shared **Observer** character definition, subscribes the observation
-collector *and* the turn event collector to the new bus, installs the world-
+adds the shared **Observer** character definition, registers the **authored
+character definitions** (SIM-074 — session state; see below), subscribes the
+observation collector *and* the turn event collector to the new bus, installs
+the world-
 level recipe — the **knowledge subscriber** (`installKnowledge`, SIM-014 —
 so each turn's observations also become the observing agents' durable
 beliefs), the **action executor's stamps** (`installActionExecutor`,
@@ -274,17 +276,43 @@ read the environment through it (`state.env()`), replacing the old standalone
 
 ### Transient placements
 
-A placement is a spec — `{ label, bufferRoom, position }` plus its spawned
-character and a flag/error — stored as **session state, not document state**,
-and re-applied after every rebuild. Each spawns via `spawnCharacter`, which
-validates strictly-interior placement for free; a spec whose position no
-longer lands inside its room (edited, or skipped as invalid) is **kept and
-flagged**, never silently dropped, matching the editor's keep-and-flag rule.
-The spec is the **spawn definition**: turns move the *live* character away
-from it, and the viewport draws — and picks — the live position while the
-Inspector readout shows both. Removing a room drops its agents and re-indexes
-the survivors exactly as `EditBuffer::removeRoom` does. Agents are never
-written to the file; New/Open reset them.
+A placement is a spec — `{ label, bufferRoom, position, definition }` plus
+its spawned character and a flag/error — stored as **session state, not
+document state**, and re-applied after every rebuild. `definition` is the
+index of an **authored character definition** (below) or the sentinel for the
+shared Observer; each spawns via `spawnCharacter`, which validates
+strictly-interior placement for free; a spec whose position no longer lands
+inside its room (edited, or skipped as invalid) is **kept and flagged**,
+never silently dropped, matching the editor's keep-and-flag rule. The spec is
+the **spawn definition**: turns move the *live* character away from it, and
+the viewport draws — and picks — the live position while the Inspector
+readout shows both. Removing a room drops its agents and re-indexes the
+survivors exactly as `EditBuffer::removeRoom` does. Agents are never written
+to the file; New/Open reset them.
+
+### Authored character definitions (SIM-074)
+
+The **Characters** panel authors character definitions — name, seven
+attributes (0–100), four personality traits (−100…+100) — as **session state,
+never serialised** (the blueprint v1 format is rooms + doors only). The
+library owns the list (`SimSession::addCharacterDefinition` /
+`updateCharacterDefinition` / `removeCharacterDefinition`): validation is
+validate-once (`AttributeSet`/`PersonalityDefinition`'s posture — an empty
+name or one out-of-range value rejects the whole definition, never clamped),
+and placements reference definitions by **session index**, never by the
+world's `AgentDefinitionId`. At **Apply & compile** every live definition is
+registered into the fresh world's catalog in session order (deterministic
+ids; the Observer stays first), and every placement re-spawns from its
+(possibly edited) definition — the spec holds the index, not a copy, so
+edits land on the next compile. Deletion **refuses while in use** (remove or
+re-place the agents first) and tombstones the slot otherwise — indices never
+shift, so placement references stay valid. A definition added after the last
+compile is not in the current world yet: placing from it fails honestly
+until the next Apply & compile. The shared **Observer** definition remains
+the fallback — a placement without an authored definition (the pre-SIM-074
+call shape, and the Place-agent tool's choice when nothing is selected)
+spawns from it, bit-identically. The Perception panel's agent list shows
+each agent's definition name beside its label.
 
 ### Placement, turns and orders
 
@@ -460,15 +488,17 @@ filename is an error, not a silent fallthrough.
 
 ### Panels
 
-One window, seven dockable panels (drag/float freely; the layout is applied
+One window, eight dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
 **Perception** (agent list + orders + observation and turn logs +
 knowledge), **Decision** (wants + the decision probe + planner + action
 vocabulary; tabbed with Perception; hidden until the turn walk reaches the
 Objectives system), **Turn** (the scheduler's turn
-lifecycle, phase by phase; tabbed with Perception and Decision), **Status**
-(counts, dirty flags, last message).
+lifecycle, phase by phase; tabbed with Perception and Decision),
+**Characters** (authored character definitions — the cast Place agent places
+from; tabbed with the simulation views), **Status** (counts, dirty flags,
+last message).
 
 ### Menu bar
 
@@ -512,7 +542,9 @@ otherwise leave a vertex following the mouse with no button held.
 ### Toolbar
 
 **Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
-**Place agent** (toggle the click-to-place tool) · **Step turn** (run one
+**Place agent** (toggle the click-to-place tool; it places the **Characters**
+panel's selected definition, or the shared Observer when none is selected) ·
+**Step turn** (run one
 canonical turn — the scheduler's full lifecycle, resolved; it *completes an
 in-progress Turn-panel walk* rather than starting a second driver on the
 same world). Both observation actions are gated on a clean compile
