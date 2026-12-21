@@ -52,6 +52,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator> // std::size (the label arrays' completeness anchors).
 #include <map>
 #include <string>
 #include <vector>
@@ -69,6 +70,7 @@ constexpr const char *kWindowPaths = "Paths";
 constexpr const char *kWindowPerception = "Perception";
 constexpr const char *kWindowDecision = "Decision";
 constexpr const char *kWindowTurn = "Turn";
+constexpr const char *kWindowState = "State";
 constexpr const char *kWindowCharacters = "Characters";
 constexpr const char *kWindowStatus = "Status";
 
@@ -128,6 +130,44 @@ const char *relationshipDimensionName(RelationshipDimension dimension) {
     break; // Sentinel: never a real dimension.
   }
   return "unknown";
+}
+
+// Display labels for the attribute kinds and personality traits, in enum
+// order (the enums carry the kinds; the shell owns the display strings —
+// the kSystemLabel pattern). Shared by the Characters panel (the authoring
+// side) and the State panel's Authored section (the read side), so a label
+// exists exactly once (the relationshipDimensionName discipline).
+// Completeness is anchored here: the arrays carry no explicit size (the
+// size IS the initializer count), so an eighth attribute — or a fifth
+// trait — fails to compile rather than zero-filling a null label. The
+// core's kAllAttributes / kAllPersonalityTraits static_asserts do the
+// same for the enums themselves.
+constexpr const char *kAttributeLabel[] = {
+    "Bravery", "Intelligence", "Awareness", "Strength", "Agility",
+    "Stealth", "Leadership"};
+static_assert(std::size(kAttributeLabel) == kAttributeCount,
+              "one display label per attribute kind, in kAllAttributes order");
+constexpr const char *kTraitLabel[] = {
+    "Risk preference", "Sociability", "Caution", "Emotional stability"};
+static_assert(std::size(kTraitLabel) == kPersonalityTraitCount,
+              "one display label per personality trait, in "
+              "kAllPersonalityTraits order");
+
+/// \brief The definition a placement was placed from, as a display name —
+/// the single placement->definition-name mapping for the editor (the
+/// perception panel's agent list and the State panel's Authored section
+/// share it). The shared Observer is the fallback; a stale or tombstoned
+/// index reads as "?" (deletion refuses while in use, so it should not
+/// occur).
+const char *characterDefinitionName(
+    const std::vector<CharacterDefinitionSpec> &defs,
+    const AgentPlacement &p) {
+  if (p.definition == kNoCharacterDefinition) {
+    return "Observer";
+  }
+  return p.definition < defs.size() && !defs[p.definition].deleted
+             ? defs[p.definition].name.c_str()
+             : "?";
 }
 
 /// \brief Reset the relationship draft's picks and owner stamps (SIM-076).
@@ -196,7 +236,7 @@ std::string compileSummary(const RebuildReport &report,
                 env.walls().size(), env.doorsRuntime().size());
   std::string out = buf;
   if (!report.clean()) {
-    out += " — skipped: " + report.messages.front();
+    out += " - skipped: " + report.messages.front();
     if (report.messages.size() > 1) {
       out += " (+" + std::to_string(report.messages.size() - 1) + " more)";
     }
@@ -277,7 +317,7 @@ void applyAndCompile(AppState &state) {
       state.buffer.doorCount() - state.report().skippedDoors;
   if (state.env().doorsRuntime().size() != acceptedDoors) {
     state.statusMessage +=
-        " — WARNING: compiled door count does not match accepted doors";
+        " - WARNING: compiled door count does not match accepted doors";
   }
 }
 
@@ -307,7 +347,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.statusMessage = "loaded " + path + " (" +
                         std::to_string(state.buffer.roomCount()) + " room(s), " +
                         std::to_string(state.buffer.doorCount()) +
-                        " door(s)) — Apply & compile to see it";
+                        " door(s)) - Apply & compile to see it";
   // Fit once the viewport panel reports its real size: a startup load
   // runs before the first frame, when the size is still a placeholder.
   state.cameraFitPending = true;
@@ -564,7 +604,7 @@ void drawToolbar(AppState &state) {
     state.statusMessage =
         state.placeAgentMode
             ? (canPlace ? "place agent: click inside a room"
-                        : "place agent: on — Apply & compile to place")
+                        : "place agent: on - Apply & compile to place")
             : "place agent: off";
   }
   ImGui::SameLine();
@@ -631,7 +671,7 @@ void drawBlueprintTree(AppState &state) {
       }
     }
     if (state.buffer.roomCount() == 0) {
-      ImGui::TextDisabled("(no rooms — Add room, or Load a file)");
+      ImGui::TextDisabled("(no rooms - Add room, or Load a file)");
     }
     ImGui::TreePop();
   }
@@ -667,7 +707,7 @@ void drawBlueprintTree(AppState &state) {
       }
     }
     if (state.buffer.doorCount() == 0) {
-      ImGui::TextDisabled("(no doors — click a shared edge in the viewport)");
+      ImGui::TextDisabled("(no doors - click a shared edge in the viewport)");
     }
     ImGui::TreePop();
   }
@@ -786,7 +826,7 @@ void drawPathsPanel(AppState &state) {
   switch (result.status) {
   case PathResult::kOk:
     ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f),
-                       "Route found — total cost %.2f", liveTotal);
+                       "Route found - total cost %.2f", liveTotal);
     break;
   case PathResult::kNoRoute:
     ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.4f, 1.0f), "No route");
@@ -798,7 +838,7 @@ void drawPathsPanel(AppState &state) {
   ImGui::TextDisabled("%s", result.message.c_str());
   if (state.bufferDirty) {
     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
-                       "Stale — buffer is newer than the last compile");
+                       "Stale - buffer is newer than the last compile");
   }
   if (result.status != PathResult::kOk) {
     return;
@@ -971,9 +1011,9 @@ void drawInspector(AppState &state) {
         ImGui::TextDisabled("(recompiling resets every status to closed)");
       } else if (state.compiled && state.bufferDirty) {
         ImGui::TextDisabled(
-            "Stale — Apply & compile to refresh door status.");
+            "Stale - Apply & compile to refresh door status.");
       } else {
-        ImGui::TextDisabled("Not compiled — Apply & compile to toggle status.");
+        ImGui::TextDisabled("Not compiled - Apply & compile to toggle status.");
       }
 
       if (ImGui::Button("Remove door")) {
@@ -994,7 +1034,7 @@ void drawInspector(AppState &state) {
     char header[64];
     std::snprintf(header, sizeof(header), "Wall %zu", w);
     if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen)) {
-      ImGui::TextDisabled("Runtime geometry — compiled from the rooms, "
+      ImGui::TextDisabled("Runtime geometry - compiled from the rooms, "
                           "read-only.");
       char row[96];
       std::snprintf(row, sizeof(row), "Start: (%.2f, %.2f)",
@@ -1382,23 +1422,16 @@ std::string objectiveIdText(ObjectiveId id) {
 // ---------------------------------------------------------------------------
 
 void drawCharactersPanel(AppState &state) {
-  // Display labels for the attribute kinds and personality traits, in enum
-  // order (the enums carry the kinds; the shell owns the display strings —
-  // the kSystemLabel pattern). Completeness is compile-checked upstream
-  // (the kAllAttributes/kAllPersonalityTraits static_asserts).
-  static constexpr const char *kAttributeLabel[kAttributeCount] = {
-      "Bravery", "Intelligence", "Awareness", "Strength", "Agility",
-      "Stealth", "Leadership"};
-  static constexpr const char *kTraitLabel[kPersonalityTraitCount] = {
-      "Risk preference", "Sociability", "Caution", "Emotional stability"};
+  // The attribute/trait display labels are file-scope now (the Characters
+  // panel and the State panel share them — see kAttributeLabel above).
 
   const auto &defs = state.session.characterDefinitions();
 
   ImGui::TextDisabled(
-      "Authored character definitions — session state (never serialised).\n"
+      "Authored character definitions - session state (never serialised).\n"
       "Place agent places the selected definition; none selected places the\n"
       "shared Observer. Definitions and edits apply at the next Apply &\n"
-      "compile — placed agents respawn from the edited definition.");
+      "compile - placed agents respawn from the edited definition.");
 
   // --- Selection resolution + draft sync ----------------------------------
   // Tombstoned and stale indices resolve to "none" (the Observer fallback),
@@ -1451,7 +1484,7 @@ void drawCharactersPanel(AppState &state) {
       state.selectedDefinition = static_cast<int>(*index);
       state.definitionDraftOwner = -1; // Force the draft resync.
       state.statusMessage =
-          "definition added — Apply & compile to place from it";
+          "definition added - Apply & compile to place from it";
     }
   }
 
@@ -1462,7 +1495,7 @@ void drawCharactersPanel(AppState &state) {
     anyLive = anyLive || !d.deleted;
   }
   if (!anyLive) {
-    ImGui::TextDisabled("(no definitions yet — add one, or place agents from "
+    ImGui::TextDisabled("(no definitions yet - add one, or place agents from "
                         "the shared Observer)");
   }
   for (std::size_t i = 0; i < defs.size(); ++i) {
@@ -1473,7 +1506,7 @@ void drawCharactersPanel(AppState &state) {
     const bool selected = static_cast<int>(i) == sel;
     const std::size_t uses = state.session.characterDefinitionUseCount(i);
     char label[256];
-    std::snprintf(label, sizeof(label), "%s — %zu agent(s)%s",
+    std::snprintf(label, sizeof(label), "%s - %zu agent(s)%s",
                   spec.name.c_str(), uses, uses == 0 ? "" : "  [in use]");
     if (ImGui::Selectable(label, selected)) {
       state.selectedDefinition = selected ? -1 : static_cast<int>(i);
@@ -1497,7 +1530,7 @@ void drawCharactersPanel(AppState &state) {
     state.definitionDraftName = nameBuf;
   }
 
-  ImGui::Text("Attributes (0–100)");
+  ImGui::Text("Attributes (0-100)");
   for (std::size_t i = 0; i < kAttributeCount; ++i) {
     ImGui::SetNextItemWidth(160.0f);
     ImGui::SliderInt(kAttributeLabel[i], &state.definitionDraftAttributes[i],
@@ -1505,7 +1538,7 @@ void drawCharactersPanel(AppState &state) {
                      static_cast<int>(kMaxAttributeValue));
   }
 
-  ImGui::Text("Personality (−100…+100)");
+  ImGui::Text("Personality (-100...+100)");
   for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
     ImGui::SetNextItemWidth(160.0f);
     ImGui::SliderInt(kTraitLabel[i], &state.definitionDraftTraits[i],
@@ -1539,7 +1572,7 @@ void drawCharactersPanel(AppState &state) {
           static_cast<std::size_t>(sel), state.definitionDraftName, attrs,
           traits)) {
     state.statusMessage =
-        "definition not updated — the name cannot be empty";
+        "definition not updated - the name cannot be empty";
   }
 
   // Delete — the session refuses while in use (the guard lives there); the
@@ -1552,7 +1585,7 @@ void drawCharactersPanel(AppState &state) {
   const bool removeClicked = ImGui::Button("Delete definition");
   if (uses != 0) {
     ImGui::EndDisabled();
-    ImGui::TextDisabled("in use by %zu agent(s) — remove or re-place them "
+    ImGui::TextDisabled("in use by %zu agent(s) - remove or re-place them "
                         "first",
                         uses);
   }
@@ -1564,7 +1597,7 @@ void drawCharactersPanel(AppState &state) {
       state.statusMessage = "definition removed";
     } else {
       state.statusMessage =
-          "definition in use — remove or re-place its agents first";
+          "definition in use - remove or re-place its agents first";
     }
   }
 }
@@ -1611,27 +1644,20 @@ void drawPerceptionPanel(AppState &state) {
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Agents", ImGuiTreeNodeFlags_DefaultOpen)) {
     if (placements.empty()) {
-      ImGui::TextDisabled("(none — use the Place agent toggle)");
+      ImGui::TextDisabled("(none - use the Place agent toggle)");
     }
     // The definition each agent was placed from (SIM-074): the shared
     // Observer is the fallback; a stale or tombstoned index reads as "?"
-    // (deletion refuses while in use, so it should not occur).
-    const auto &defs = state.session.characterDefinitions();
-    auto definitionNameOf = [&defs](const AgentPlacement &p) -> const char * {
-      if (p.definition == kNoCharacterDefinition) {
-        return "Observer";
-      }
-      return p.definition < defs.size() && !defs[p.definition].deleted
-                 ? defs[p.definition].name.c_str()
-                 : "?";
-    };
+    // (deletion refuses while in use, so it should not occur). The naming
+    // is file-scope now — the State panel's Authored section shares it.
     for (std::size_t i = 0; i < placements.size(); ++i) {
       const AgentPlacement &p = placements[i];
       const bool selected = static_cast<int>(i) == state.selectedAgent;
       char label[192];
       std::snprintf(label, sizeof(label), "%s (%s)%s",
                     p.label.empty() ? "<agent>" : p.label.c_str(),
-                    definitionNameOf(p),
+                    characterDefinitionName(state.session.characterDefinitions(),
+                                            p),
                     p.spawned ? "" : "  [not placed]");
       if (ImGui::Selectable(label, selected)) {
         state.selectedAgent = selected ? -1 : static_cast<int>(i);
@@ -1747,7 +1773,7 @@ void drawPerceptionPanel(AppState &state) {
                     draftSeed))) {
               // The live readout above shows the new values from the next
               // frame; fear decays from the next turn (the recovery tick).
-              state.statusMessage = "seed applied — re-seeds at every compile";
+              state.statusMessage = "seed applied - re-seeds at every compile";
             } else {
               // Unreachable with bounded sliders; snap back honestly anyway.
               // The message stays cause-neutral: seedState fails on an
@@ -1755,14 +1781,14 @@ void drawPerceptionPanel(AppState &state) {
               state.seedDraftFear = static_cast<int>(sel.seed.fear);
               state.seedDraftHealth = static_cast<int>(sel.seed.health);
               state.seedDraftFatigue = static_cast<int>(sel.seed.fatigue);
-              state.statusMessage = "seed not applied — invalid index or value";
+              state.statusMessage = "seed not applied - invalid index or value";
             }
           }
         } else {
           // The library's contract: seeds need a placed agent — unspawned
           // placements refuse them (the spec stays untouched).
           ImGui::TextDisabled(
-              "    (not placed — fix the room, recompile, then seed)");
+              "    (not placed - fix the room, recompile, then seed)");
         }
       }
       if (ImGui::Button("Delete selected agent")) {
@@ -1776,7 +1802,7 @@ void drawPerceptionPanel(AppState &state) {
         // relationship cleanup subscriber acts on the destroy at the next
         // resolve too: the survivor's maps go clean with the knowledge.
         state.statusMessage =
-            "agent removed — knowledge of it clears on the next turn";
+            "agent removed - knowledge of it clears on the next turn";
       }
     }
     ImGui::TreePop();
@@ -1811,7 +1837,7 @@ void drawPerceptionPanel(AppState &state) {
         // contract, extended to pairs): fix the room, recompile, then
         // author.
         ImGui::TextDisabled(
-            "(not placed — fix the room, recompile, then author)");
+            "(not placed - fix the room, recompile, then author)");
       } else {
         auto agentLabelOf = [&placements](std::size_t index) -> const char * {
           if (index >= placements.size()) {
@@ -1970,7 +1996,7 @@ void drawPerceptionPanel(AppState &state) {
             }
             if (allOk) {
               state.statusMessage =
-                  "relationship applied — re-applies at every compile";
+                  "relationship applied - re-applies at every compile";
             } else {
               // Unreachable with bounded sliders and a validated target;
               // force the next frame's resync (snap back to the specs) and
@@ -1978,7 +2004,7 @@ void drawPerceptionPanel(AppState &state) {
               state.relDraftAgentOwner = -1;
               state.relDraftTargetOwner = -1;
               state.statusMessage =
-                  "relationship not applied — invalid index or value";
+                  "relationship not applied - invalid index or value";
             }
           }
         } else {
@@ -2026,7 +2052,7 @@ void drawPerceptionPanel(AppState &state) {
               kb->known.size() == 1u ? "y" : "ies", kb->knownRooms.size(),
               kb->observations.size());
           if (kb->known.empty() && kb->observations.empty()) {
-            ImGui::TextDisabled("(nothing yet — Step turn)");
+            ImGui::TextDisabled("(nothing yet - Step turn)");
           }
           const SimTimePoint now = state.session.world()->now();
           // Belief index: one row per known entity (ascending token order —
@@ -2043,7 +2069,7 @@ void drawPerceptionPanel(AppState &state) {
             const bool stale =
                 factIsStale(known, KnowledgeFact::kPosition, now) ||
                 factIsStale(known, KnowledgeFact::kRoom, now);
-            ImGui::BulletText("%s — %s · (%.1f, %.1f) · age %.0fs · conf "
+            ImGui::BulletText("%s - %s · (%.1f, %.1f) · age %.0fs · conf "
                               "%.2f%s",
                               label, roomNameOf(known.lastKnownRoom),
                               known.lastKnownPosition.x,
@@ -2068,7 +2094,7 @@ void drawPerceptionPanel(AppState &state) {
           const std::size_t total = kb->observations.size();
           const std::size_t shown = std::min(total, kLogShown);
           if (total > shown) {
-            ImGui::TextDisabled("… %zu earlier record(s)", total - shown);
+            ImGui::TextDisabled("... %zu earlier record(s)", total - shown);
           }
           for (std::size_t n = 0; n < shown; ++n) {
             const Observation &o = kb->observations[total - 1 - n];
@@ -2092,7 +2118,7 @@ void drawPerceptionPanel(AppState &state) {
   if (ImGui::TreeNodeEx("Observations (last turn)",
                         ImGuiTreeNodeFlags_DefaultOpen)) {
     if (observations.empty()) {
-      ImGui::TextDisabled("(none — Step turn)");
+      ImGui::TextDisabled("(none - Step turn)");
     } else {
       for (const Observation &o : observations) {
         const auto lab = labelById.find(o.observer);
@@ -2123,7 +2149,7 @@ void drawPerceptionPanel(AppState &state) {
                         ImGuiTreeNodeFlags_DefaultOpen)) {
     const auto &log = state.session.turnLog();
     if (log.empty()) {
-      ImGui::TextDisabled("(none — Step turn)");
+      ImGui::TextDisabled("(none - Step turn)");
     } else {
       // The M3 legend (SIM-077): the events record what moved, not why
       // (the payloads are cause-agnostic by design — the producer knows,
@@ -2152,7 +2178,7 @@ void drawPerceptionPanel(AppState &state) {
       const std::size_t total = log.size();
       const std::size_t shown = std::min(total, kLogShown);
       if (total > shown) {
-        ImGui::TextDisabled("… %zu earlier event(s)", total - shown);
+        ImGui::TextDisabled("... %zu earlier event(s)", total - shown);
       }
       for (std::size_t n = total - shown; n < total; ++n) {
         const TurnEventCollector::Entry &entry = log[n];
@@ -2197,7 +2223,7 @@ void drawPerceptionPanel(AppState &state) {
           // objective + the reason): no label can be routed, so the line
           // names the objective and the reason only.
           text = "selected objective " + objectiveIdText(e->objective) +
-                 " — " + selectionReasonName(e->reason);
+                 " - " + selectionReasonName(e->reason);
         } else if (const PsychologyChanged *e =
                        std::get_if<PsychologyChanged>(&entry.event)) {
           // The M3 state family (SIM-077): cause-agnostic delta readouts —
@@ -2627,7 +2653,7 @@ void drawDecisionPanel(AppState &state) {
   }
   ImGui::Text("Decision view   ·   %s", selectedLabel.c_str());
   if (!canAct) {
-    ImGui::TextDisabled("Stale — Apply & compile to act");
+    ImGui::TextDisabled("Stale - Apply & compile to act");
   }
 
   // --- Objectives (holdings, selected agent) ---------------------------------
@@ -2645,7 +2671,7 @@ void drawDecisionPanel(AppState &state) {
       const ObjectiveSet *set = state.session.holdings(selIndex);
       if (set == nullptr) {
         ImGui::TextDisabled(
-            "(holds nothing — issue one below, generate, or run the chain)");
+            "(holds nothing - issue one below, generate, or run the chain)");
       } else {
         auto drawEntry = [&targetText](const ObjectiveEntry &entry) {
           ImGui::BulletText(
@@ -2764,7 +2790,7 @@ void drawDecisionPanel(AppState &state) {
         break;
       }
       case ObjectiveType::kStay:
-        ImGui::TextDisabled("(no target — staying put)");
+        ImGui::TextDisabled("(no target - staying put)");
         break;
       case ObjectiveType::kInvestigate:
         ImGui::DragFloat("Point x##decision", &state.decisionPoint.x, 0.5f,
@@ -2842,7 +2868,7 @@ void drawDecisionPanel(AppState &state) {
                   state.session.world()->actions().get(step.action);
               const char *kind =
                   def != nullptr ? actionKindName(def->kind) : "<action>";
-              std::string param = "—";
+              std::string param = "-";
               if (const RoomParameter *p =
                       std::get_if<RoomParameter>(&step.parameter)) {
                 param = roomNameOf(p->room);
@@ -2857,7 +2883,7 @@ void drawDecisionPanel(AppState &state) {
                              std::get_if<EntityParameter>(&step.parameter)) {
                 param = agentLabelOf(p->entity);
               }
-              ImGui::BulletText("%zu. %s → %s · cost %.2f", i + 1, kind,
+              ImGui::BulletText("%zu. %s -> %s · cost %.2f", i + 1, kind,
                                 param.c_str(),
                                 static_cast<double>(step.cost));
             }
@@ -3143,7 +3169,7 @@ void drawDecisionPanel(AppState &state) {
         ImGui::Separator();
         if (state.probeGenerated.empty()) {
           ImGui::TextDisabled(
-              "pooled: none — with a free slot the new objective commits "
+              "pooled: none - with a free slot the new objective commits "
               "straight into Objectives; the pool only fills when the set "
               "is full");
         } else {
@@ -3270,6 +3296,199 @@ void drawDecisionPanel(AppState &state) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// State panel (SIM-078)
+// ---------------------------------------------------------------------------
+
+void drawStatePanel(AppState &state) {
+  // The face of M3: the selected agent's live state, the dynamics SIM-077
+  // made readable, readable by eye. Four sections — Psychology, Condition,
+  // Relationships, Authored — all queried per frame through SIM-077's
+  // session helpers (never cached), so every readout traces to a public
+  // query and none is re-derived here. Pure inspection: nothing in this
+  // panel writes, so the selection is never gated and reads fail safe
+  // against a stale buffer like the rest of the simulation view. The
+  // no-selection and no-world states are facts, not errors (the
+  // holdings-panel precedent).
+  //
+  // Rendered strings stay ASCII plus the middle dot (the default font
+  // covers ASCII + Latin-1 only — an em dash would render as a fallback
+  // glyph; the same rule the perception header's "·" already follows).
+
+  if (!state.compiled) {
+    ImGui::TextDisabled("not compiled - Apply & compile to read an agent's\n"
+                        "live state (Psychology, Condition, Relationships,\n"
+                        "Authored).");
+    return;
+  }
+
+  const auto &placements = state.session.placements();
+  const bool hasSelection =
+      state.selectedAgent >= 0 &&
+      state.selectedAgent < static_cast<int>(placements.size());
+  if (!hasSelection) {
+    ImGui::Text("State   ·   no agent selected");
+    ImGui::TextDisabled("(pick an agent in the Perception panel's Agents\n"
+                        "list - this panel only reads; it never writes)");
+    return;
+  }
+
+  const std::size_t selIndex = static_cast<std::size_t>(state.selectedAgent);
+  const AgentPlacement &sel = placements[selIndex];
+  ImGui::Text("State   ·   %s",
+              sel.label.empty() ? "<agent>" : sel.label.c_str());
+
+  if (!sel.spawned || !sel.character.valid()) {
+    // A fact, not an error: the placement exists but never spawned into
+    // the world, so there is no live state to read — the helpers answer
+    // nullopt/empty for exactly this, and the panel says so rather than
+    // pretending the read failed.
+    ImGui::TextDisabled("(not placed - no live state to read)");
+    if (!sel.error.empty()) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+      ImGui::TextWrapped("    %s", sel.error.c_str());
+      ImGui::PopStyleColor();
+    }
+    return;
+  }
+
+  // --- Psychology -----------------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Psychology", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (const auto psych = state.session.agentPsychology(selIndex)) {
+      // The value and its fraction: the readout carries both (the
+      // fraction is the decision seam's resolver's own arithmetic — the
+      // panel shows what the helper answers, it does not recompute it).
+      // The scale cap is the public constant, read from its source — the
+      // same honesty rule as the condition gates below.
+      ImGui::Text("Fear   %d / %d   ·   fraction %.2f",
+                  static_cast<int>(psych->fear),
+                  static_cast<int>(kMaxPsychologyValue),
+                  static_cast<double>(psych->fearFraction));
+    } else {
+      // The helper's fail-safe contract: unreachable for a spawned
+      // character in practice, answered honestly if it ever happens.
+      ImGui::TextDisabled("(no live psychology - fail-safe read)");
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Condition -------------------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Condition", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (const auto cond = state.session.agentCondition(selIndex)) {
+      // The action gates marked in place — the public constants themselves
+      // (physical_condition.hpp; the same honesty argument as the
+      // perception-range circle: the gates the sim actually applies, read
+      // from their source, never re-typed here).
+      const int health = static_cast<int>(cond->health);
+      const int fatigue = static_cast<int>(cond->fatigue);
+      ImGui::Text("Health    %3d / %d   ·   action gate: >= %d", health,
+                  static_cast<int>(kMaxConditionValue),
+                  static_cast<int>(kMinHealthForAction));
+      if (health < static_cast<int>(kMinHealthForAction)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+        ImGui::TextWrapped("    below the gate - gated actions cannot start");
+        ImGui::PopStyleColor();
+      }
+      ImGui::Text("Fatigue   %3d / %d   ·   action gate: <  %d", fatigue,
+                  static_cast<int>(kMaxConditionValue),
+                  static_cast<int>(kMaxFatigueForAction));
+      if (fatigue >= static_cast<int>(kMaxFatigueForAction)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+        ImGui::TextWrapped("    at or above the gate - gated actions cannot start");
+        ImGui::PopStyleColor();
+      }
+    } else {
+      ImGui::TextDisabled("(no live condition - fail-safe read)");
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Relationships -----------------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Relationships", ImGuiTreeNodeFlags_DefaultOpen)) {
+    // One entry per other spawned placement, in placement-index order —
+    // the complete picture, queried per frame. An absent pair answers
+    // neutral (the library's lazy-entry fill: absence *is* neutral), so
+    // every pair reads, materialised or not.
+    ImGui::TextDisabled("(outgoing, per other agent; an unwritten pair reads neutral)");
+    const auto rels = state.session.agentRelationships(selIndex);
+    if (rels.empty()) {
+      ImGui::TextDisabled("(no other placed agents)");
+    }
+    for (const AgentRelationshipReadout &rel : rels) {
+      // The target's label comes from its placement (the readout carries
+      // the index and the live token); bounds-checked — a held copy's
+      // index can in principle go stale across a removeAgent re-index,
+      // and honesty is cheap.
+      const char *targetLabel = "<agent>";
+      if (rel.targetPlacement < placements.size()) {
+        const AgentPlacement &t = placements[rel.targetPlacement];
+        if (!t.label.empty()) {
+          targetLabel = t.label.c_str();
+        }
+      }
+      std::string dims;
+      for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+        if (d > 0) {
+          dims += " · ";
+        }
+        dims += relationshipDimensionName(kAllRelationshipDimensions[d]);
+        dims += " ";
+        dims += std::to_string(rel.values[d]);
+      }
+      ImGui::Text("toward %s", targetLabel);
+      ImGui::TextWrapped("    %s", dims.c_str());
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Authored ------------------------------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Authored", ImGuiTreeNodeFlags_DefaultOpen)) {
+    // The definition the agent was placed from, and the definition's
+    // properties as the current world's catalog holds them. An Observer
+    // agent (no authored definition — SIM-074's fallback) answers the
+    // neutral properties the Observer definition carries, until a
+    // definition is authored and the agent re-spawns from it.
+    ImGui::TextDisabled("from definition: %s",
+                        characterDefinitionName(
+                            state.session.characterDefinitions(), sel));
+    if (const auto authored = state.session.agentAuthoredProperties(selIndex)) {
+      std::string attrs;
+      for (std::size_t i = 0; i < kAttributeCount; ++i) {
+        if (i > 0) {
+          attrs += " · ";
+        }
+        attrs += kAttributeLabel[i];
+        attrs += " ";
+        attrs += std::to_string(static_cast<int>(authored->attributes[i]));
+      }
+      ImGui::TextWrapped("Attributes (%d-%d): %s",
+                         static_cast<int>(kMinAttributeValue),
+                         static_cast<int>(kMaxAttributeValue),
+                         attrs.c_str());
+      std::string traits;
+      for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+        if (i > 0) {
+          traits += " · ";
+        }
+        traits += kTraitLabel[i];
+        traits += " ";
+        traits += std::to_string(static_cast<int>(authored->personality[i]));
+      }
+      ImGui::TextWrapped("Traits (%d..%d): %s",
+                         static_cast<int>(kMinPersonalityTendency),
+                         static_cast<int>(kMaxPersonalityTendency),
+                         traits.c_str());
+    } else {
+      ImGui::TextDisabled("(no authored properties - fail-safe read)");
+    }
+    ImGui::TreePop();
+  }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -3328,7 +3547,7 @@ int runApp(const std::string &loadPath) {
     loadFile(state, loadPath);
   } else {
     state.statusMessage =
-        "empty session — Add room, or Load a blueprint file";
+        "empty session - Add room, or Load a blueprint file";
   }
 
   bool layoutDone = false;
@@ -3396,10 +3615,13 @@ int runApp(const std::string &loadPath) {
                                     &pathsId, &inspectorId);
         ImGui::DockBuilderDockWindow(kWindowBlueprint, blueprintId);
         ImGui::DockBuilderDockWindow(kWindowPerception, perceptionId);
-        // Decision + Turn panels: tabs with Perception (same node = tab
-        // group), so the simulation views stay one docked region.
+        // Decision + Turn + State panels: tabs with Perception (same node =
+        // tab group), so the simulation views stay one docked region.
         ImGui::DockBuilderDockWindow(kWindowDecision, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowTurn, perceptionId);
+        // State panel (SIM-078): the selected agent's live M3 state — a
+        // tab with the simulation views too (it reads what they produce).
+        ImGui::DockBuilderDockWindow(kWindowState, perceptionId);
         // Characters panel (SIM-074): authored character definitions — a
         // tab with the simulation views too (it is what Place agent places
         // from, and it is authored session state like the placements).
@@ -3468,6 +3690,13 @@ int runApp(const std::string &loadPath) {
     // Perception / Decision).
     ImGui::Begin(kWindowTurn);
     drawTurnPanel(state);
+    ImGui::End();
+
+    // State panel (SIM-078): the selected agent's live M3 state - a tab with
+    // Perception / Decision / Turn. Not gated on the turn walk or on buffer
+    // staleness: inspection only, and the reads fail safe.
+    ImGui::Begin(kWindowState);
+    drawStatePanel(state);
     ImGui::End();
 
     // Characters panel: authored character definitions (SIM-074) — the cast

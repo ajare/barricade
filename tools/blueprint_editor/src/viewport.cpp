@@ -502,7 +502,7 @@ void renderViewportPanel(AppState &state) {
               state.statusMessage =
                   "agent placed in room " + std::to_string(room);
               if (definition != kNoCharacterDefinition) {
-                state.statusMessage += " — definition " +
+                state.statusMessage += " - definition " +
                     state.session.characterDefinitions()[definition].name;
               }
             } else {
@@ -517,8 +517,8 @@ void renderViewportPanel(AppState &state) {
           }
         } else {
           state.statusMessage = state.compiled
-              ? "buffer changed — Apply & compile to place agents"
-              : "not compiled — Apply & compile to place agents";
+              ? "buffer changed - Apply & compile to place agents"
+              : "not compiled - Apply & compile to place agents";
         }
       } else if (runtimeView) {
         // Runtime view: a left click inspects the compiled geometry. The
@@ -549,7 +549,7 @@ void renderViewportPanel(AppState &state) {
             state.statusMessage =
                 state.compiled
                     ? "no wall near the cursor"
-                    : "not compiled — Apply & compile to inspect walls";
+                    : "not compiled - Apply & compile to inspect walls";
           }
         }
       } else {

@@ -426,6 +426,29 @@ tells what moved: fear recovery and group spread, condition deltas and
 relationship movement — cause-agnostic by design (the payload says what
 moved, not why; the producer knows, and the diagnostics read the stream).
 
+### State panel (SIM-078)
+
+The face of the feature: a dockable **State** panel — a tab with the
+Perception/Decision/Turn group — showing the selected agent's M3 state live,
+so the dynamics SIM-077 makes readable are readable by eye. Four readout
+sections, all queried **per frame** through SIM-077's helpers (never cached),
+so every readout traces to a public query and none is re-derived in the
+shell: **Psychology** (the fear value + its fraction), **Condition**
+(health/fatigue with the action gates marked in place — the public
+`kMinHealthForAction` / `kMaxFatigueForAction` constants read from their
+source, never re-typed; a violated gate marks its line in red),
+**Relationships** (the five dimensions toward each other placed agent, by
+label — an absent pair reads neutral, the lazy-entry rule made visible) and
+**Authored** (the seven attributes and four traits of the definition the
+agent was placed from; an Observer answers the neutral properties until a
+definition is authored and the agent re-spawns from it). The no-selection
+and no-world states are **facts, not errors** ("no agent selected" / "not
+compiled", the holdings-panel precedent), and selection is never gated: the
+panel is inspection, not mutation, and reads fail safe against a stale
+buffer like the rest of the simulation view. Its rendered strings stay
+ASCII plus the middle dot — the embedded font covers ASCII + Latin-1 only,
+so a glyph outside that range would render as the fallback character.
+
 ### Placement, turns and orders
 
 The toolbar's **Place agent** toggle arms a click-to-place tool; **Step
@@ -458,7 +481,7 @@ state deltas (psychology, condition, relationship — `before -> after`,
 SIM-077), formatted from
 the typed payloads the `TurnEventCollector` stores by value; the panel
 shows the sixteen most recent entries for readability — honest tail
-truncation with an "… N earlier event(s)" counter when a turn held more.
+truncation with an "... N earlier event(s)" counter when a turn held more.
 The log carries its own reference — a grey legend stating the line grammar
 (what produces a fear line and in what turn order): the events are
 cause-agnostic by design, so the reasons live *with the log*, never
@@ -607,14 +630,19 @@ filename is an error, not a silent fallthrough.
 
 ### Panels
 
-One window, eight dockable panels (drag/float freely; the layout is applied
+One window, ten dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
+**Paths** (the path tool: endpoint pickers + waypoint readout; the route
+itself draws in the viewport's Runtime view only),
 **Perception** (agent list + orders + observation and turn logs +
 knowledge), **Decision** (wants + the decision probe + planner + action
 vocabulary; tabbed with Perception; hidden until the turn walk reaches the
 Objectives system), **Turn** (the scheduler's turn
 lifecycle, phase by phase; tabbed with Perception and Decision),
+**State** (the selected agent's live M3 state — psychology, condition,
+relationships, authored properties; tabbed with the simulation views;
+inspection only, never gated),
 **Characters** (authored character definitions — the cast Place agent places
 from; tabbed with the simulation views), **Status** (counts, dirty flags,
 last message).
@@ -672,7 +700,7 @@ same world). Both observation actions are gated on a clean compile
 The Inspector shows the current selection: per-room vertex count and name;
 per-door edge/`t`/width plus Open/Close on the compiled environment
 (recompiling resets every status to closed — the SIM-009 rule — and a stale
-buffer adds a "Stale — Apply & compile" hint); and, for a wall selected in
+buffer adds a "Stale - Apply & compile" hint); and, for a wall selected in
 the Runtime view, its read-only endpoints, length, and the doors sitting on
 it.
 
