@@ -110,6 +110,40 @@ const char *doorStatusName(DoorStatus status) {
   return "unknown";
 }
 
+/// \brief Human-readable relationship dimension name — the single
+/// dimension→label mapping for the editor (the \c doorStatusName pattern).
+const char *relationshipDimensionName(RelationshipDimension dimension) {
+  switch (dimension) {
+  case RelationshipDimension::kFriendship:
+    return "friendship";
+  case RelationshipDimension::kTrust:
+    return "trust";
+  case RelationshipDimension::kLoyalty:
+    return "loyalty";
+  case RelationshipDimension::kHostility:
+    return "hostility";
+  case RelationshipDimension::kDependency:
+    return "dependency";
+  case RelationshipDimension::kCount:
+    break; // Sentinel: never a real dimension.
+  }
+  return "unknown";
+}
+
+/// \brief Reset the relationship draft's picks and owner stamps (SIM-076).
+///
+/// Called wherever placement indices shift or get reused (removal, load,
+/// new — the same sites that drop the seed draft's owner): a surviving
+/// target pick would silently point at a different agent (the
+/// \c resetPathTool discipline, applied to the pair draft). The owner
+/// stamps go too: the next frame resyncs the drafts from the fresh
+/// selection's specs.
+void resetRelationshipDraft(AppState &state) {
+  state.relDraftTarget = -1;
+  state.relDraftAgentOwner = -1;
+  state.relDraftTargetOwner = -1;
+}
+
 /// \brief Reset the path tool state: endpoint picks and any result.
 ///
 /// Called whenever the buffer's room indexing or identity changes (load,
@@ -264,6 +298,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.selectedWall = -1;
   state.selectedAgent = -1;
   state.seedDraftOwner = -1; // The seed draft follows the selection.
+  resetRelationshipDraft(state); // Nor the pair draft's picks.
   state.placeAgentMode = false;
   state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
@@ -580,6 +615,7 @@ void drawBlueprintTree(AppState &state) {
           state.selectedDoor = -1;
           state.selectedAgent = -1; // Placement indices shifted or dropped.
           state.seedDraftOwner = -1; // Nor the seed draft's owner.
+          resetRelationshipDraft(state); // Nor the pair draft's picks.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
                                 // silently point at different rooms.
           resetDecisionView(state); // And for the decision view's picks.
@@ -872,6 +908,7 @@ void drawInspector(AppState &state) {
         state.selectedDoor = -1;
         state.selectedAgent = -1; // Placement indices shifted or dropped.
         state.seedDraftOwner = -1; // Nor the seed draft's owner.
+        resetRelationshipDraft(state); // Nor the pair draft's picks.
         resetPathTool(state); // See the tree's Remove room: indices shift.
         resetDecisionView(state); // And for the decision view's picks.
         state.bufferDirty = true;
@@ -1056,6 +1093,7 @@ void drawModals(AppState &state) {
         state.selectedAgent = -1;
         state.selectedDefinition = -1;
         state.seedDraftOwner = -1;
+        resetRelationshipDraft(state); // Nor the pair draft's picks.
         state.placeAgentMode = false;
         state.session.reset(); // Agents and authored definitions are
                                // transient; New drops them with the world.
@@ -1685,11 +1723,221 @@ void drawPerceptionPanel(AppState &state) {
         state.session.removeAgent(static_cast<std::size_t>(state.selectedAgent));
         state.selectedAgent = -1;
         state.seedDraftOwner = -1; // The freed index is reusable; drop the draft.
+        resetRelationshipDraft(state); // Nor the pair draft's picks.
         // The destroy event is queued, not delivered: other agents' beliefs
         // about it clear at the next resolve (the next turn) — D1's
-        // eventual-consistency semantics, visible right here.
+        // eventual-consistency semantics, visible right here. The
+        // relationship cleanup subscriber acts on the destroy at the next
+        // resolve too: the survivor's maps go clean with the knowledge.
         state.statusMessage =
             "agent removed — knowledge of it clears on the next turn";
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Relationships (selected agent) -----------------------------------------
+  // SIM-076: directed relationships between placed agents — the five
+  // dimensions, 0–100, asymmetric by construction (A→B need not equal B→A).
+  // The selected agent is the holder; the target picker chooses whom it
+  // feels toward. Draft + explicit Apply (five dimensions per pair is a
+  // batch edit); written through via SimSession::setRelationship (the
+  // module's single write path, applied live) and re-applied at every
+  // recompile like seeds. Relationships ship with no producers yet, so
+  // authored seeding is the only way they move — and the SIM-036/037
+  // relationshipAffinityPull consumes them from here.
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Relationships (selected agent)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    const bool hasSelection =
+        state.selectedAgent >= 0 &&
+        state.selectedAgent < static_cast<int>(placements.size());
+    if (!hasSelection) {
+      ImGui::TextDisabled("(select an agent above)");
+    } else {
+      const std::size_t selIndex =
+          static_cast<std::size_t>(state.selectedAgent);
+      const AgentPlacement &sel = placements[selIndex];
+      if (!sel.spawned || !sel.character.valid() ||
+          state.session.world() == nullptr) {
+        // The library's contract: pairs need both sides placed — unspawned
+        // endpoints refuse without world contact (SIM-075's strict
+        // contract, extended to pairs): fix the room, recompile, then
+        // author.
+        ImGui::TextDisabled(
+            "(not placed — fix the room, recompile, then author)");
+      } else {
+        auto agentLabelOf = [&placements](std::size_t index) -> const char * {
+          if (index >= placements.size()) {
+            return "?";
+          }
+          const AgentPlacement &p = placements[index];
+          return p.label.empty() ? "<agent>" : p.label.c_str();
+        };
+
+        // The authored pairs involving the selection — one line per spec,
+        // holder -> target, the dimension's live value read back through
+        // the session's helper over findRelationship. A pair whose entry
+        // was never materialised (authored 0, or nothing moved yet) reads
+        // "(unset)" — absence is neutral, and the helper keeps that
+        // distinction honest instead of dressing it up as a stored 0.
+        bool anyPair = false;
+        for (const RelationshipSpec &spec : state.session.relationships()) {
+          if (spec.fromPlacement != selIndex && spec.toPlacement != selIndex) {
+            continue;
+          }
+          if (spec.fromPlacement >= placements.size() ||
+              spec.toPlacement >= placements.size()) {
+            continue; // Belt-and-braces: specs are re-indexed on removal.
+          }
+          anyPair = true;
+          if (const std::optional<RelationshipValue> value =
+                  state.session.relationshipValue(spec.fromPlacement,
+                                                  spec.toPlacement,
+                                                  spec.dimension)) {
+            ImGui::TextDisabled("    %s -> %s: %s %d",
+                                agentLabelOf(spec.fromPlacement),
+                                agentLabelOf(spec.toPlacement),
+                                relationshipDimensionName(spec.dimension),
+                                static_cast<int>(*value));
+          } else if (placements[spec.fromPlacement].spawned &&
+                     placements[spec.toPlacement].spawned) {
+            // Both placed: nullopt means the entry was never materialised
+            // (authored 0 — absence is neutral: honest, not lost).
+            ImGui::TextDisabled("    %s -> %s: %s (unset)",
+                                agentLabelOf(spec.fromPlacement),
+                                agentLabelOf(spec.toPlacement),
+                                relationshipDimensionName(spec.dimension));
+          } else {
+            // An unspawned endpoint has no live read-back — show the
+            // spec's authored value marked (unplaced), so a non-zero
+            // author never reads as lost: the spec survives and resumes
+            // on repair.
+            ImGui::TextDisabled("    %s -> %s: %s %d (unplaced)",
+                                agentLabelOf(spec.fromPlacement),
+                                agentLabelOf(spec.toPlacement),
+                                relationshipDimensionName(spec.dimension),
+                                static_cast<int>(spec.value));
+          }
+        }
+        if (!anyPair) {
+          ImGui::TextDisabled("(no authored pairs involving this agent)");
+        }
+
+        // The editor: a target picker and the five dimension inputs.
+        ImGui::Separator();
+        // The pick, validated at use time: out of range, the selection
+        // itself, or an unspawned placement read as unset (removals reset
+        // the pick outright; this is the belt-and-braces).
+        int chosenTarget = -1;
+        if (state.relDraftTarget >= 0 &&
+            state.relDraftTarget < static_cast<int>(placements.size()) &&
+            state.relDraftTarget != state.selectedAgent &&
+            placements[static_cast<std::size_t>(state.relDraftTarget)]
+                .spawned &&
+            placements[static_cast<std::size_t>(state.relDraftTarget)]
+                .character.valid()) {
+          chosenTarget = state.relDraftTarget;
+        }
+        char targetPreview[192];
+        std::snprintf(targetPreview, sizeof(targetPreview), "%s",
+                      chosenTarget >= 0
+                          ? agentLabelOf(static_cast<std::size_t>(chosenTarget))
+                          : "(choose target)");
+        if (ImGui::BeginCombo("Target##relationships", targetPreview)) {
+          // Every other placed agent: the library's strict contract needs
+          // both endpoints placed, so unspawned placements are not offered
+          // (and a self-pair never is).
+          for (std::size_t i = 0; i < placements.size(); ++i) {
+            if (static_cast<int>(i) == state.selectedAgent) {
+              continue;
+            }
+            const AgentPlacement &p = placements[i];
+            if (!p.spawned || !p.character.valid()) {
+              continue;
+            }
+            const bool itemSelected =
+                chosenTarget >= 0 &&
+                static_cast<int>(i) == chosenTarget;
+            // The id carries the index: duplicate labels (the viewport's
+            // "agent-N" names repeat across delete/place cycles) would
+            // otherwise collide in the combo and make the second
+            // unreliable to pick. The display shows the label alone.
+            char itemLabel[192];
+            std::snprintf(itemLabel, sizeof(itemLabel), "%s##rel%zu",
+                          agentLabelOf(i), i);
+            if (ImGui::Selectable(itemLabel, itemSelected)) {
+              state.relDraftTarget = static_cast<int>(i);
+            }
+            if (itemSelected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+
+        if (chosenTarget >= 0) {
+          // Draft sync: the widgets own the draft ints; synced from the
+          // session's specs when the selection or the target pick changes
+          // (the seed draft's lesson: a stale draft must never write onto
+          // a different agent's pair). Specs, not live values — what the
+          // user is authoring.
+          if (state.relDraftAgentOwner != state.selectedAgent ||
+              state.relDraftTargetOwner != chosenTarget) {
+            state.relDraftAgentOwner = state.selectedAgent;
+            state.relDraftTargetOwner = chosenTarget;
+            state.relDraftValues.fill(0);
+            for (const RelationshipSpec &spec :
+                 state.session.relationships()) {
+              if (static_cast<int>(spec.fromPlacement) ==
+                      state.selectedAgent &&
+                  static_cast<int>(spec.toPlacement) == chosenTarget) {
+                state.relDraftValues[static_cast<std::size_t>(
+                    spec.dimension)] = static_cast<int>(spec.value);
+              }
+            }
+          }
+          for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SliderInt(
+                relationshipDimensionName(kAllRelationshipDimensions[d]),
+                &state.relDraftValues[d], 0, 100);
+          }
+          if (ImGui::Button("Apply relationship##relationships")) {
+            // One write per dimension, through the module's single write
+            // path: applied live, re-applied at every recompile. The batch
+            // is atomic in practice: every call's validity depends only on
+            // the placements and the world, which the batch itself does
+            // not disturb — with bounded sliders and a validated target all
+            // five succeed or none fails (and a per-call refusal leaves
+            // that spec untouched).
+            bool allOk = true;
+            for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+              if (!ok(state.session.setRelationship(
+                      selIndex,
+                      static_cast<std::size_t>(chosenTarget),
+                      kAllRelationshipDimensions[d],
+                      static_cast<RelationshipValue>(
+                          state.relDraftValues[d])))) {
+                allOk = false;
+              }
+            }
+            if (allOk) {
+              state.statusMessage =
+                  "relationship applied — re-applies at every compile";
+            } else {
+              // Unreachable with bounded sliders and a validated target;
+              // force the next frame's resync (snap back to the specs) and
+              // say so honestly (the seed block's posture).
+              state.relDraftAgentOwner = -1;
+              state.relDraftTargetOwner = -1;
+              state.statusMessage =
+                  "relationship not applied — invalid index or value";
+            }
+          }
+        } else {
+          ImGui::TextDisabled("(choose a placed target above)");
+        }
       }
     }
     ImGui::TreePop();

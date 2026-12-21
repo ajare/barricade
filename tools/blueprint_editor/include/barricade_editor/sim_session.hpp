@@ -41,6 +41,14 @@
 /// \c onRoomRemoved mirrors it for placements (drop the removed room's,
 /// decrement later rooms').
 ///
+/// \par Authored relationships (SIM-076)
+/// Directed relationships between placed agents are the same kind of session
+/// state: \c RelationshipSpec pair specs — \c { fromPlacement, toPlacement,
+/// dimension, value } — re-applied after every compile like seeds (the
+/// fresh-run model), applied through the relationship module's single write
+/// path only. Placement indices re-index exactly like the placements
+/// themselves; pairs touching a removed placement drop.
+///
 /// \par Perception stepping
 /// \c stepPerception runs the **real** system, not a re-implementation:
 /// \c updatePerception publishes \c ObservationMade onto the world's bus and
@@ -124,6 +132,32 @@ struct AgentStateSeed {
   PsychologyValue fear = 0;    ///< Starting fear (0–100).
   ConditionValue health = 100; ///< Starting health (0–100, 100 = unhurt).
   ConditionValue fatigue = 0;  ///< Starting fatigue (0–100, 0 = fresh).
+};
+
+/// \brief One authored directed relationship dimension (SIM-076).
+///
+/// A pair spec: the feeling \c fromPlacement's agent holds toward
+/// \c toPlacement's agent on one \c dimension, at the authored \c value
+/// (0–100; neutral — no particular feeling — is 0). **Directed by
+/// construction**: the reverse pair is a separate spec (or absent), so
+/// "A trusts B" and "B trusts A" are independent entries that never need
+/// synchronising (the \c RelationshipMap outgoing rationale — asymmetry is
+/// structural, not a sync problem).
+///
+/// One spec per (from, to, dimension) triple: \c SimSession::setRelationship
+/// upserts, so the session's list never holds two specs for the same triple.
+///
+/// Placement indices are **session indices**, re-indexed exactly like the
+/// placements themselves: pairs touching a removed placement drop, later
+/// indices decrement (\c removeAgent / \c onRoomRemoved mirror the placement
+/// rule). Session state: survives recompiles, and every recompile re-applies
+/// the pair through the module's single write path — like seeds, the
+/// fresh-run model, kept honest.
+struct RelationshipSpec {
+  std::size_t fromPlacement = 0; ///< Holder's placement index (the feeling).
+  std::size_t toPlacement = 0;   ///< Target's placement index (target).
+  RelationshipDimension dimension = RelationshipDimension::kFriendship;
+  RelationshipValue value = 0; ///< Authored value (0–100; 0 = neutral).
 };
 
 /// \brief One transient agent placement (session state, not document state).
@@ -310,9 +344,10 @@ class SimSession {
   /// environment, add the shared observer definition, subscribe the
   /// collectors to the fresh bus, install the canonical systems on a fresh
   /// per-apply \c Scheduler (SIM-016's setup recipe, beside \c
-  /// installKnowledge), and re-apply the transient placements. Turns, turn
-  /// count and per-turn state reset with the world: a re-compile is a fresh
-  /// run, and every agent is back at its spec position, idle.
+  /// installKnowledge), and re-apply the transient placements — and the
+  /// authored relationships (SIM-076) beside them. Turns, turn count and
+  /// per-turn state reset with the world: a re-compile is a fresh run, and
+  /// every agent is back at its spec position, idle.
   void apply(const EditBuffer &buffer);
 
   /// \brief Discard the world, the placements and the authored definitions
@@ -373,19 +408,86 @@ class SimSession {
   ///   value is invalid.
   Status seedState(std::size_t placementIndex, const AgentStateSeed &seed);
 
+  // --- Authored relationships (SIM-076) --------------------------------------
+  //
+  // Directed relationships between placed agents: session state, never
+  // serialised. Pair specs ({ fromPlacement, toPlacement, dimension,
+  // value }) are applied through the relationship module's single write
+  // path (\c applyRelationshipDelta) only — (target − current) deltas,
+  // clamped, announced by \c RelationshipChanged, never a direct map
+  // write — and re-applied at every recompile like seeds (the fresh-run
+  // model). Placement indices re-index exactly like the placements
+  // themselves: pairs touching a removed placement drop (the keep-and-flag
+  // rule's "drop" arm, mirrored library-side); the survivor's live map is
+  // cleaned by the relationship cleanup subscriber (\c installRelationships,
+  // installed per apply) at the next resolve, and \c findRelationship's
+  // target-liveness re-check keeps queries honest until then.
+
+  /// \brief The relationship pair specs, in authoring order.
+  ///
+  /// One spec per (from, to, dimension) triple (\c setRelationship
+  /// upserts). Read-only here — edits go through \c setRelationship, which
+  /// keeps the specs and the live maps in step.
+  const std::vector<RelationshipSpec> &relationships() const noexcept {
+    return relationships_;
+  }
+
+  /// \brief Author one directed relationship dimension (SIM-076).
+  ///
+  /// Upserts the (from, to, dimension) spec and applies the authored value
+  /// to the live pair immediately — through the module's single write path
+  /// only ((target − current) deltas via \c applyRelationshipDelta;
+  /// \c RelationshipChanged rides the bus as designed). The spec survives
+  /// recompiles: every recompile re-applies the pair, like seeds.
+  ///
+  /// Requires **both** placements spawned — the strict contract SIM-075
+  /// established, extended to pairs: an unspawned endpoint refuses without
+  /// world contact, spec untouched (fix the room, recompile, then author).
+  /// A self-pair (from == to) and the sentinel dimension (\c kCount) are
+  /// rejected — \c applyRelationshipDelta rejects them too; refusing here
+  /// keeps the spec list free of entries that could never apply. Values
+  /// outside 0–100 reject the whole write, never clamped (validate-once,
+  /// the definition-side posture); an out-of-range index changes nothing.
+  ///
+  /// \return \c Status::kOk when the spec is stored and applied; \c
+  ///   Status::kFailure when an index is missing, an endpoint is unspawned,
+  ///   the pair is a self-pair, the dimension is the sentinel, or the value
+  ///   is invalid.
+  Status setRelationship(std::size_t fromPlacement, std::size_t toPlacement,
+                         RelationshipDimension dimension,
+                         RelationshipValue value);
+
+  /// \brief The value the holder feels toward the target on one dimension
+  /// (SIM-076's read-back helper, over \c findRelationship).
+  ///
+  /// Resolves both placement indices to their live characters and answers
+  /// the world's own answer: \c nullopt for an **absent pair** (absence *is*
+  /// neutral — the lazy-entry rule; callers that want the neutral value
+  /// construct \c Relationship::neutral(), the \c findRelationship posture)
+  /// and for every fail-safe step (no world, out-of-range index, the
+  /// sentinel dimension, unspawned endpoint — the target's liveness re-check
+  /// keeps it honest if an agent is removed). \c nullopt never means an
+  /// error: it is the honest answer for "nothing authored here yet".
+  std::optional<RelationshipValue> relationshipValue(
+      std::size_t fromPlacement, std::size_t toPlacement,
+      RelationshipDimension dimension) const;
+
   /// \brief Remove a placement: destroy its entity (if live) and drop the spec.
   ///
   /// Out-of-range index is a no-op failure. Destroying the entity removes its
   /// components (including \c Senses, so it stops observing / being observed)
-  /// and fires \c EntityDestroyed.
+  /// and fires \c EntityDestroyed. Relationship specs touching the removed
+  /// placement drop and later indices decrement (SIM-076's re-index rule,
+  /// mirrored like the placements').
   Status removeAgent(std::size_t placementIndex);
 
   /// \brief Re-index placements after \c EditBuffer::removeRoom.
   ///
   /// Mirrors the buffer's door rule: placements in the removed room are
   /// dropped, placements in later rooms have their \c bufferRoom decremented.
-  /// Touches only the specs — the current world's entities are rebuilt on the
-  /// next \c apply.
+  /// Relationship specs re-index the same way (SIM-076): pairs touching a
+  /// dropped placement drop, later indices remap. Touches only the specs —
+  /// the current world's entities are rebuilt on the next \c apply.
   void onRoomRemoved(std::size_t removedRoomIndex);
 
   // --- Authored character definitions (SIM-074) ------------------------------
@@ -717,6 +819,13 @@ class SimSession {
   /// \brief Re-spawn every placement spec into the current world (after apply).
   void reapplyPlacements();
 
+  /// \brief Re-apply every relationship spec into the current world — after
+  /// \c reapplyPlacements, so both endpoints resolve to the fresh tokens
+  /// (SIM-076). Specs whose endpoint is unspawned skip: the spec stays (the
+  /// keep-and-flag rule's pair mirror) and applies once the endpoint spawns
+  /// again.
+  void reapplyRelationships();
+
   /// \brief Write a seed into a live character through the controlled paths
   /// only (the scenario runner's seeding pattern): (target − current)
   /// deltas via \c applyPsychologyDelta / \c applyConditionDelta — clamped,
@@ -725,6 +834,17 @@ class SimSession {
   /// no-op.
   void applySeed(WorldState &world, CharacterId character,
                  const AgentStateSeed &seed);
+
+  /// \brief Write one relationship dimension into a live pair through the
+  /// module's single write path (SIM-076): (target − current) delta via \c
+  /// applyRelationshipDelta — clamped, announced, never a direct map write.
+  /// A fresh world's pair is absent, so the delta is the authored value
+  /// itself ("a delta from neutral"); a live pair's delta lands exactly on
+  /// it. A zero delta writes nothing (and publishes nothing): absence stays
+  /// neutral rather than materialising a stored zero (the lazy-entry rule).
+  void applyRelationship(WorldState &world, CharacterId from, CharacterId to,
+                         RelationshipDimension dimension,
+                         RelationshipValue value);
 
   /// \brief Start a new turn's walk when none is active (idle or complete):
   /// clear the collectors, begin a \c Scheduler::StepCursor, bump the turn
@@ -756,6 +876,12 @@ class SimSession {
 
   RebuildReport report_;              ///< Last rebuild (room id mapping).
   std::vector<AgentPlacement> placements_; ///< Transient specs.
+
+  /// Authored relationship pair specs (SIM-076): session state, in authoring
+  /// order — one spec per (from, to, dimension) triple. Placement indices
+  /// re-index exactly like \c placements_' (pairs touching a removed
+  /// placement drop, later indices decrement).
+  std::vector<RelationshipSpec> relationships_;
   AgentDefinitionId observerDef_ = invalidId<AgentDefinitionId>();
 
   /// Authored character definitions (SIM-074): session state, in session

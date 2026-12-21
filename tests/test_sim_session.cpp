@@ -20,6 +20,7 @@
 #include "barricade/world/perception.hpp"
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/psychology.hpp"
+#include "barricade/world/relationship.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <catch.hpp>
@@ -222,17 +223,37 @@ TEST_CASE("session: removeAgent on an unspawned placement drops the spec",
   buffer.addRoom("b", square(10, 0, 10, 10));
   session.apply(buffer);
   REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(1, {15, 5}, "beta")));
+  REQUIRE(ok(session.placeAgent(1, {18, 5}, "gamma")));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40))); // touches alpha
+  REQUIRE(ok(session.setRelationship(1, 2, RelationshipDimension::kTrust,
+                                     30))); // survives the removal
 
   // Invalidate room a so the recompile flags the placement unspawned.
   buffer.setRoomVertices(0, bowtie());
   session.apply(buffer);
-  REQUIRE(session.placements().size() == 1);
+  REQUIRE(session.placements().size() == 3);
   REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[1].spawned);
+  REQUIRE(session.placements()[2].spawned);
 
   // Removing an unspawned placement skips the destroy (there is no live
-  // entity) but still drops the spec and succeeds.
+  // entity) but still drops the spec — and the relationship specs re-index
+  // exactly like the placements (SIM-076): the pairs touching alpha drop,
+  // beta -> gamma's indices decrement.
   REQUIRE(ok(session.removeAgent(0)));
-  REQUIRE(session.placements().empty());
+  REQUIRE(session.placements().size() == 2);
+  REQUIRE(session.placements()[0].label == "beta");
+  REQUIRE(session.placements()[1].label == "gamma");
+  REQUIRE(session.relationships().size() == 1);
+  REQUIRE(session.relationships()[0].fromPlacement == 0);
+  REQUIRE(session.relationships()[0].toPlacement == 1);
+  REQUIRE(session.relationships()[0].dimension ==
+          RelationshipDimension::kTrust);
+  REQUIRE(session.relationships()[0].value == 30);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kTrust)
+              .value_or(-1) == 30);
 }
 
 TEST_CASE("session: onRoomRemoved re-indexes placements like the buffer",
@@ -382,12 +403,23 @@ TEST_CASE("session: reset clears the world and placements", "[editor]") {
   buffer.addRoom("a", square(0, 0, 10, 10));
   session.apply(buffer);
   REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
   session.stepPerception();
 
   session.reset();
   REQUIRE_FALSE(session.compiled());
   REQUIRE(session.world() == nullptr);
   REQUIRE(session.placements().empty());
+  REQUIRE(session.relationships().empty()); // The pair specs go too (SIM-076).
+  // Without a world the read-back answers the honest nullopt, and the
+  // write refuses — both fail-safe steps, not crashes.
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship) ==
+          std::nullopt);
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                 40)));
   REQUIRE(session.observations().empty());
   REQUIRE(session.generation() == 0);
 }
@@ -1697,4 +1729,584 @@ TEST_CASE("session: the re-seed publishes its deltas on the fresh world's bus",
   REQUIRE(conditionEvents[1].dimension == PhysicalDimension::kFatigue);
   REQUIRE(conditionEvents[1].before == 0);
   REQUIRE(conditionEvents[1].after == 15);
+}
+
+// ---------------------------------------------------------------------------
+// Authored relationships (SIM-076): directed pair specs between placed
+// agents — session state, applied through the module's single write path,
+// re-applied at every recompile like seeds.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: setRelationship stores the pair and applies it live, "
+          "asymmetrically",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  const CharacterId alpha = session.placements()[0].character;
+  const CharacterId beta = session.placements()[1].character;
+
+  // alpha -> beta: friendship 60, trust 20. beta -> alpha: friendship 90.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     60)));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kTrust,
+                                     20)));
+  REQUIRE(ok(session.setRelationship(1, 0, RelationshipDimension::kFriendship,
+                                     90)));
+
+  // Both directions read back correctly through findRelationship — the
+  // asymmetry is structural: each direction is the holder's own map, and
+  // the write path never touches the target's.
+  const Relationship *alphaTowardBeta =
+      findRelationship(*session.world(), alpha, beta);
+  const Relationship *betaTowardAlpha =
+      findRelationship(*session.world(), beta, alpha);
+  REQUIRE(alphaTowardBeta != nullptr);
+  REQUIRE(betaTowardAlpha != nullptr);
+  REQUIRE(alphaTowardBeta->get(RelationshipDimension::kFriendship) == 60);
+  REQUIRE(alphaTowardBeta->get(RelationshipDimension::kTrust) == 20);
+  // Untouched dimensions of a materialised entry read the neutral 0.
+  REQUIRE(alphaTowardBeta->get(RelationshipDimension::kLoyalty) == 0);
+  REQUIRE(betaTowardAlpha->get(RelationshipDimension::kFriendship) == 90);
+  REQUIRE(betaTowardAlpha->get(RelationshipDimension::kTrust) == 0);
+
+  // The read-back helper answers the same values.
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship)
+              .value_or(-1) == 60);
+  // beta's map holds an entry for alpha (materialised by the friendship
+  // write): the never-authored trust reads the stored neutral 0 — the
+  // write path never touched the target's map, and the entry says so.
+  REQUIRE(session.relationshipValue(1, 0, RelationshipDimension::kTrust)
+              .value_or(-1) == 0);
+
+  // One spec per (from, to, dimension) triple, in authoring order.
+  REQUIRE(session.relationships().size() == 3);
+  REQUIRE(session.relationships()[0].fromPlacement == 0);
+  REQUIRE(session.relationships()[0].toPlacement == 1);
+  REQUIRE(session.relationships()[0].dimension ==
+          RelationshipDimension::kFriendship);
+  REQUIRE(session.relationships()[0].value == 60);
+  REQUIRE(session.relationships()[2].fromPlacement == 1);
+  REQUIRE(session.relationships()[2].dimension ==
+          RelationshipDimension::kFriendship);
+  REQUIRE(session.relationships()[2].value == 90);
+
+  // Upsert: re-authoring the same triple replaces the spec in place — the
+  // list never holds two specs for one (from, to, dimension).
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     75)));
+  REQUIRE(session.relationships().size() == 3);
+  REQUIRE(session.relationships()[0].value == 75);
+  REQUIRE(alphaTowardBeta->get(RelationshipDimension::kFriendship) == 75);
+}
+
+TEST_CASE("session: an unset pair answers neutral/absent honestly",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  const CharacterId alpha = session.placements()[0].character;
+  const CharacterId beta = session.placements()[1].character;
+
+  // A fresh pair is absent: the lazy-entry rule — absence *is* the neutral
+  // all-zero Relationship, and the query pair answers nullptr, not a
+  // dangling pointer dressed up as data.
+  REQUIRE(findRelationship(*session.world(), alpha, beta) == nullptr);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship) ==
+          std::nullopt);
+  // The neutral value itself: every dimension at 0.
+  const Relationship neutral = Relationship::neutral();
+  for (const RelationshipDimension dimension : kAllRelationshipDimensions) {
+    REQUIRE(neutral.get(dimension) == kMinRelationshipValue);
+  }
+
+  // Authoring 0 materialises nothing: a zero delta writes nothing, so the
+  // pair stays absent even though a spec exists (the spec is the authored
+  // intent; absence is the live truth).
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     0)));
+  REQUIRE(session.relationships().size() == 1);
+  REQUIRE(session.relationships()[0].value == 0);
+  REQUIRE(findRelationship(*session.world(), alpha, beta) == nullptr);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship) ==
+          std::nullopt);
+
+  // Authoring a real value materialises the entry; the untouched dimensions
+  // of that entry read the stored neutral 0.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     30)));
+  const Relationship *relationship =
+      findRelationship(*session.world(), alpha, beta);
+  REQUIRE(relationship != nullptr);
+  REQUIRE(relationship->get(RelationshipDimension::kFriendship) == 30);
+  REQUIRE(relationship->get(RelationshipDimension::kTrust) == 0);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kTrust)
+              .value_or(-1) == 0);
+}
+
+TEST_CASE("session: relationships publish RelationshipChanged deltas",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  const CharacterId alpha = session.placements()[0].character;
+  const CharacterId beta = session.placements()[1].character;
+
+  std::vector<RelationshipChanged> events;
+  session.world()->events().subscribe<RelationshipChanged>(
+      [&](const RelationshipChanged &event, WorldState &) {
+        events.push_back(event);
+      });
+
+  // The first authoring moves 0 -> 40: one event, holder is the feeler,
+  // target the target, before/after straddle the change.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+  session.stepPerception(); // Resolve the bus: the deltas ride it as designed.
+  REQUIRE(events.size() == 1);
+  REQUIRE(events[0].holder == alpha);
+  REQUIRE(events[0].target == beta);
+  REQUIRE(events[0].dimension == RelationshipDimension::kFriendship);
+  REQUIRE(events[0].before == 0);
+  REQUIRE(events[0].after == 40);
+
+  // Re-authoring the same value publishes nothing: a zero delta writes
+  // nothing at all (the event's name is a promise that something changed).
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+  session.stepPerception();
+  REQUIRE(events.size() == 1);
+
+  // A change from the live value publishes the straddle: 40 -> 65.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     65)));
+  session.stepPerception();
+  REQUIRE(events.size() == 2);
+  REQUIRE(events[1].before == 40);
+  REQUIRE(events[1].after == 65);
+}
+
+TEST_CASE("session: setRelationship rejects invalid inputs, changing nothing",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+
+  std::size_t relationshipEvents = 0;
+  session.world()->events().subscribe<RelationshipChanged>(
+      [&](const RelationshipChanged &, WorldState &) { ++relationshipEvents; });
+
+  // A valid baseline to protect against clobbering.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+
+  // Out-of-range values reject the whole write, never clamped: the spec and
+  // the live state keep the old value, and nothing publishes.
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 1, RelationshipDimension::kTrust, 101)));
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 1, RelationshipDimension::kTrust, -1)));
+  REQUIRE(session.relationships().size() == 1);
+  REQUIRE(session.relationships()[0].value == 40);
+  // The entry (materialised by the baseline friendship write) reads the
+  // untouched trust as the stored neutral 0 — the rejection added nothing.
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kTrust)
+              .value_or(-1) == 0);
+
+  // Out-of-range indices change nothing.
+  REQUIRE_FALSE(
+      ok(session.setRelationship(5, 1, RelationshipDimension::kTrust, 50)));
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 5, RelationshipDimension::kTrust, 50)));
+  REQUIRE(session.relationships().size() == 1);
+
+  // A self-pair is rejected (applyRelationshipDelta rejects it too): the
+  // spec list never holds an entry that could never apply.
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 0, RelationshipDimension::kTrust, 50)));
+  REQUIRE(session.relationships().size() == 1);
+
+  // The sentinel dimension is never a real dimension.
+  REQUIRE_FALSE(ok(session.setRelationship(
+      0, 1, static_cast<RelationshipDimension>(kRelationshipDimensionCount),
+      50)));
+  REQUIRE(session.relationships().size() == 1);
+
+  session.stepPerception(); // Resolve: the rejections published nothing.
+  REQUIRE(relationshipEvents == 1); // Only the baseline authoring.
+
+  // Endpoints are valid (0 and 100 inclusive).
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kTrust,
+                                     100)));
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kTrust)
+              .value_or(-1) == 100);
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kTrust, 0)));
+  // 100 -> 0 is a real move (the entry exists, the value lands on the
+  // floor): the read-back answers the stored 0, and the spec stores the
+  // authored 0 — both honest.
+  REQUIRE(session.relationships().size() == 2);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kTrust)
+              .value_or(-1) == 0);
+}
+
+TEST_CASE("session: a dead entity refuses a seed and a relationship without "
+          "world contact",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  const CharacterId alpha = session.placements()[0].character;
+
+  // The token sentinel is not registry liveness: destroying alpha's entity
+  // directly (the session's own removal path drops the spec in the same
+  // call, so only an external producer can reach this state) leaves a
+  // spawned flag with a dead token. The write paths reject dead entities —
+  // the session must refuse too, so "stored and applied" never becomes
+  // "stored, apply silently failed".
+  REQUIRE(ok(session.world()->entities().destroy(alpha)));
+  REQUIRE(session.placements()[0].spawned); // The flag is stale by design.
+
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+  REQUIRE(session.placements()[0].seed.fear == 0);
+  REQUIRE(session.placements()[0].seed.health == 100);
+  REQUIRE(session.placements()[0].seed.fatigue == 0);
+
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                 40)));
+  REQUIRE_FALSE( // The dead endpoint poisons both directions.
+      ok(session.setRelationship(1, 0, RelationshipDimension::kFriendship,
+                                 40)));
+  REQUIRE(session.relationships().empty());
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship) ==
+          std::nullopt);
+}
+
+TEST_CASE("session: an unspawned endpoint refuses a relationship without "
+          "world contact",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  buffer.addRoom("b", square(10, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(1, {15, 5}, "beta")));
+
+  // A valid pair first — the baseline the refusal must not clobber.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+
+  // Break beta's room: the rebuild skips it, so beta can no longer spawn —
+  // kept and flagged, like every other broken spec. alpha stays spawned:
+  // one unspawned endpoint is enough to refuse (both endpoints are required).
+  buffer.setRoomVertices(1, bowtie());
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE_FALSE(session.placements()[1].spawned);
+
+  std::size_t relationshipEvents = 0;
+  session.world()->events().subscribe<RelationshipChanged>(
+      [&](const RelationshipChanged &, WorldState &) { ++relationshipEvents; });
+
+  // The write refuses: there is no live pair to write to, so nothing is
+  // stored and nothing touches the world (the fail-safe convention).
+  REQUIRE_FALSE(
+      ok(session.setRelationship(0, 1, RelationshipDimension::kTrust, 50)));
+  REQUIRE(session.relationships().size() == 1); // The baseline, untouched.
+  REQUIRE(session.relationships()[0].value == 40);
+  session.stepPerception(); // Resolve: nothing publishes — the refusal.
+  REQUIRE(relationshipEvents == 0);
+
+  // Fix the room: the recompile respawns both — and re-applies the pair
+  // that survived (specs survive recompiles; the re-apply skips unspawned
+  // endpoints and resumes once they spawn again).
+  buffer.setRoomVertices(1, square(10, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[1].spawned);
+  const Relationship *relationship = findRelationship(
+      *session.world(), session.placements()[0].character,
+      session.placements()[1].character);
+  REQUIRE(relationship != nullptr);
+  REQUIRE(relationship->get(RelationshipDimension::kFriendship) == 40);
+
+  // Now both spawned: the authoring applies — live, immediately.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kTrust,
+                                     50)));
+  REQUIRE(relationship->get(RelationshipDimension::kTrust) == 50);
+}
+
+TEST_CASE("session: authored relationships survive a recompile "
+          "(the fresh-run model)",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+  REQUIRE(ok(session.setRelationship(1, 0, RelationshipDimension::kTrust,
+                                     15)));
+
+  // Drift first, through the module's write path (a producer's footprint):
+  // alpha's friendship toward beta falls to 0.
+  REQUIRE(ok(applyRelationshipDelta(*session.world(),
+                                    session.placements()[0].character,
+                                    session.placements()[1].character,
+                                    RelationshipDimension::kFriendship, -40)));
+  const Relationship *drifted =
+      findRelationship(*session.world(), session.placements()[0].character,
+                       session.placements()[1].character);
+  REQUIRE(drifted != nullptr);
+  REQUIRE(drifted->get(RelationshipDimension::kFriendship) == 0);
+
+  // The recompile is a fresh run: the world (and with it the agent entities)
+  // is rebuilt, and the specs re-apply — the pairs return to their authored
+  // values like the agents return to their spec positions (a
+  // set-and-immediately-recompile would pass even if re-applying did
+  // nothing; the drift in between is the point).
+  session.apply(buffer);
+  REQUIRE(session.relationships().size() == 2); // Specs survive, unchanged.
+  REQUIRE(session.relationships()[0].value == 40);
+  REQUIRE(session.relationships()[1].value == 15);
+  const Relationship *reapplied = findRelationship(
+      *session.world(), session.placements()[0].character,
+      session.placements()[1].character);
+  const Relationship *reverse = findRelationship(
+      *session.world(), session.placements()[1].character,
+      session.placements()[0].character);
+  REQUIRE(reapplied != nullptr);
+  REQUIRE(reverse != nullptr);
+  REQUIRE(reapplied->get(RelationshipDimension::kFriendship) == 40);
+  REQUIRE(reverse->get(RelationshipDimension::kTrust) == 15);
+}
+
+TEST_CASE("session: the re-apply publishes its deltas on the fresh world's "
+          "bus",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kHostility,
+                                     10)));
+
+  // Recompile: the re-apply publishes during apply — on the fresh world's
+  // bus (the old bus and its subscribers died with the old world).
+  session.apply(buffer);
+
+  // Subscribing before the next resolve still receives the queued events:
+  // resolve drains the whole queue to whoever is subscribed at drain time.
+  std::vector<RelationshipChanged> events;
+  session.world()->events().subscribe<RelationshipChanged>(
+      [&](const RelationshipChanged &event, WorldState &) {
+        events.push_back(event);
+      });
+  session.stepPerception(); // Resolve: delivers the queued re-apply deltas.
+
+  // Both specs re-applied, in authoring order, from the neutral absence.
+  REQUIRE(events.size() == 2);
+  REQUIRE(events[0].dimension == RelationshipDimension::kFriendship);
+  REQUIRE(events[0].before == 0);
+  REQUIRE(events[0].after == 40);
+  REQUIRE(events[1].dimension == RelationshipDimension::kHostility);
+  REQUIRE(events[1].before == 0);
+  REQUIRE(events[1].after == 10);
+  REQUIRE(events[0].holder == session.placements()[0].character);
+  REQUIRE(events[0].target == session.placements()[1].character);
+}
+
+TEST_CASE("session: removing one side leaves the survivor's map clean",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "beta")));
+  const CharacterId alpha = session.placements()[0].character;
+  const CharacterId beta = session.placements()[1].character;
+
+  // Both directions authored: alpha's map holds an entry for beta.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40)));
+  REQUIRE(ok(session.setRelationship(1, 0, RelationshipDimension::kTrust,
+                                     15)));
+  REQUIRE(findRelationshipMap(*session.world(), alpha) != nullptr);
+  REQUIRE(findRelationshipMap(*session.world(), alpha)
+              ->outgoing.count(beta) == 1);
+
+  // Remove beta: the entity is destroyed immediately, but the cleanup
+  // handler (installRelationships) runs in the next resolve — the
+  // eventual-consistency semantics the knowledge view already shows.
+  REQUIRE(ok(session.removeAgent(1)));
+  // Until the resolve, the survivor's map still holds the stale entry —
+  // but the query stays honest: findRelationship's target-liveness
+  // re-check answers null for it.
+  REQUIRE(findRelationship(*session.world(), alpha, beta) == nullptr);
+  REQUIRE(findRelationshipMap(*session.world(), alpha)
+              ->outgoing.count(beta) == 1);
+  // And the pair specs dropped: the keep-and-flag rule's "drop" arm,
+  // mirrored library-side (a pair needs both sides).
+  REQUIRE(session.relationships().empty());
+
+  // The resolve runs the cleanup handler: the survivor's map is clean.
+  session.stepPerception();
+  REQUIRE(findRelationshipMap(*session.world(), alpha)
+              ->outgoing.count(beta) == 0);
+  REQUIRE(findRelationship(*session.world(), alpha, beta) == nullptr);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship) ==
+          std::nullopt);
+}
+
+TEST_CASE("session: relationship specs re-index when a placement is removed",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {2, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "beta")));
+  REQUIRE(ok(session.placeAgent(0, {8, 5}, "gamma")));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40))); // alpha -> beta
+  REQUIRE(ok(session.setRelationship(1, 2, RelationshipDimension::kTrust,
+                                     30))); // beta -> gamma
+  REQUIRE(ok(session.setRelationship(2, 0, RelationshipDimension::kLoyalty,
+                                     20))); // gamma -> alpha
+
+  // Remove alpha (index 0): the pairs touching it drop; beta -> gamma's
+  // indices decrement (1 -> 0, 2 -> 1).
+  REQUIRE(ok(session.removeAgent(0)));
+  REQUIRE(session.relationships().size() == 1);
+  REQUIRE(session.relationships()[0].fromPlacement == 0);
+  REQUIRE(session.relationships()[0].toPlacement == 1);
+  REQUIRE(session.relationships()[0].dimension ==
+          RelationshipDimension::kTrust);
+  REQUIRE(session.relationships()[0].value == 30);
+
+  // The read-back follows the re-index: beta now feels toward gamma at
+  // index (0, 1) — the live world agrees.
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kTrust)
+              .value_or(-1) == 30);
+  // The entry (materialised by the trust write) reads the untouched
+  // friendship as the stored neutral 0; the dropped alpha -> beta pair is
+  // gone from the specs and from the live world alike.
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kFriendship)
+              .value_or(-1) == 0);
+  const Relationship *betaTowardGamma = findRelationship(
+      *session.world(), session.placements()[0].character,
+      session.placements()[1].character);
+  REQUIRE(betaTowardGamma != nullptr);
+  REQUIRE(betaTowardGamma->get(RelationshipDimension::kTrust) == 30);
+
+  // The recompile re-applies the re-indexed spec — the fresh-run model on
+  // top of the re-index.
+  session.apply(buffer);
+  REQUIRE(session.relationships().size() == 1);
+  const Relationship *reapplied = findRelationship(
+      *session.world(), session.placements()[0].character,
+      session.placements()[1].character);
+  REQUIRE(reapplied != nullptr);
+  REQUIRE(reapplied->get(RelationshipDimension::kTrust) == 30);
+}
+
+TEST_CASE("session: relationship specs re-index when a room is removed",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  buffer.addRoom("b", square(10, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));  // room a
+  REQUIRE(ok(session.placeAgent(1, {15, 5}, "beta")));  // room b
+  REQUIRE(ok(session.placeAgent(1, {18, 5}, "gamma"))); // room b
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     40))); // alpha -> beta
+  REQUIRE(ok(session.setRelationship(1, 2, RelationshipDimension::kLoyalty,
+                                     20))); // beta -> gamma
+  REQUIRE(ok(session.setRelationship(2, 0, RelationshipDimension::kHostility,
+                                     10))); // gamma -> alpha
+
+  // Remove room a: alpha drops with it; beta and gamma stay (rooms
+  // decrement 1 -> 0, placement indices 1 -> 0 and 2 -> 1). The specs
+  // re-index exactly like the placements.
+  buffer.removeRoom(0);
+  session.onRoomRemoved(0);
+  REQUIRE(session.placements().size() == 2);
+  REQUIRE(session.placements()[0].label == "beta");
+  REQUIRE(session.placements()[1].label == "gamma");
+  REQUIRE(session.relationships().size() == 1);
+  REQUIRE(session.relationships()[0].fromPlacement == 0); // beta
+  REQUIRE(session.relationships()[0].toPlacement == 1);   // gamma
+  REQUIRE(session.relationships()[0].dimension ==
+          RelationshipDimension::kLoyalty);
+  REQUIRE(session.relationships()[0].value == 20);
+  REQUIRE(session.relationshipValue(0, 1, RelationshipDimension::kLoyalty)
+              .value_or(-1) == 20);
+
+  // The recompile re-applies the re-indexed spec.
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[1].spawned);
+  const Relationship *reapplied = findRelationship(
+      *session.world(), session.placements()[0].character,
+      session.placements()[1].character);
+  REQUIRE(reapplied != nullptr);
+  REQUIRE(reapplied->get(RelationshipDimension::kLoyalty) == 20);
+}
+
+TEST_CASE("session: relationship specs survive an empty room removal and "
+          "drop with the last room",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  buffer.addRoom("b", square(10, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(1, {15, 5}, "beta"))); // room b only
+  REQUIRE(ok(session.placeAgent(1, {18, 5}, "gamma"))); // room b only
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kTrust,
+                                     30)));
+
+  // Remove room a — it holds no placements: the identity remap leaves the
+  // specs untouched, and the survivors' room indices decrement (the
+  // placements' own rule).
+  buffer.removeRoom(0);
+  session.onRoomRemoved(0);
+  REQUIRE(session.placements().size() == 2);
+  REQUIRE(session.placements()[0].label == "beta");
+  REQUIRE(session.placements()[0].bufferRoom == 0);
+  REQUIRE(session.relationships().size() == 1);
+  REQUIRE(session.relationships()[0].fromPlacement == 0);
+  REQUIRE(session.relationships()[0].toPlacement == 1);
+  REQUIRE(session.relationships()[0].value == 30);
+
+  // Remove the last room: every placement and every spec drops.
+  buffer.removeRoom(0);
+  session.onRoomRemoved(0);
+  REQUIRE(session.placements().empty());
+  REQUIRE(session.relationships().empty());
 }

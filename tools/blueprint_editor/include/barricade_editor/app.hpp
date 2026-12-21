@@ -170,6 +170,33 @@ struct AppState {
   int seedDraftFatigue = 0;
   int seedDraftOwner = -1;
 
+  // --- Relationship draft (SIM-076) ------------------------------------------
+  // The selected placement's outgoing-relationship draft: the target
+  // placement index and the five dimension values (0–100). The widgets own
+  // these (imgui needs stable addresses across frames); synced from the
+  // session's specs when the owner stamps differ from the current picks,
+  // and written through via SimSession::setRelationship on Apply — applied
+  // live and re-applied at every recompile (the fresh-run model). The
+  // stamps follow selectedAgent and the target pick: either mismatch
+  // resyncs — the seed draft's lesson: placement indices are reused by
+  // remove/place cycles, and a stale draft must never write onto a
+  // different agent's pair. Removal sites drop the pick outright
+  // (resetRelationshipDraft); the section's use-time validation is the
+  // belt-and-braces.
+
+  /// The chosen target placement index (-1 = unset); validated at use time
+  /// (out of range, the selection itself, or an unspawned placement read
+  /// as unset).
+  int relDraftTarget = -1;
+  /// The five dimension drafts, indexed by RelationshipDimension
+  /// (\c kAllRelationshipDimensions is in enum order, so the index is the
+  /// value).
+  std::array<int, kRelationshipDimensionCount> relDraftValues{};
+  /// Owner stamps: the selection and target pick the drafts were last
+  /// synced to (-1 = never); a mismatch forces a resync from the specs.
+  int relDraftAgentOwner = -1;
+  int relDraftTargetOwner = -1;
+
   // --- Decision view (SIM-018–025) ------------------------------------------
   // The panel's own transient state: what the issue/planner controls are
   // configured for, the last plan result, and the decision probe's stage

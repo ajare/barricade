@@ -329,11 +329,13 @@ deltas via `applyPsychologyDelta` / `applyConditionDelta`, the scenario
 runner's pattern — never a direct component write; `PsychologyChanged` /
 `PhysicalConditionChanged` ride the bus as designed (they become visible in
 the turn log with the M3 inspection work). `SimSession::seedState(index,
-seed)` requires a spawned placement: it stores the seed on the spec and
-applies it live. An unspawned placement (a broken room or position — kept
-and flagged) refuses the seed without world contact, spec untouched: fix
-the room, recompile, then seed (the fail-safe convention — rejection leaves
-the instance exactly as it was). Values outside 0–100 reject the whole
+seed)` requires a spawned **and live** placement: it stores the seed on the
+spec and applies it live. An unspawned placement (a broken room or position
+— kept and flagged) refuses the seed without world contact, spec untouched
+— the liveness check is the registry's, not the token sentinel's, so a
+placement whose entity was destroyed externally refuses too; the fail-safe
+convention — rejection leaves the instance exactly as it was. Fix the room,
+recompile, then seed. Values outside 0–100 reject the whole
 seed, never clamped (validate-once, the definition-side posture).
 **Every recompile re-seeds**: agents return to their seed values like they
 return to their spec positions — the fresh-run model, kept honest. The
@@ -342,6 +344,48 @@ selected agent (the spec-vs-live pattern the positions established,
 extended) and edits the seed through three bounded sliders (disabled for
 `[not placed]` agents — a seed needs a placed agent); fear decays from the
 next turn (the recovery tick runs inside `stepTurn`).
+
+### Authored relationships (SIM-076)
+
+The **Relationships** section of the Perception panel authors **directed
+relationships** between placed agents — the five dimensions (friendship,
+trust, loyalty, hostility, dependency), 0–100 each, **asymmetric by
+construction**: A→B need not equal B→A, because each direction is the
+holder's own `RelationshipMap` entry and the write path never touches the
+target's. Pairs are **session state, never serialised**: the library owns a
+list of pair specs (`{ fromPlacement, toPlacement, dimension, value }`, one
+spec per triple — `SimSession::setRelationship` upserts), applied through
+the relationship module's **single write path only** — (target − current)
+deltas via `applyRelationshipDelta`, clamped, announced by
+`RelationshipChanged` only when a value moves, never a direct map write.
+Authoring requires **both** endpoints spawned **and live** — SIM-075's
+strict contract, extended to pairs: an unspawned (or dead) endpoint refuses
+without world contact, spec untouched (fix the room, recompile, then
+author; the liveness check is the registry's, not the token sentinel's, so
+an external destroy can never turn a write into "stored, apply silently
+failed"); self-pairs and the
+sentinel dimension are rejected before storing, so the spec list never holds
+an entry that could never apply. Values outside 0–100 reject the whole
+write, never clamped (validate-once). `SimSession::relationshipValue` is
+the read-back helper over `findRelationship`: **absence is neutral** (the
+lazy-entry rule — an absent pair answers `nullopt`, never a stored zero
+dressed up as data), and the target's liveness re-check keeps it honest if
+an agent is removed. Placement indices re-index exactly like the placements
+themselves — pairs touching a removed placement drop, later indices
+decrement (`removeAgent` / `onRoomRemoved` mirror the rule) — and the
+survivor's live map is cleaned by the `installRelationships` subscriber at
+the next resolve (the D1 eventual-consistency the knowledge view shows).
+**Every recompile re-applies** the pairs, like seeds — the fresh-run model,
+kept honest; specs whose endpoint is unspawned skip and resume once it
+spawns again. The panel shows the selection's authored pairs with their
+**live** read-back values — an unmaterialised pair reads *(unset)* (absence
+is neutral), and an unspawned endpoint shows the spec's value marked
+*(unplaced)*, so a non-zero author never reads as lost — and edits through
+a target picker plus five bounded sliders and an explicit **Apply** — the
+draft syncs from the specs on selection/target change and snaps back
+honestly on any rejection. Relationships ship with no producers yet
+(SIM-049/050's billing), so seeding is the only way they move — and the
+SIM-036/037 `relationshipAffinityPull` consumes them from here.
 
 ### Placement, turns and orders
 
@@ -646,7 +690,11 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
 - `tests/test_sim_session.cpp` (tag `[editor]`) — the observation view's
   library logic: building a fresh world from a buffer, transient placements
   (spawn, re-index on room removal, recompile survival, keep-and-flag when a
-  room becomes invalid or is skipped), and perception stepping against
+  room becomes invalid or is skipped), authored character definitions
+  (SIM-074), starting-state seeds (SIM-075), authored directed
+  relationships (SIM-076 — asymmetric read-back, neutral absence,
+  `RelationshipChanged` deltas, the strict unspawned contract, survivor-map
+  cleanliness on removal, spec re-indexing), and perception stepping against
   SIM-013's own geometry (same-room detection, the room and range gates,
   concave occlusion, determinism). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's

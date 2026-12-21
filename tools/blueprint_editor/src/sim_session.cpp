@@ -10,6 +10,31 @@
 namespace barricade {
 namespace editor {
 
+namespace {
+
+/// \brief The live character of a placement, or an invalid token.
+///
+/// The one resolution every resolving method shares: out-of-range, unspawned
+/// or character-less placements answer the invalid token, and every underlying
+/// API (the planner's context validation, the manager's owner check, the
+/// collect's fail-safe query, the relationship read-back's fail-safe answer)
+/// answers the invalid token honestly. No method duplicates the check — the
+/// core APIs are already fail-safe; the session only guarantees a character
+/// to hand them.
+CharacterId placementCharacter(const std::vector<AgentPlacement> &placements,
+                               std::size_t index) {
+  if (index >= placements.size()) {
+    return invalidId<CharacterId>();
+  }
+  const AgentPlacement &placement = placements[index];
+  if (!placement.spawned || !placement.character.valid()) {
+    return invalidId<CharacterId>();
+  }
+  return placement.character;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // ObservationCollector
 // ---------------------------------------------------------------------------
@@ -187,6 +212,10 @@ void SimSession::apply(const EditBuffer &buffer) {
 
   // Re-apply the transient placements against the fresh world.
   reapplyPlacements();
+
+  // Re-apply the authored relationships (SIM-076) — after every placement
+  // re-spawns, so both endpoints resolve to this world's fresh tokens.
+  reapplyRelationships();
 }
 
 void SimSession::reset() noexcept {
@@ -194,6 +223,9 @@ void SimSession::reset() noexcept {
   scheduler_.reset();
   nav_.reset();
   placements_.clear();
+  // Authored relationships are session state too (SIM-076): New / Load drops
+  // them — pairs only exist between placements, and the placements are gone.
+  relationships_.clear();
   // Authored definitions are session state too (SIM-074): New / Load drops
   // them — a new session starts from the shared Observer alone.
   definitions_.clear();
@@ -267,6 +299,32 @@ void SimSession::reapplyPlacements() {
   }
 }
 
+void SimSession::reapplyRelationships() {
+  // The relationship specs re-apply like seeds (SIM-075/076): every
+  // recompile is a fresh run, and the authored pairs re-apply — the
+  // fresh-run model, kept honest. Specs whose endpoint is unspawned (a
+  // broken room or position — kept and flagged) skip: the spec stays, and
+  // applies once the endpoint spawns again (the keep-and-flag rule's pair
+  // mirror — setRelationship's strict contract keeps authoring to spawned
+  // pairs, so this is the only unspawned path left). Both endpoints resolve
+  // through the just-respawned placements, so the characters are this
+  // world's fresh tokens.
+  for (const RelationshipSpec &spec : relationships_) {
+    if (spec.fromPlacement >= placements_.size() ||
+        spec.toPlacement >= placements_.size()) {
+      continue; // Belt-and-braces: removals re-index specs; cannot fire.
+    }
+    const AgentPlacement &from = placements_[spec.fromPlacement];
+    const AgentPlacement &to = placements_[spec.toPlacement];
+    if (!from.spawned || !to.spawned || !from.character.valid() ||
+        !to.character.valid()) {
+      continue;
+    }
+    applyRelationship(*world_, from.character, to.character, spec.dimension,
+                      spec.value);
+  }
+}
+
 Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
                               std::string label, std::size_t definition) {
   if (world_ == nullptr) {
@@ -325,7 +383,13 @@ Status SimSession::seedState(std::size_t placementIndex,
   // room or position — kept and flagged) refuses without world contact,
   // spec untouched (the fail-safe convention: rejection leaves the
   // instance exactly as it was). Fix the room, recompile, then seed.
-  if (!placement.spawned || !placement.character.valid() || world_ == nullptr) {
+  // The liveness check is the registry's, not the token sentinel's: an
+  // external destroy (the session's own removal path drops the spec in the
+  // same call) can leave a spawned flag with a dead entity, and the write
+  // paths reject dead entities — refusing here keeps "stored and applied"
+  // from ever becoming "stored, apply silently failed".
+  if (!placement.spawned || !placement.character.valid() ||
+      world_ == nullptr || !world_->entities().valid(placement.character)) {
     return Status::kFailure;
   }
   // Validate-once, the definition-side posture: one out-of-range value
@@ -373,6 +437,26 @@ void SimSession::applySeed(WorldState &world, CharacterId character,
   }
 }
 
+void SimSession::applyRelationship(WorldState &world, CharacterId from,
+                                   CharacterId to,
+                                   RelationshipDimension dimension,
+                                   RelationshipValue value) {
+  // The module's single write path (relationship.hpp): (target − current)
+  // deltas through applyRelationshipDelta — clamped, announced, never a
+  // direct map write. On a fresh world the pair is absent, so the delta is
+  // the authored value itself ("a delta from neutral", the ticket's
+  // wording); on a live pair the delta lands exactly on the authored value.
+  // A zero delta writes nothing (and publishes nothing): absence stays
+  // neutral rather than materialising a stored zero (the lazy-entry rule).
+  const Relationship *current = findRelationship(world, from, to);
+  const RelationshipValue currentValue =
+      current != nullptr ? current->get(dimension) : kMinRelationshipValue;
+  const RelationshipValue delta = value - currentValue;
+  if (delta != 0) {
+    applyRelationshipDelta(world, from, to, dimension, delta);
+  }
+}
+
 Status SimSession::removeAgent(std::size_t placementIndex) {
   if (placementIndex >= placements_.size()) {
     return Status::kFailure;
@@ -385,6 +469,30 @@ Status SimSession::removeAgent(std::size_t placementIndex) {
   }
   placements_.erase(placements_.begin() +
                     static_cast<std::ptrdiff_t>(placementIndex));
+  // The relationship specs re-index like the placements (SIM-076): pairs
+  // touching the removed placement drop — the keep-and-flag rule's "drop"
+  // arm, mirrored library-side — and later indices decrement. The survivor's
+  // live map is cleaned by the relationship cleanup subscriber
+  // (installRelationships) at the next resolve; until then the stale entry
+  // is inert: findRelationship's target-liveness re-check answers null for
+  // it, and a reused slot mints a different versioned token, so it can never
+  // alias the new occupant.
+  std::vector<RelationshipSpec> kept;
+  kept.reserve(relationships_.size());
+  for (RelationshipSpec &spec : relationships_) {
+    if (spec.fromPlacement == placementIndex ||
+        spec.toPlacement == placementIndex) {
+      continue;
+    }
+    if (spec.fromPlacement > placementIndex) {
+      --spec.fromPlacement;
+    }
+    if (spec.toPlacement > placementIndex) {
+      --spec.toPlacement;
+    }
+    kept.push_back(spec);
+  }
+  relationships_ = std::move(kept);
   return Status::kOk;
 }
 
@@ -393,18 +501,43 @@ void SimSession::onRoomRemoved(std::size_t removedRoomIndex) {
   // placements, decrement later rooms'. Specs only — the world's entities are
   // rebuilt on the next apply (the buffer is dirty by then, so stepping
   // perception is gated off until a recompile).
+  // Old placement index -> new index; dropped placements keep the not-found
+  // marker. The relationship specs (SIM-076) re-index through it exactly
+  // like the placements themselves.
+  constexpr std::size_t kDropped = static_cast<std::size_t>(-1);
   std::vector<AgentPlacement> kept;
   kept.reserve(placements_.size());
-  for (AgentPlacement &placement : placements_) {
+  std::vector<std::size_t> oldToNew(placements_.size(), kDropped);
+  for (std::size_t i = 0; i < placements_.size(); ++i) {
+    AgentPlacement &placement = placements_[i];
     if (placement.bufferRoom == removedRoomIndex) {
       continue; // Dropped with its room.
     }
     if (placement.bufferRoom > removedRoomIndex) {
       placement.bufferRoom -= 1;
     }
+    oldToNew[i] = kept.size();
     kept.push_back(std::move(placement));
   }
   placements_ = std::move(kept);
+
+  // The relationship specs re-index like the placements (SIM-076): pairs
+  // touching a dropped placement drop; later indices remap.
+  std::vector<RelationshipSpec> keptRelationships;
+  keptRelationships.reserve(relationships_.size());
+  for (RelationshipSpec &spec : relationships_) {
+    if (spec.fromPlacement >= oldToNew.size() ||
+        spec.toPlacement >= oldToNew.size() ||
+        oldToNew[spec.fromPlacement] == kDropped ||
+        oldToNew[spec.toPlacement] == kDropped) {
+      continue; // Dropped with its endpoint (the size check is
+                // belt-and-braces: specs are re-indexed on every removal).
+    }
+    spec.fromPlacement = oldToNew[spec.fromPlacement];
+    spec.toPlacement = oldToNew[spec.toPlacement];
+    keptRelationships.push_back(spec);
+  }
+  relationships_ = std::move(keptRelationships);
 }
 
 // --- Authored character definitions (SIM-074) -------------------------------
@@ -477,6 +610,101 @@ std::size_t SimSession::characterDefinitionUseCount(
     }
   }
   return count;
+}
+
+// --- Authored relationships (SIM-076) ----------------------------------------
+
+Status SimSession::setRelationship(std::size_t fromPlacement,
+                                   std::size_t toPlacement,
+                                   RelationshipDimension dimension,
+                                   RelationshipValue value) {
+  if (world_ == nullptr || fromPlacement >= placements_.size() ||
+      toPlacement >= placements_.size()) {
+    return Status::kFailure;
+  }
+  // Both endpoints must be placed and live — the strict contract SIM-075
+  // established, extended to pairs: an unspawned endpoint refuses without
+  // world contact, spec untouched (the fail-safe convention: rejection
+  // leaves the instance exactly as it was). Fix the room, recompile, then
+  // author. The liveness check is the registry's, not the token sentinel's:
+  // an external destroy (the session's own removal path drops the spec in
+  // the same call) can leave a spawned flag with a dead entity, and
+  // applyRelationshipDelta rejects dead entities — refusing here keeps
+  // "stored and applied" from ever becoming "stored, apply silently
+  // failed". With every check below passing, the post-upsert apply's own
+  // validation battery (non-self, the character-kind and component guards)
+  // cannot fail: a live spawned character carries them all.
+  const AgentPlacement &from = placements_[fromPlacement];
+  const AgentPlacement &to = placements_[toPlacement];
+  if (!from.spawned || !from.character.valid() || !to.spawned ||
+      !to.character.valid() || !world_->entities().valid(from.character) ||
+      !world_->entities().valid(to.character)) {
+    return Status::kFailure;
+  }
+  // A self-relationship is rejected here and by applyRelationshipDelta
+  // alike (the module's own validation battery): refuse before storing, so
+  // the spec list never holds an entry that could never apply.
+  if (fromPlacement == toPlacement) {
+    return Status::kFailure;
+  }
+  // The sentinel dimension (kCount) is never a real dimension — the same
+  // runtime-trust check as the psychology/condition write paths.
+  if (static_cast<std::size_t>(dimension) >= kRelationshipDimensionCount) {
+    return Status::kFailure;
+  }
+  // Validate-once, the definition-side posture: one out-of-range value
+  // rejects the whole write, never clamped, nothing changes.
+  if (value < kMinRelationshipValue || value > kMaxRelationshipValue) {
+    return Status::kFailure;
+  }
+  // Upsert: one spec per (from, to, dimension) triple — the list never
+  // holds two specs for the same triple, and re-applies stay deterministic.
+  bool found = false;
+  for (RelationshipSpec &spec : relationships_) {
+    if (spec.fromPlacement == fromPlacement &&
+        spec.toPlacement == toPlacement && spec.dimension == dimension) {
+      spec.value = value;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    relationships_.push_back(
+        RelationshipSpec{fromPlacement, toPlacement, dimension, value});
+  }
+  applyRelationship(*world_, from.character, to.character, dimension, value);
+  return Status::kOk;
+}
+
+std::optional<RelationshipValue> SimSession::relationshipValue(
+    std::size_t fromPlacement, std::size_t toPlacement,
+    RelationshipDimension dimension) const {
+  if (world_ == nullptr) {
+    return std::nullopt;
+  }
+  // The sentinel dimension is never a real dimension: the core's get()
+  // treats it as a programming error (its documented precondition), and
+  // this public surface fails safe instead — the honest nullopt, so every
+  // fail-safe step in the contract answers nullopt literally.
+  if (static_cast<std::size_t>(dimension) >= kRelationshipDimensionCount) {
+    return std::nullopt;
+  }
+  // The shared resolution: out-of-range or unspawned endpoints answer the
+  // invalid token, and findRelationship answers it honestly (fail-safe).
+  const CharacterId from = placementCharacter(placements_, fromPlacement);
+  const CharacterId to = placementCharacter(placements_, toPlacement);
+  if (!from.valid() || !to.valid()) {
+    return std::nullopt;
+  }
+  const Relationship *relationship = findRelationship(*world_, from, to);
+  if (relationship == nullptr) {
+    // Absence is neutral (the lazy-entry rule): the read-back answers
+    // nullopt rather than dressing the neutral up as a stored value (the
+    // findRelationship posture — callers that want the neutral construct
+    // Relationship::neutral()).
+    return std::nullopt;
+  }
+  return relationship->get(dimension);
 }
 
 void SimSession::stepPerception() {
@@ -640,30 +868,9 @@ Status SimSession::runSystemThrough(int index) {
 // ---------------------------------------------------------------------------
 // The M2 decision surface (SIM-018–025)
 // ---------------------------------------------------------------------------
-
-namespace {
-
-/// \brief The live character of a placement, or an invalid token.
-///
-/// The one resolution every method below shares: out-of-range, unspawned or
-/// character-less placements answer the invalid token, and every underlying
-/// API (the planner's context validation, the manager's owner check, the
-/// collect's fail-safe query) answers the invalid token honestly. No method
-/// duplicates the check — the core APIs are already fail-safe; the session
-/// only guarantees a character to hand them.
-CharacterId placementCharacter(const std::vector<AgentPlacement> &placements,
-                               std::size_t index) {
-  if (index >= placements.size()) {
-    return invalidId<CharacterId>();
-  }
-  const AgentPlacement &placement = placements[index];
-  if (!placement.spawned || !placement.character.valid()) {
-    return invalidId<CharacterId>();
-  }
-  return placement.character;
-}
-
-} // namespace
+//
+// The shared placementCharacter resolution (top of the file) is the one
+// character hand-off every method below relies on.
 
 const NavigationGraph &SimSession::nav() const noexcept {
   static const NavigationGraph kEmpty;
