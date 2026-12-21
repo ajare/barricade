@@ -26,7 +26,9 @@
 #include <catch.hpp>
 
 #include <array>
+#include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <string>
 #include <variant>
 #include <vector>
@@ -60,6 +62,15 @@ std::vector<Vec2> roomU() {
           {3.0f, 4.0f},
           {3.0f, 12.0f},
           {0.0f, 12.0f}};
+}
+
+/// Bit-exact float equality (the house memcmp shape).
+bool bitsEqual(float a, float b) {
+  std::uint32_t ua;
+  std::uint32_t ub;
+  std::memcpy(&ua, &a, sizeof(ua));
+  std::memcpy(&ub, &b, sizeof(ub));
+  return ua == ub;
 }
 
 } // namespace
@@ -2363,6 +2374,7 @@ TEST_CASE("session: the M3 read helpers answer fail-safe without world or "
   REQUIRE_FALSE(session.agentCondition(0).has_value());
   REQUIRE(session.agentRelationships(0).empty());
   REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+  REQUIRE_FALSE(session.agentEffectivePerceptionRange(0).has_value());
 
   EditBuffer buffer;
   buffer.addRoom("a", square(0, 0, 10, 10));
@@ -2375,6 +2387,7 @@ TEST_CASE("session: the M3 read helpers answer fail-safe without world or "
   REQUIRE_FALSE(session.agentCondition(2).has_value());
   REQUIRE(session.agentRelationships(2).empty());
   REQUIRE_FALSE(session.agentAuthoredProperties(2).has_value());
+  REQUIRE_FALSE(session.agentEffectivePerceptionRange(2).has_value());
 
   // Unspawned placement (the broken-room flag): same.
   buffer.setRoomVertices(0, bowtie());
@@ -2385,6 +2398,7 @@ TEST_CASE("session: the M3 read helpers answer fail-safe without world or "
   REQUIRE_FALSE(session.agentCondition(0).has_value());
   REQUIRE(session.agentRelationships(0).empty());
   REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+  REQUIRE_FALSE(session.agentEffectivePerceptionRange(0).has_value());
 
   // A registry-dead character (the stale spawned flag — only an external
   // producer can reach this state): the reads refuse world contact too.
@@ -2399,6 +2413,7 @@ TEST_CASE("session: the M3 read helpers answer fail-safe without world or "
   REQUIRE_FALSE(session.agentCondition(0).has_value());
   REQUIRE(session.agentRelationships(0).empty());
   REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+  REQUIRE_FALSE(session.agentEffectivePerceptionRange(0).has_value());
   // The survivor still reads — but the dead target answers no entry.
   REQUIRE(session.agentRelationships(1).empty());
 }
@@ -2650,4 +2665,137 @@ TEST_CASE("session: M3 delta writes publish into the turn log with correct "
   REQUIRE(sawHealth);
   REQUIRE(sawFatigue);
   REQUIRE(sawFriendship);
+}
+
+TEST_CASE("session: the effective-range helper pins the detection weights "
+          "and the neutral anchor",
+          "[editor]") {
+  // SIM-080: the circle's radius is the agent's effective perception range
+  // against a neutral-stealth target — the detection gate's own
+  // calculation — not the bare constant. The shipped weights are pinned
+  // here through the session's read surface (kAwarenessRangeWeight 0.3:
+  // × 1.3 at awareness 100, × 0.7 at 0, × 1.0 — bit-exactly — at 50);
+  // the fail-safe steps are the battery case's above.
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 12, 12));
+
+  // The authored definitions (the SIM-074 catalog path), everything else
+  // neutral — the Observer definition's own content: Hawk awareness 100,
+  // Plain all-neutral, Mole awareness 0, and Ghost neutral-aware with
+  // stealth 0 — the neutral-target pin: the helper must answer the
+  // neutral 10 m for Ghost whatever its own stealth is (the ticket's
+  // "stealth held at 0.5"; a helper that read the agent's own stealth
+  // would answer 13 m and fail the bitsEqual pin below).
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  attributes[static_cast<std::size_t>(AttributeKind::kAwareness)] =
+      static_cast<AttributeValue>(100);
+  const std::optional<std::size_t> hawkDefinition =
+      session.addCharacterDefinition("Hawk", attributes, traits);
+  REQUIRE(hawkDefinition.has_value());
+  attributes[static_cast<std::size_t>(AttributeKind::kAwareness)] =
+      kNeutralAttributeValue;
+  const std::optional<std::size_t> plainDefinition =
+      session.addCharacterDefinition("Plain", attributes, traits);
+  REQUIRE(plainDefinition.has_value());
+  attributes[static_cast<std::size_t>(AttributeKind::kAwareness)] =
+      static_cast<AttributeValue>(0);
+  const std::optional<std::size_t> moleDefinition =
+      session.addCharacterDefinition("Mole", attributes, traits);
+  REQUIRE(moleDefinition.has_value());
+  attributes.fill(kNeutralAttributeValue);
+  attributes[static_cast<std::size_t>(AttributeKind::kStealth)] =
+      static_cast<AttributeValue>(0);
+  const std::optional<std::size_t> ghostDefinition =
+      session.addCharacterDefinition("Ghost", attributes, traits);
+  REQUIRE(ghostDefinition.has_value());
+
+  session.apply(buffer);
+  // The end-to-end geometry: watcher (the Observer agent) and hawk stand
+  // together at x = 1.0, far sits at x = 11.5 — 10.5 m from both, same
+  // room, clear sightline. 10.5 m is inside the 13 m an awareness-100
+  // agent actually detects and outside the neutral 10 m, so the pair of
+  // assertions below is the awareness difference alone — identical
+  // geometry, identical target.
+  REQUIRE(ok(session.placeAgent(0, {1.0f, 6.0f}, "watcher")));
+  REQUIRE(ok(session.placeAgent(0, {1.0f, 6.0f}, "hawk", *hawkDefinition)));
+  REQUIRE(ok(session.placeAgent(0, {5.5f, 6.0f}, "plain", *plainDefinition)));
+  REQUIRE(ok(session.placeAgent(0, {11.0f, 6.0f}, "mole", *moleDefinition)));
+  REQUIRE(ok(session.placeAgent(0, {11.5f, 6.0f}, "far")));
+  REQUIRE(ok(session.placeAgent(0, {7.0f, 6.0f}, "ghost", *ghostDefinition)));
+  const EntityId watcher =
+      static_cast<EntityId>(session.placements()[0].character);
+  const EntityId hawk =
+      static_cast<EntityId>(session.placements()[1].character);
+  const EntityId far =
+      static_cast<EntityId>(session.placements()[4].character);
+
+  // The value pins: the Observer agent answers kPerceptionRange
+  // bit-exactly (the shared definition's neutral content through the
+  // catalog chain — the headless pin of "the Observer's circle is
+  // pixel-identical to today": same radius, same draw call), the authored
+  // 50 lands on the anchor through its own path bit-exactly, 100 widens
+  // × 1.3 and 0 narrows × 0.7 — the shipped weights through the read
+  // surface.
+  const std::optional<float> watcherRange =
+      session.agentEffectivePerceptionRange(0);
+  REQUIRE(watcherRange.has_value());
+  REQUIRE(bitsEqual(*watcherRange, kPerceptionRange));
+  const std::optional<float> plainRange =
+      session.agentEffectivePerceptionRange(2);
+  REQUIRE(plainRange.has_value());
+  REQUIRE(bitsEqual(*plainRange, kPerceptionRange));
+  const std::optional<float> hawkRange =
+      session.agentEffectivePerceptionRange(1);
+  REQUIRE(hawkRange.has_value());
+  REQUIRE(*hawkRange == Approx(kPerceptionRange * 1.3f));
+  const std::optional<float> moleRange =
+      session.agentEffectivePerceptionRange(3);
+  REQUIRE(moleRange.has_value());
+  REQUIRE(*moleRange == Approx(kPerceptionRange * 0.7f));
+  // The neutral-target pin: Ghost's own stealth is 0 (max visibility), but
+  // the helper holds stealth at neutral — the answer is the neutral 10 m,
+  // bit-exactly, never the 13 m a self-stealth read would give.
+  const std::optional<float> ghostRange =
+      session.agentEffectivePerceptionRange(5);
+  REQUIRE(ghostRange.has_value());
+  REQUIRE(bitsEqual(*ghostRange, kPerceptionRange));
+
+  // The honesty pin, end to end: the helper's value is the range the
+  // detection gate actually applies. hawk sees "far" across 10.5 m —
+  // beyond the bare constant — and watcher (neutral, same position, same
+  // target, same sightline) does not: the drawn circle and the observed
+  // difference are one calculation.
+  session.stepPerception();
+  bool hawkSeesFar = false;
+  bool watcherSeesFar = false;
+  for (const Observation &o : session.observations()) {
+    if (o.observed != far) {
+      continue;
+    }
+    hawkSeesFar = hawkSeesFar || o.observer == hawk;
+    watcherSeesFar = watcherSeesFar || o.observer == watcher;
+  }
+  REQUIRE(hawkSeesFar);
+  REQUIRE_FALSE(watcherSeesFar);
+
+  // The compile-bound story: a definition edit lands at the next Apply &
+  // compile (the catalog is immutable per world; placements re-spawn from
+  // the current session state), and the helper tracks it — the circle
+  // follows the agent's actual awareness. The pins above were the
+  // compiled world's answers; now Hawk's definition is edited to awareness
+  // 0 and re-applied, and the helper answers 7 m — the pre-edit 13 m pin
+  // above is the compile-bound answer this replaces.
+  attributes.fill(kNeutralAttributeValue);
+  attributes[static_cast<std::size_t>(AttributeKind::kAwareness)] =
+      static_cast<AttributeValue>(0);
+  REQUIRE(session.updateCharacterDefinition(*hawkDefinition, "Hawk",
+                                            attributes, traits));
+  session.apply(buffer);
+  const std::optional<float> editedHawkRange =
+      session.agentEffectivePerceptionRange(1);
+  REQUIRE(editedHawkRange.has_value());
+  REQUIRE(*editedHawkRange == Approx(kPerceptionRange * 0.7f));
 }

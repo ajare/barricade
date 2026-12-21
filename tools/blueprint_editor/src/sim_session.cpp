@@ -867,6 +867,33 @@ std::optional<AgentAuthoredReadout> SimSession::agentAuthoredProperties(
   return readout;
 }
 
+std::optional<float> SimSession::agentEffectivePerceptionRange(
+    std::size_t placementIndex) const {
+  if (world_ == nullptr) {
+    return std::nullopt;
+  }
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return std::nullopt;
+  }
+  // SIM-080: one range answer, one site — the detection gate's own
+  // calculation. The observer's awareness resolves through the central
+  // resolver exactly as detectSameRoom resolves it (the definition chain
+  // the agent spawned from; fail-closed to neutral where it cannot
+  // resolve — the Observer definition's own content). Stealth is held at
+  // the neutral fraction, where the target term is × 1.0 exactly: the
+  // per-pair stealth dependence cannot collapse into one circle honestly,
+  // and the neutral-target baseline is the honest single-circle answer.
+  // No component lookup — awareness lives in the definition, so there is
+  // no spawn-time component that can be missing (the resolver's
+  // fail-closed neutral is the fail-safe).
+  const float awareness =
+      attributeFractionsOf(*world_, character)
+          [static_cast<std::size_t>(AttributeKind::kAwareness)];
+  return effectivePerceptionRange(awareness, 0.5f);
+}
+
 void SimSession::stepPerception() {
   if (world_ == nullptr) {
     return;

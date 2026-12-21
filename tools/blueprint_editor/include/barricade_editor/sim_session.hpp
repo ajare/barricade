@@ -691,6 +691,28 @@ class SimSession {
   std::optional<AgentAuthoredReadout>
   agentAuthoredProperties(std::size_t placementIndex) const;
 
+  /// \brief \c placementIndex's agent's effective perception range against
+  /// a **neutral-stealth target** (SIM-080).
+  ///
+  /// The detection gate's own calculation: \c effectivePerceptionRange —
+  /// the function \c detectSameRoom reads — with the agent's awareness
+  /// through the central resolver (\c attributeFractionsOf: the definition
+  /// chain the agent spawned from, fail-closed to neutral where it cannot
+  /// resolve) and stealth held at neutral, where the target term is
+  /// \c × 1.0f exactly. The per-pair stealth dependence cannot collapse
+  /// into one circle honestly; the neutral-target baseline is the honest
+  /// single-circle answer (the plan-route preview's "honest approximation"
+  /// posture). At awareness 50 the result is \c kPerceptionRange
+  /// bit-exactly (the shipped neutral anchor), so a neutral or Observer
+  /// agent's circle renders exactly as the bare constant's. \c nullopt at
+  /// every fail-safe step (no world, out-of-range index, unspawned
+  /// placement, registry-dead character) — the battery's contract. Unlike
+  /// the component reads above there is no missing-component step:
+  /// awareness lives in the definition chain, so the resolver's
+  /// fail-closed neutral is the fail-safe.
+  std::optional<float>
+  agentEffectivePerceptionRange(std::size_t placementIndex) const;
+
   // --- Perception (time-less probe) ------------------------------------------
 
   /// \brief Run one perception step: \c updatePerception + resolve + collect.

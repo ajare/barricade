@@ -475,9 +475,14 @@ frame through SIM-077's `agentPsychology` helper, never re-derived, so
 fear 0 renders the dot exactly as today. The selected dot stays white
 (the selection cue outranks the tint; the State panel reads the selected
 agent's fear exactly) and a flagged agent stays red — it has no live state
-to tint from. The selected agent shows a translucent `kPerceptionRange`
-circle centred on its live position (the constant is public, so the radius
-is honest), **plus the group-fear influence radius `kGroupInfluenceRadiusMetres`
+to tint from. The selected agent shows a translucent perception circle
+centred on its live position — its **effective range against a
+neutral-stealth target** (SIM-080: the session helper
+`agentEffectivePerceptionRange` over `effectivePerceptionRange`, the
+detection gate's own calculation — at awareness 50 `kPerceptionRange`
+bit-exactly, so neutral agents render exactly as before, and an authored
+awareness 100 widens the circle to the range the gate actually applies),
+**plus the group-fear influence radius `kGroupInfluenceRadiusMetres`
 (SIM-079) — the same circle pattern in a fear-family hue distinct from the
 perception green, the plan magenta and the path cyan — so the group-fear
 story (SIM-034) reads spatially: the distance half of `updateGroupFear`'s

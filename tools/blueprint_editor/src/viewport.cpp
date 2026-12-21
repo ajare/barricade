@@ -1099,21 +1099,37 @@ void renderViewportPanel(AppState &state) {
                   kSightLineColor, 1.5f);
     }
 
-    // Selected agent's perception-range circle: an honest radius from
-    // kPerceptionRange, so the range rule is legible on real geometry.
-    // Centred on the agent's live position (it walks with the circle).
-    // SIM-079 adds the group-fear influence radius in the same pattern:
-    // both circles are compile-bound — the spawned gate *is* the compile
-    // gate, since a placement is spawned only against the current world —
-    // and defensive the same way: bounds-checked selection, spawned-only.
+    // Selected agent's perception-range circle: an honest radius — the
+    // agent's own effective range against a neutral-stealth target
+    // (SIM-080: the detection gate's own calculation through the session
+    // helper, replacing the bare constant the pre-SIM-036 circle drew),
+    // so the range rule is legible on real geometry. Centred on the
+    // agent's live position (it walks with the circle). SIM-079 adds the
+    // group-fear influence radius in the same pattern: both circles are
+    // compile-bound — the spawned gate *is* the compile gate, since a
+    // placement is spawned only against the current world — and defensive
+    // the same way: bounds-checked selection, spawned-only.
     if (state.selectedAgent >= 0 &&
         state.selectedAgent < static_cast<int>(placements.size())) {
       const AgentPlacement &sel =
           placements[static_cast<std::size_t>(state.selectedAgent)];
       if (sel.spawned) {
         const ImVec2 selScreen = worldToScreen(livePositionOf(sel));
-        dl->AddCircle(selScreen, kPerceptionRange * cam.zoom,
-                      kRangeCircleColor, 48, 1.5f);
+        // The effective range: awareness 50 answers kPerceptionRange
+        // bit-exactly (the shipped neutral anchor), so neutral and
+        // Observer agents render exactly as before; an authored awareness
+        // 100 widens the circle to the 13 m the gate actually applies.
+        // The helper's nullopt is unreachable behind the spawned gate (the
+        // registry-dead case the session's own lifecycle never produces
+        // for a spawned placement); answered defensively by drawing no
+        // circle rather than a dressed-up radius. (The group-fear circle
+        // below draws independently of this read — the two circles share
+        // no optional.)
+        if (const auto range = state.session.agentEffectivePerceptionRange(
+                 static_cast<std::size_t>(state.selectedAgent))) {
+          dl->AddCircle(selScreen, *range * cam.zoom, kRangeCircleColor, 48,
+                        1.5f);
+        }
         // The group-fear influence radius — kGroupInfluenceRadiusMetres,
         // the very distance updateGroupFear reads (same room and within
         // the radius): the selected agent's fear-influence footprint, so
