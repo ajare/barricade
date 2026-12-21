@@ -589,6 +589,23 @@ until that walk reaches Objectives in turn.
   margin), and the commit outcome. Note the shipped generation semantics:
   candidates **commit directly** when a set has room — the pool is the
   `kSlotsFull` overflow path, not the normal one.
+- **Why-log** (SIM-086) — the SIM-029 diagnostics store read through the
+  session's `diagnosticsFor` snapshot: what the pipeline *actually did*,
+  newest-first, one line per record (time, kind, one-line summary) — the
+  turn log carries the decision *events*; this carries the reasons beside
+  them. The `kSelection` record expands into its full shape: the collection
+  (evaluated entries with identity and origin, swept-invalid ids, the
+  excluded held and pooled entries with their filter reasons — the held half
+  carries the validity verdict when the filter was target-invalid), the
+  score table (the staged probe's shape reused — cells are the factor's own
+  `raw × weight = weighted` accounting, plus the total and the per-candidate
+  pull over the record's resolved relationship), the context (the resolved
+  fear fraction, attributes, personality and condition — the SIM-084 row's
+  fields, now from the record — plus the per-candidate relationship values),
+  the suppressions, the decision (incumbent/challenger totals, the applied
+  margin) and the commit outcome. Every rendered field traces to a record
+  member — no editor-side re-derivation (the pull is the public
+  `relationshipAffinityPull` over the record's own value).
 - **Action vocabulary** — the action registry's definitions (id, kind,
   estimated cost, duration): the actions the planner composes from.
 
@@ -669,6 +686,68 @@ planner used, exposed as a read; every fail-safe step (no world, an
 out-of-range index, an unspawned placement, a registry-dead character)
 answers the default caps, which is exactly what the fail-closed neutral
 resolution gives — the two answers never diverge.
+
+### Why-log (SIM-086)
+
+The Decision panel's **Why-log** section reads the SIM-029 diagnostics
+store — the per-agent record timeline the decision loop and the outcome
+subscriptions fill — through the session: the events (the turn log) say
+*what* was decided; the records say *why*. Since SIM-033/036/037, each
+`kSelection` record carries the resolved `EvaluationContext` (fear,
+attributes, personality, condition) and the per-candidate relationship
+values, so "why was risk damped?" answers from the record alone.
+
+The library surface is two methods over the public store API (no
+`barricade_core` change). `SimSession::diagnosticsFor(placementIndex)`
+answers a **copy-value snapshot** of the agent's ring, newest-first —
+`history()` hands out references valid only until the next append/eviction/
+clear (the documented read window), so the session copies by value (the
+`generatedCandidates` pattern) and reverses into the turn log's display
+order; the guard is `liveCharacter`, the SIM-077 read contract (the store
+keeps a dead agent's ring until its records age out — SIM-068's territory —
+but the session never answers from a dead entity's ghosts). An agent with
+no history answers the empty vector — an honest answer, not an error — and
+every fail-safe step (no world, out-of-range index, unspawned placement,
+registry-dead character) answers the same. `clearDiagnostics(placementIndex)`
+mirrors the store's `clear(CharacterId)`: idempotent, **behaviourally safe**
+(the store is write-only with respect to the simulation — SIM-029 D7 — so
+clearing changes no future behaviour, only the readable history), and a test
+seam only — no UI button; the 64-record ring self-evicts.
+
+`runDecisionChain` runs the chain in its **traced form** and records it:
+`runDecisionSelection` is exactly the traced form's decision-taking wrapper
+(bit-identical behaviour), so the switch costs nothing — but the editor's
+full-chain run is a decision that happened, and its pipeline record now
+joins the why-log beside the decision loop's per-turn records. The record
+lands only for a character that is **in the world** — the same liveness gate
+the read surface keeps: an unspawned placement or an out-of-range index
+answers the fail-safe outcome and records nothing, and neither does a
+registry-dead character (its token stays valid under a stale spec, but a
+record written for it would be orphaned history `diagnosticsFor` refuses).
+
+The shell section is per-selected-agent like the Objectives section and
+queries per frame (the holdings posture — the store is the source of truth;
+the session answers a value copy, safe to hold across frames). The header
+makes the event/record division explicit; rows are one line each (time,
+kind, summary — the summary's fields are the record's own payloads), and
+only `kSelection` records expand, into the full shape: collection (the
+evaluated entries with identity and origin, the swept-invalid ids, the
+excluded held and pooled entries with their filter reasons — the held half
+carries the validity verdict when the filter was target-invalid),
+the score table (the staged probe's shape reused — cells render the
+`FactorTerm`'s own `raw × weight = weighted`, all three read from the
+member, no editor-side arithmetic), the context (the SIM-084 row's fields
+from the record — fear fraction, health, fatigue — extended to the authored
+attributes and personality, plus the per-candidate `towardTargets` values,
+index-aligned with the evaluated entries), the suppressions, the decision
+(incumbent/challenger totals, the applied margin) and the commit outcome
+(the record never claims a commit the manager rejected). The pull column is
+the public `relationshipAffinityPull` over the record's own resolved
+relationship — the one blessed computation; every other rendered field
+traces to a record member, never re-derived shell-side (the thin-shell
+rule). Row expansion rides imgui's per-id state over the record's content
+(scoped by the selection index), never its display position — a later
+append cannot shift the open state onto the wrong record.
 
 ### Turn view (phase-by-phase turn mechanics)
 
@@ -879,7 +958,13 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   bounds (SIM-085 — the authored-intelligence bounds matching the shipped
   rule at 25 → 16 and 0 → the floor of 1, neutral bit-identity, the
   intelligence-no-plan degradation to `kDepthLimit` where the default caps
-  plan, and the fail-safe battery), and perception
+  plan, and the fail-safe battery), the why-log (SIM-086 — records
+  accumulate across turns and full-chain runs, the snapshot is a value copy
+  later appends cannot mutate, the clear seam with recording continuing
+  after it, the fail-safe battery including the registry-dead guard, and
+  the selection record answering "why" from itself alone — authored
+  attributes, the seeded fear fraction, the carried relationship values,
+  the decision tracing to its own scores), and perception
   stepping against SIM-013's own geometry
   (same-room detection, the room and range gates, concave occlusion,
   determinism). Links `editor_lib` only — no imgui, no GL.

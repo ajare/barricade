@@ -1295,9 +1295,33 @@ SelectionDecision SimSession::runDecisionChain(
     return SelectionDecision{};
   }
   // The core composition is fail-safe over an invalid agent: it collects to
-  // the empty set and answers kNoCandidates — let it answer.
-  return runDecisionSelection(
-      *world_, placementCharacter(placements_, placementIndex));
+  // the empty set and answers kNoCandidates — let it answer. placementCharacter
+  // (not liveCharacter): a write path, like issueObjective and runGeneration —
+  // the manager validates the owner and the chain is fail-safe over the token.
+  const CharacterId character =
+      placementCharacter(placements_, placementIndex);
+  // SIM-086: the traced form, whose record rides the store. runDecisionChain's
+  // behaviour is bit-identical — runDecisionSelection is exactly this call's
+  // .decision (objective_selection.cpp's delegation) — but the editor's
+  // full-chain run is a decision that happened, so its pipeline record joins
+  // the agent's why-log (the decision loop's per-turn records record the
+  // turn's chain; this records the button's).
+  //
+  // The record lands only for a character that is in the world — the same
+  // liveness gate the read surface keeps (diagnosticsFor). An unspawned
+  // placement or an out-of-range index answers the invalid token (a
+  // character that never was); a registry-dead character's token stays valid
+  // under a stale spec (only an external producer reaches it), but it is no
+  // longer in the world — a record written for it would be orphaned history
+  // the read surface refuses. liveCharacter, not character.valid(): the
+  // token check would pass the dead token and write exactly that orphan.
+  const SelectionDiagnostics pipeline =
+      runDecisionSelectionTraced(*world_, character);
+  const CharacterId live = liveCharacter(placements_, placementIndex, *world_);
+  if (live.valid()) {
+    world_->diagnostics().appendSelection(live, world_->now(), pipeline);
+  }
+  return pipeline.decision;
 }
 
 ObjectiveInsertResult SimSession::issueObjective(
@@ -1326,6 +1350,56 @@ const ObjectiveSet *SimSession::holdings(std::size_t placementIndex) const {
     return nullptr;
   }
   return world_->objectives().findSet(*world_, character);
+}
+
+std::vector<DiagnosticRecord> SimSession::diagnosticsFor(
+    std::size_t placementIndex) const {
+  std::vector<DiagnosticRecord> snapshot;
+  if (world_ == nullptr) {
+    return snapshot;
+  }
+  // liveCharacter, not placementCharacter: the SIM-077 read contract — a
+  // read never answers from a dead entity's ghosts. (The store keeps a dead
+  // agent's ring until its records age out; the session's read surface is
+  // liveness-gated like every other read here.)
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return snapshot;
+  }
+  // The store's history() hands out references into its own storage — valid
+  // only until the agent's next append evicts them, or until the ring is
+  // cleared (the documented read window). Copy by value within the window
+  // (the generatedCandidates pattern), reversed into newest-first display
+  // order: the store appends oldest-first, the turn log's convention is
+  // newest-first. An agent with no history answers the empty vector — an
+  // honest answer, not an error (history() answers empty for an unknown
+  // token too).
+  const std::vector<std::reference_wrapper<const DiagnosticRecord>> history =
+      world_->diagnostics().history(character);
+  snapshot.reserve(history.size());
+  for (auto it = history.rbegin(); it != history.rend(); ++it) {
+    snapshot.push_back(it->get());
+  }
+  return snapshot;
+}
+
+void SimSession::clearDiagnostics(std::size_t placementIndex) {
+  if (world_ == nullptr) {
+    return;
+  }
+  // The same liveCharacter guard as diagnosticsFor: the seam refuses without
+  // world contact for an unspawned, dead or out-of-range placement (the
+  // store's own clear(CharacterId) remains for direct core tests). The
+  // clear is idempotent and behaviourally safe — the store is write-only
+  // with respect to the simulation (SIM-029 D7), so this changes the
+  // readable history and nothing else.
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return;
+  }
+  world_->diagnostics().clear(character);
 }
 
 // ---------------------------------------------------------------------------

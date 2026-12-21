@@ -94,6 +94,7 @@
 
 #include "barricade/world/action_executor.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/decision_loop.hpp"
 #include "barricade/world/event_bus.hpp"
 #include "barricade/world/events.hpp"
@@ -1009,6 +1010,18 @@ class SimSession {
   /// Returns the decision the chain landed on (committed, retained or
   /// \c kNoCandidates). The world-wide sweep walk is not here (SIM-028's
   /// billing); like the core composition, nothing is wired into a turn.
+  ///
+  /// SIM-086: the chain runs in its **traced form** and the pipeline record
+  /// rides the world's diagnostics store — the editor's full-chain run is a
+  /// decision that happened, and the store is where what-happened lives (the
+  /// decision loop's per-turn records are untouched: they record the turn's
+  /// chain, this records the button's). The record lands only for a
+  /// character that is **in the world** — the same liveness gate the read
+  /// surface keeps: an unspawned placement or an out-of-range index answers
+  /// the fail-safe outcome (\c kNoCandidates / an empty decision) and
+  /// records nothing, and neither does a registry-dead character (its token
+  /// stays valid under a stale spec, but a record written for it would be
+  /// orphaned history \c diagnosticsFor refuses).
   SelectionDecision runDecisionChain(std::size_t placementIndex);
 
   /// \brief Insert an objective into a placement's holdings (SIM-018/019).
@@ -1031,6 +1044,54 @@ class SimSession {
   /// Pointer stability: valid until that agent's holdings change — query
   /// per frame, never cache across mutations.
   const ObjectiveSet *holdings(std::size_t placementIndex) const;
+
+  // --- The why-log (SIM-086) ------------------------------------------------
+  //
+  // The SIM-029 diagnostics store — the per-agent record timeline — read
+  // through the session. The store owns the records; the session copies
+  // them by value within the store's documented read window (the
+  // generatedCandidates pattern) so the shell may hold a snapshot across
+  // frames safely. The editor stays a pure consumer of the public core
+  // API: \c world.diagnostics()'s query surface, untouched.
+
+  /// \brief \c placementIndex's agent's diagnostic records, **newest
+  /// first** — a copy-value snapshot of the agent's ring (SIM-086).
+  ///
+  /// The store's \c history() hands out references valid only until the
+  /// agent's next append evicts them, or until the ring is cleared (the
+  /// documented read window), so the session copies the records by value
+  /// — the generatedCandidates pattern — and reverses them into newest-
+  /// first display order (the store appends oldest-first; the turn log's
+  /// convention). Like \c agentRelationships, treat the result as a
+  /// per-frame query: the copy is memory-safe across a later append (the
+  /// copy pattern's promise), but a held snapshot is a snapshot — the
+  /// store's ring is the live timeline.
+  ///
+  /// The guard is \c liveCharacter, the SIM-077 read contract: the session
+  /// never answers for a registry-dead character's ghosts. (The store keeps
+  /// a dead agent's ring until its records age out — SIM-068's lifecycle
+  /// territory — but the session's read surface is liveness-gated like
+  /// every other read here; through the UI the case is unreachable anyway:
+  /// \c removeAgent drops the spec, so the index no longer resolves.) An
+  /// agent with no history answers the empty vector — no records is an
+  /// honest answer, not an error — and so does every fail-safe step (no
+  /// world, out-of-range index, unspawned placement, registry-dead
+  /// character).
+  std::vector<DiagnosticRecord>
+  diagnosticsFor(std::size_t placementIndex) const;
+
+  /// \brief Drop \c placementIndex's agent's diagnostic records (SIM-086's
+  /// test seam).
+  ///
+  /// Mirrors the store's own \c clear(CharacterId) — idempotent, and
+  /// **behaviourally safe**: the store is write-only with respect to the
+  /// simulation (SIM-029 D7 — no decision function reads it), so clearing
+  /// changes no future behaviour, only the readable history. The same
+  /// \c liveCharacter guard as \c diagnosticsFor: an unspawned, dead or
+  /// out-of-range placement refuses without world contact (the store's
+  /// own surface remains for direct tests). No UI button — the 64-record
+  /// ring self-evicts (\c kDefaultDiagnosticRecordCap).
+  void clearDiagnostics(std::size_t placementIndex);
 
  private:
   /// \brief Re-spawn every placement spec into the current world (after apply).

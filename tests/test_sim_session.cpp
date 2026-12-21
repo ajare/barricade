@@ -1069,6 +1069,253 @@ TEST_CASE("session: intelligence-scaled bounds degrade the plan decisively "
   REQUIRE(boundsEqual(session.planningBoundsFor(1), PlanningBounds{}));
 }
 
+TEST_CASE("session: the why-log accumulates across turns and full-chain "
+          "runs",
+          "[editor]") {
+  // SIM-086: the SIM-029 store read through the session. The decision loop
+  // records per agent every turn (it visits every live character: one
+  // kSelection-or-kHold plus one kPlanReconciliation), and the session's
+  // full-chain run records its traced chain too — the editor's button is a
+  // decision that happened, and the store is where what-happened lives.
+  // The snapshot is a value copy; the clear seam mirrors the store's own
+  // (behaviourally safe — SIM-029 D7).
+  DecisionFixture fx;
+  SimSession &session = fx.session;
+
+  // No history answers honestly: the empty vector, not an error.
+  REQUIRE(session.diagnosticsFor(0).empty());
+
+  // One turn: the loop visits the agent — selection then reconciliation in
+  // the store's append order; newest-first here reverses them. Nothing held:
+  // the selection record's decision is kNoCandidates and the reconciliation
+  // row the no-holdings one — both recorded, not hidden.
+  session.stepTurn();
+  const std::vector<DiagnosticRecord> afterTurn = session.diagnosticsFor(0);
+  REQUIRE(afterTurn.size() == 2);
+  REQUIRE(afterTurn[0].kind == DiagnosticKind::kPlanReconciliation);
+  REQUIRE(afterTurn[1].kind == DiagnosticKind::kSelection);
+  REQUIRE(afterTurn[0].plan.has_value());
+  REQUIRE(afterTurn[0].plan->outcome == ReconciliationOutcome::kNoHoldings);
+  REQUIRE(afterTurn[1].selection.has_value());
+  REQUIRE(afterTurn[1].selection->decision.reason ==
+          SelectionReason::kNoCandidates);
+  REQUIRE(afterTurn[1].selection->commit ==
+          SelectionCommitResult::kNoCandidates);
+  // The records' agent and stamp are the loop's own.
+  REQUIRE(afterTurn[0].agent == session.placements()[0].character);
+  REQUIRE(afterTurn[1].agent == session.placements()[0].character);
+  REQUIRE(afterTurn[0].time == afterTurn[1].time); // One turn, one stamp.
+
+  // The full chain records too (SIM-086): the traced form's pipeline record
+  // rides the store — the button's chain, distinct from the turn's.
+  REQUIRE(session.runDecisionChain(0).reason ==
+          SelectionReason::kNoCandidates);
+  const std::vector<DiagnosticRecord> afterChain = session.diagnosticsFor(0);
+  REQUIRE(afterChain.size() == 3);
+  REQUIRE(afterChain[0].kind == DiagnosticKind::kSelection);
+  REQUIRE(afterChain[0].selection.has_value());
+  REQUIRE(afterChain[0].selection->decision.reason ==
+          SelectionReason::kNoCandidates);
+  REQUIRE(afterChain[0].time == session.world()->now());
+
+  // The snapshot is a value copy: later appends don't mutate an earlier
+  // snapshot (the generatedCandidates pattern's promise — the shell may
+  // hold a snapshot across frames safely).
+  session.stepTurn();
+  REQUIRE(session.diagnosticsFor(0).size() == 5);
+  REQUIRE(afterChain.size() == 3);
+  REQUIRE(afterChain[0].kind == DiagnosticKind::kSelection);
+  REQUIRE(afterChain[0].selection.has_value());
+  REQUIRE(afterChain[0].selection->decision.reason ==
+          SelectionReason::kNoCandidates);
+  // The deep content survives too: the snapshot's older entries are still
+  // the turn's records, unchanged (not just the newest one).
+  REQUIRE(afterChain[1].kind == DiagnosticKind::kPlanReconciliation);
+  REQUIRE(afterChain[2].kind == DiagnosticKind::kSelection);
+
+  // The clear seam mirrors the store's clear — and recording continues
+  // after it (the write-only pin, editor-side: clearing changes the
+  // readable history and no future behaviour).
+  session.clearDiagnostics(0);
+  REQUIRE(session.diagnosticsFor(0).empty());
+  session.stepTurn();
+  REQUIRE(session.diagnosticsFor(0).size() == 2);
+
+  // Fail-safe: no world, an out-of-range index, an unspawned placement (the
+  // broken-room flag), a registry-dead character (the stale spawned flag —
+  // only an external producer can reach it). The store keeps a dead agent's
+  // ring (its records age out with it — SIM-068's territory), but the
+  // session's read surface is liveness-gated: it never answers from a dead
+  // entity's ghosts, and the clear seam refuses without world contact.
+  {
+    SimSession session2;
+    REQUIRE(session2.diagnosticsFor(0).empty());
+    session2.clearDiagnostics(0); // No world: refuses, no crash.
+
+    EditBuffer buffer;
+    buffer.addRoom("a", square(0, 0, 10, 10));
+    session2.apply(buffer);
+    REQUIRE(ok(session2.placeAgent(0, {5, 5}, "x")));
+    REQUIRE(session2.diagnosticsFor(99).empty()); // Out of range.
+
+    // Unspawned: the room becomes a bowtie, the recompile flags the spec.
+    buffer.setRoomVertices(0, bowtie());
+    session2.apply(buffer);
+    REQUIRE_FALSE(session2.placements()[0].spawned);
+    REQUIRE(session2.diagnosticsFor(0).empty());
+    session2.clearDiagnostics(0); // Refuses without world contact.
+
+    // The write-side guard (SIM-086): the chain answers the fail-safe
+    // outcome for an unspawned placement and an out-of-range index - and
+    // records NOTHING: no ring for the invalid token in the store. The pin
+    // queries the store directly, because the read-side guard alone would
+    // mask a dropped write guard (diagnosticsFor answers empty either way).
+    REQUIRE(session2.runDecisionChain(0).reason ==
+            SelectionReason::kNoCandidates);
+    REQUIRE(session2.runDecisionChain(99).reason ==
+            SelectionReason::kNoCandidates);
+    REQUIRE(session2.world()->diagnostics().history(CharacterId{}).empty());
+
+    buffer.setRoomVertices(0, square(0, 0, 10, 10));
+    session2.apply(buffer);
+    REQUIRE(session2.placements()[0].spawned);
+
+    // Registry-dead: records exist, then the entity is destroyed from
+    // underneath — the guard answers, not the ring's emptiness.
+    session2.stepTurn();
+    REQUIRE_FALSE(session2.diagnosticsFor(0).empty());
+    REQUIRE(ok(session2.world()->entities().destroy(
+        session2.placements()[0].character)));
+    REQUIRE(session2.placements()[0].spawned); // Stale by design.
+    REQUIRE(session2.diagnosticsFor(0).empty());
+    session2.clearDiagnostics(0); // Refuses: no ghost clears.
+
+    // The write-side liveness gate (hunt-086's find): the chain still
+    // answers the fail-safe outcome, but records NOTHING for a character no
+    // longer in the world — its token would pass a validity check and write
+    // an orphan the read surface refuses. The store's ring for the dead
+    // token stays exactly what the turn left.
+    const CharacterId dead = session2.placements()[0].character;
+    REQUIRE(session2.world()->diagnostics().history(dead).size() == 2);
+    REQUIRE(session2.runDecisionChain(0).reason ==
+            SelectionReason::kNoCandidates);
+    REQUIRE(session2.world()->diagnostics().history(dead).size() == 2);
+  }
+}
+
+TEST_CASE("session: the selection record answers why from itself alone",
+          "[editor]") {
+  // SIM-086's marquee pin: the record carries the resolved decision context
+  // and the per-candidate relationship values (SIM-033/036/037), so "why
+  // was risk damped?" and "why did this goal score higher?" answer from the
+  // record alone. An authored mind (bravery 0, leadership 100), a seeded
+  // fear (80), an authored relationship (friendship 60 toward the follow
+  // target): the full-chain record carries all of it, and the decision's
+  // own numbers trace to the record's scores.
+  SimSession session;
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  traits.fill(kNeutralPersonalityTendency);
+  attributes[static_cast<std::size_t>(AttributeKind::kBravery)] = 0;
+  attributes[static_cast<std::size_t>(AttributeKind::kLeadership)] = 100;
+  const std::optional<std::size_t> bold =
+      session.addCharacterDefinition("Bold", attributes, traits);
+  REQUIRE(bold.has_value());
+
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(session.report().clean());
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "bold", *bold)));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "mate")));
+
+  // The seeded fear and the authored relationship — both through the
+  // controlled write paths, both resolved by the chain into the record.
+  const AgentStateSeed seed{80, 100, 0};
+  REQUIRE(ok(session.seedState(0, seed)));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                      60)));
+
+  // One held follow objective, issued by the player (it takes the primary
+  // slot — the incumbent the chain retains).
+  const EntityTarget followMate{
+      static_cast<EntityId>(session.placements()[1].character)};
+  ObjectiveId followId{};
+  const ObjectiveDefinition followDef{ObjectiveType::kFollow, 0.0f, 0.0f,
+                                      ObjectivePersistence::kPersistent};
+  REQUIRE(session.issueObjective(0, followDef, followMate, 0.5f,
+                                 followId) == ObjectiveInsertResult::kInserted);
+
+  // The full chain: the traced form records itself (no turn stepped — the
+  // button's record is the only one).
+  REQUIRE(session.runDecisionChain(0).reason ==
+          SelectionReason::kRetainPrimary);
+  const std::vector<DiagnosticRecord> records = session.diagnosticsFor(0);
+  REQUIRE(records.size() == 1);
+  REQUIRE(records[0].kind == DiagnosticKind::kSelection);
+  REQUIRE(records[0].agent == session.placements()[0].character);
+  REQUIRE(records[0].time == session.world()->now());
+  REQUIRE(records[0].selection.has_value());
+  const SelectionDiagnostics &sel = *records[0].selection;
+
+  // Collection: the held follow entered evaluation (identity + origin);
+  // nothing was swept or excluded.
+  REQUIRE(sel.collection.evaluated.size() == 1);
+  REQUIRE_FALSE(sel.collection.evaluated[0].generated);
+  REQUIRE(sel.collection.evaluated[0].heldId == followId);
+  REQUIRE(sel.collection.evaluated[0].slot.has_value());
+  REQUIRE(*sel.collection.evaluated[0].slot == ObjectiveSlot::kPrimary);
+  REQUIRE(sel.collection.sweptInvalid.empty());
+  REQUIRE(sel.collection.excludedHeld.empty());
+  REQUIRE(sel.collection.excludedGenerated.empty());
+
+  // Scores: index-aligned with the evaluated entry (the mirror contract).
+  REQUIRE(sel.scores.size() == 1);
+
+  // Context: the resolved inputs the scoring ran under — the seeded fear
+  // as its fraction, the authored attributes (bravery 0, leadership 100,
+  // the rest neutral), the neutral personality, the healthy condition.
+  REQUIRE(sel.context.fearFraction == Approx(0.8f));
+  REQUIRE(sel.context.attributes.get(AttributeKind::kBravery) == 0);
+  REQUIRE(sel.context.attributes.get(AttributeKind::kLeadership) == 100);
+  REQUIRE(sel.context.attributes.get(AttributeKind::kIntelligence) ==
+          kNeutralAttributeValue);
+  REQUIRE(sel.context.personality.get(PersonalityTraitKind::kRiskPreference) ==
+          kNeutralPersonalityTendency);
+  REQUIRE(sel.context.condition.get(PhysicalDimension::kHealth) ==
+          kMaxConditionValue);
+  REQUIRE(sel.context.condition.get(PhysicalDimension::kFatigue) == 0);
+
+  // The per-candidate relationship: the authored friendship toward the
+  // follow target, carried by the record (index-aligned; the pull is the
+  // public arithmetic over the record's own value — positive for
+  // friendship, pinned core-side).
+  REQUIRE(sel.towardTargets.size() == 1);
+  REQUIRE(sel.towardTargets[0].get(RelationshipDimension::kFriendship) == 60);
+  REQUIRE(sel.towardTargets[0].get(RelationshipDimension::kHostility) == 0);
+  REQUIRE(relationshipAffinityPull(sel.towardTargets[0]) > 0.0f);
+
+  // Suppressed: none (a single held entry, no same-type challenger).
+  REQUIRE(sel.suppressed.empty());
+
+  // The decision and the commit — and the record's numbers trace to its own
+  // scores (the incumbent's total is the scored set's entry), while the
+  // world agrees with the record (the holding is still primary).
+  REQUIRE(sel.decision.reason == SelectionReason::kRetainPrimary);
+  REQUIRE(sel.decision.incumbent == followId);
+  REQUIRE(sel.decision.winner == followId);
+  REQUIRE_FALSE(sel.decision.challenger.has_value());
+  REQUIRE(sel.decision.incumbentTotal == sel.scores[0].total);
+  REQUIRE(sel.decision.challengerTotal == 0.0f);
+  REQUIRE(sel.decision.margin == kDefaultSelectionTerms.switchMargin);
+  REQUIRE(sel.commit == SelectionCommitResult::kRetained);
+  const ObjectiveSet *held = session.holdings(0);
+  REQUIRE(held != nullptr);
+  REQUIRE(held->primary.has_value());
+  REQUIRE(held->primary->instance.id == followId);
+}
+
 TEST_CASE("session: planRoutePreview traces the plan's move route",
           "[editor]") {
   DecisionFixture fx;

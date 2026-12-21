@@ -1411,6 +1411,125 @@ const char *actionKindName(ActionKind kind) {
   return "unknown"; // Fail-closed.
 }
 
+// --- Why-log name tables (SIM-086) ---------------------------------------------
+// The diagnostics store's kind and reason vocabularies (decision_diagnostics
+// .hpp and the layers its records mirror): closed switches, one per enum,
+// fail-closed to "unknown" for future values — the same pattern as the
+// panel's other name tables (the core keeps no name tables; presentation
+// lives here).
+
+const char *diagnosticKindName(DiagnosticKind kind) {
+  switch (kind) {
+    case DiagnosticKind::kSelection:
+      return "selection";
+    case DiagnosticKind::kHold:
+      return "hold";
+    case DiagnosticKind::kPlanReconciliation:
+      return "reconciliation";
+    case DiagnosticKind::kPlanFailure:
+      return "plan failure";
+    case DiagnosticKind::kActionInterrupted:
+      return "interrupted";
+    case DiagnosticKind::kActionFailed:
+      return "action failed";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *reconciliationOutcomeName(ReconciliationOutcome outcome) {
+  switch (outcome) {
+    case ReconciliationOutcome::kNoHoldings:
+      return "no holdings";
+    case ReconciliationOutcome::kSuspendedPrimary:
+      return "suspended primary";
+    case ReconciliationOutcome::kInitialPlan:
+      return "initial plan";
+    case ReconciliationOutcome::kInFlightSkip:
+      return "in flight";
+    case ReconciliationOutcome::kEngagedValid:
+      return "engaged valid";
+    case ReconciliationOutcome::kStaleReplan:
+      return "stale replan";
+    case ReconciliationOutcome::kObjectiveInvalid:
+      return "objective invalid";
+    case ReconciliationOutcome::kInterruptedReplan:
+      return "interrupted replan";
+    case ReconciliationOutcome::kFailedRetry:
+      return "failed retry";
+    case ReconciliationOutcome::kCompleted:
+      return "completed";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *collectionFilterReasonName(CollectionFilterReason reason) {
+  switch (reason) {
+    case CollectionFilterReason::kSuspended:
+      return "suspended";
+    case CollectionFilterReason::kTargetInvalid:
+      return "target invalid";
+    case CollectionFilterReason::kPremiseFails:
+      return "premise fails";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *planFailureReasonName(PlanFailureReason reason) {
+  switch (reason) {
+    case PlanFailureReason::kPlannerNoPlan:
+      return "planner no plan";
+    case PlanFailureReason::kPlannerInvalidContext:
+      return "planner invalid context";
+    case PlanFailureReason::kExecutionFailed:
+      return "execution failed";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *actionInterruptReasonName(ActionInterruptReason reason) {
+  switch (reason) {
+    case ActionInterruptReason::kExplicit:
+      return "explicit";
+    case ActionInterruptReason::kPlanInterrupted:
+      return "plan interrupted";
+    case ActionInterruptReason::kPlanReplaced:
+      return "plan replaced";
+    case ActionInterruptReason::kCancelled:
+      return "cancelled";
+    case ActionInterruptReason::kObjectiveEnded:
+      return "objective ended";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *actionFailureReasonName(ActionFailureReason reason) {
+  switch (reason) {
+    case ActionFailureReason::kPreconditionFailed:
+      return "precondition failed";
+    case ActionFailureReason::kNoRoute:
+      return "no route";
+    case ActionFailureReason::kDoorTransitionRejected:
+      return "door transition rejected";
+    case ActionFailureReason::kMovementInterrupted:
+      return "movement interrupted";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *objectiveValidityName(ObjectiveValidity validity) {
+  switch (validity) {
+    case ObjectiveValidity::kValid:
+      return "valid";
+    case ObjectiveValidity::kEntityDestroyed:
+      return "entity destroyed";
+    case ObjectiveValidity::kRoomMissing:
+      return "room missing";
+    case ObjectiveValidity::kMalformedGeometry:
+      return "malformed geometry";
+  }
+  return "unknown"; // Fail-closed.
+}
+
 /// \brief An \c ObjectiveId as a short display token (\c #<raw>).
 std::string objectiveIdText(ObjectiveId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
@@ -3218,9 +3337,10 @@ void drawDecisionPanel(AppState &state) {
         if (ImGui::Button("Run full chain")) {
           // The core composition (SIM-023's per-agent chain): sweep ->
           // collect -> score -> select -> commit in one call. It commits
-          // internally - the record lands in the turn log at the next
-          // resolve - and the pre-chain snapshots describe the world before
-          // it ran, so they drop.
+          // internally - the decision event lands in the turn log at the
+          // next resolve, and (SIM-086) the pipeline record joins the
+          // agent's why-log now - and the pre-chain snapshots describe the
+          // world before it ran, so they drop.
           state.probeDecision = state.session.runDecisionChain(selIndex);
           state.hasProbeDecision = true;
           state.hasProbeGenerated = false;
@@ -3233,7 +3353,8 @@ void drawDecisionPanel(AppState &state) {
           state.hasProbeCommit = false;
           state.probeCommit = SelectionCommitResult::kFailed;
           state.statusMessage =
-              "full chain ran - the record lands in the turn log";
+              "full chain ran - the event lands in the turn log, the "
+              "record in the why-log";
         }
         ImGui::TableSetColumnIndex(2);
         ImGui::TextDisabled("always - Collect to Commit in one call");
@@ -3397,6 +3518,377 @@ void drawDecisionPanel(AppState &state) {
         ImGui::TextDisabled("commit: %s",
                             commitResultName(state.probeCommit));
       }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Why-log (SIM-086) ------------------------------------------------------
+  // The SIM-029 diagnostics store read through the session's snapshot: what
+  // the pipeline *actually did* - the records beside the turn log's events.
+  // Per-selected-agent like the Objectives section, queried per frame (the
+  // holdings posture - the store is the source of truth; the session answers
+  // a value copy, safe to hold across frames). Every rendered field traces
+  // to a record member - no editor-side re-derivation (the pull column is
+  // the public relationshipAffinityPull over the record's own resolved
+  // relationship, the one blessed computation).
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Why-log (selected agent)", 0)) {
+    ImGui::TextDisabled(
+        "the turn log carries the decision events; the why-log carries the "
+        "reasons beside them - what the pipeline actually did, newest-first");
+    if (!hasSelection) {
+      ImGui::TextDisabled("(select an agent in the Perception panel)");
+    } else {
+      const std::size_t selIndex =
+          static_cast<std::size_t>(state.selectedAgent);
+      const std::vector<DiagnosticRecord> records =
+          state.session.diagnosticsFor(selIndex);
+      if (records.empty()) {
+        // The hint is honest per placement state: an unspawned selection
+        // records nothing from stepping or the chain (the write guard), so
+        // it reads the flag instead of promising records that never come.
+        if (placed) {
+          ImGui::TextDisabled(
+              "(no records yet - step a turn or run the chain)");
+        } else {
+          ImGui::TextDisabled("(placement not spawned - no records)");
+        }
+      }
+
+      // The selection record's full shape: collection, scores, context,
+      // suppressions, decision, commit - the whole decision in one value,
+      // rendered field by field. rowIndex scopes the score table's id: two
+      // same-label sibling records (two identical decisions in one turn -
+      // indistinguishable rows, shared tree-node state by content) keep
+      // their details' tables distinct. The trade is cosmetic: a prepended
+      // record shifts every row's index and resets that table's column
+      // widths - the open state, which must follow the record, is the
+      // label's, never this.
+      auto drawSelectionDetail = [&targetText](const SelectionDiagnostics &sel,
+                                               std::size_t rowIndex) {
+        // --- Collection: what was considered - and what wasn't, and why ---
+        const CollectionRecord &col = sel.collection;
+        std::string swept;
+        for (const ObjectiveId id : col.sweptInvalid) {
+          if (!swept.empty()) {
+            swept += ", ";
+          }
+          swept += objectiveIdText(id);
+        }
+        ImGui::TextDisabled(
+            "collection: %zu evaluated · %zu swept · %zu held excluded · "
+            "%zu pooled excluded",
+            col.evaluated.size(), col.sweptInvalid.size(),
+            col.excludedHeld.size(), col.excludedGenerated.size());
+        ImGui::TextDisabled("swept invalid: %s",
+                            swept.empty() ? "none" : swept.c_str());
+        for (std::size_t i = 0; i < col.evaluated.size(); ++i) {
+          const EvaluatedEntry &entry = col.evaluated[i];
+          if (entry.generated && entry.candidate.has_value()) {
+            const ObjectiveCandidate &c = *entry.candidate;
+            ImGui::BulletText(
+                "evaluated %zu: pooled %s · rule %s · priority %.2f · "
+                "target %s",
+                i, objectiveTypeName(c.definition.type),
+                generationRuleName(c.rule),
+                static_cast<double>(c.priority), targetText(c.target).c_str());
+          } else if (entry.heldId.has_value()) {
+            ImGui::BulletText(
+                "evaluated %zu: held %s (%s)", i,
+                objectiveIdText(*entry.heldId).c_str(),
+                entry.slot.has_value() &&
+                            *entry.slot == ObjectiveSlot::kPrimary
+                        ? "primary"
+                        : "secondary");
+          } else {
+            // Defensive: the kind/payload invariant is by construction; a
+            // breached entry still renders honestly.
+            ImGui::TextDisabled("evaluated %zu: (no identity)", i);
+          }
+        }
+        for (const ExcludedHeld &ex : col.excludedHeld) {
+          std::string verdict;
+          if (ex.validity.has_value()) {
+            verdict = std::string(" · verdict: ") +
+                      objectiveValidityName(*ex.validity);
+          }
+          ImGui::TextDisabled(
+              "  excluded held: %s %s · %s%s",
+              objectiveTypeName(ex.entry.instance.definition.type),
+              objectiveIdText(ex.entry.instance.id).c_str(),
+              collectionFilterReasonName(ex.reason), verdict.c_str());
+        }
+        for (const ExcludedGenerated &ex : col.excludedGenerated) {
+          ImGui::TextDisabled(
+              "  excluded pooled: %s · rule %s · %s · target %s",
+              objectiveTypeName(ex.candidate.definition.type),
+              generationRuleName(ex.candidate.rule),
+              collectionFilterReasonName(ex.reason),
+              targetText(ex.candidate.target).c_str());
+        }
+
+        // --- Scores: the per-factor breakdown, the staged probe's table
+        // shape reused. Cells are the FactorTerm's own accounting - raw ×
+        // weight = weighted, all three read from the member (the scorer's
+        // single multiply; no editor-side arithmetic) - and the six weighted
+        // values sum to the total (the enum-order fact, core contract).
+        // Rows zip the mirror's three index-aligned vectors defensively
+        // (the record assembles them aligned; the zip is honesty, not
+        // trust). The pull column is the public relationshipAffinityPull
+        // over the record's own resolved relationship.
+        if (!sel.scores.empty()) {
+          ImGui::PushID(static_cast<int>(rowIndex));
+          if (ImGui::BeginTable("whylog_scores", kUtilityFactorCount + 3,
+                                ImGuiTableFlags_Borders |
+                                    ImGuiTableFlags_Resizable |
+                                    ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Candidate",
+                                    ImGuiTableColumnFlags_WidthFixed, 140.0f);
+            for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+              ImGui::TableSetupColumn(utilityFactorName(f),
+                                      ImGuiTableColumnFlags_WidthStretch);
+            }
+            ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_WidthFixed,
+                                    64.0f);
+            ImGui::TableSetupColumn("Pull", ImGuiTableColumnFlags_WidthFixed,
+                                    56.0f);
+            ImGui::TableHeadersRow();
+            for (std::size_t i = 0; i < sel.collection.evaluated.size() &&
+                                      i < sel.scores.size();
+                 ++i) {
+              const EvaluatedEntry &entry = sel.collection.evaluated[i];
+              const UtilityScore &score = sel.scores[i];
+              ImGui::TableNextRow();
+              ImGui::TableSetColumnIndex(0);
+              if (entry.generated && entry.candidate.has_value()) {
+                ImGui::Text("pooled %s",
+                            objectiveTypeName(
+                                entry.candidate->definition.type));
+              } else if (entry.heldId.has_value()) {
+                ImGui::Text("held %s",
+                            objectiveIdText(*entry.heldId).c_str());
+              } else {
+                ImGui::TextDisabled("entry %zu", i);
+              }
+              char buf[48];
+              for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+                ImGui::TableSetColumnIndex(static_cast<int>(f) + 1);
+                std::snprintf(buf, sizeof(buf), "%.2f × %.2f = %.2f",
+                              static_cast<double>(score.factors[f].raw),
+                              static_cast<double>(score.factors[f].weight),
+                              static_cast<double>(score.factors[f].weighted));
+                ImGui::Text("%s", buf);
+              }
+              ImGui::TableSetColumnIndex(static_cast<int>(kUtilityFactorCount) +
+                                         1);
+              std::snprintf(buf, sizeof(buf), "%.3f",
+                            static_cast<double>(score.total));
+              ImGui::Text("%s", buf);
+              ImGui::TableSetColumnIndex(static_cast<int>(kUtilityFactorCount) +
+                                         2);
+              if (i < sel.towardTargets.size()) {
+                std::snprintf(buf, sizeof(buf), "%+.2f",
+                              static_cast<double>(relationshipAffinityPull(
+                                  sel.towardTargets[i])));
+                ImGui::Text("%s", buf);
+              } else {
+                ImGui::TextDisabled("-");
+              }
+            }
+            ImGui::EndTable();
+          }
+          ImGui::PopID();
+        }
+
+        // --- Context: the resolved inputs the scoring ran under (the
+        // record's own resolved values - the SIM-084 context row's fields,
+        // now from the record, extended to attributes and personality).
+        ImGui::TextDisabled(
+            "context: fear fraction %.2f · health %d · fatigue %d",
+            static_cast<double>(sel.context.fearFraction),
+            static_cast<int>(
+                sel.context.condition.get(PhysicalDimension::kHealth)),
+            static_cast<int>(
+                sel.context.condition.get(PhysicalDimension::kFatigue)));
+        std::string attrs;
+        for (std::size_t i = 0; i < kAttributeCount; ++i) {
+          if (i > 0) {
+            attrs += " · ";
+          }
+          attrs += kAttributeLabel[i];
+          attrs += " ";
+          attrs += std::to_string(static_cast<int>(
+              sel.context.attributes.get(kAllAttributes[i])));
+        }
+        ImGui::TextWrapped("attributes (%d-%d): %s",
+                           static_cast<int>(kMinAttributeValue),
+                           static_cast<int>(kMaxAttributeValue), attrs.c_str());
+        std::string traits;
+        for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+          if (i > 0) {
+            traits += " · ";
+          }
+          traits += kTraitLabel[i];
+          traits += " ";
+          traits += std::to_string(static_cast<int>(sel.context.personality.get(
+              kAllPersonalityTraits[i])));
+        }
+        ImGui::TextWrapped("traits (%d..%d): %s",
+                           static_cast<int>(kMinPersonalityTendency),
+                           static_cast<int>(kMaxPersonalityTendency),
+                           traits.c_str());
+        // The per-candidate relationship values the chain resolved -
+        // index-aligned with the evaluated entries (the mirror contract);
+        // an absent pair is neutral (the documented rule), and the pull it
+        // exerts reads in the table's Pull column above.
+        ImGui::TextDisabled(
+            "per-candidate relationships (index-aligned with the evaluated "
+            "entries; an absent pair reads neutral):");
+        for (std::size_t i = 0; i < sel.towardTargets.size(); ++i) {
+          std::string identity = "entry " + std::to_string(i);
+          if (i < col.evaluated.size()) {
+            const EvaluatedEntry &entry = col.evaluated[i];
+            if (entry.generated && entry.candidate.has_value()) {
+              identity = std::string("pooled ") +
+                         objectiveTypeName(entry.candidate->definition.type);
+            } else if (entry.heldId.has_value()) {
+              identity = "held " + objectiveIdText(*entry.heldId);
+            }
+          }
+          std::string dims;
+          for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+            if (d > 0) {
+              dims += " · ";
+            }
+            dims += relationshipDimensionName(kAllRelationshipDimensions[d]);
+            dims += " ";
+            dims += std::to_string(static_cast<int>(sel.towardTargets[i]
+                                                        .get(kAllRelationshipDimensions[d])));
+          }
+          ImGui::TextWrapped("%s: %s", identity.c_str(), dims.c_str());
+        }
+
+        // --- Suppressed: the same-type declines (selection-side).
+        if (sel.suppressed.empty()) {
+          ImGui::TextDisabled("suppressed: none");
+        }
+        for (const SuppressedCandidate &sup : sel.suppressed) {
+          ImGui::TextDisabled(
+              "suppressed: %s · rule %s · priority %.2f · against held %s",
+              objectiveTypeName(sup.candidate.definition.type),
+              generationRuleName(sup.candidate.rule),
+              static_cast<double>(sup.candidate.priority),
+              objectiveIdText(sup.matchedHeld).c_str());
+        }
+
+        // --- The decision and the commit outcome (the record never claims
+        // a commit the manager rejected).
+        ImGui::Text("decision: %s",
+                    selectionReasonName(sel.decision.reason));
+        if (sel.decision.incumbent.has_value()) {
+          ImGui::TextDisabled("  incumbent %s · total %.3f",
+                              objectiveIdText(*sel.decision.incumbent).c_str(),
+                              static_cast<double>(sel.decision.incumbentTotal));
+        }
+        if (sel.decision.challenger.has_value()) {
+          const ObjectiveCandidate &c = *sel.decision.challenger;
+          ImGui::TextDisabled(
+              "  challenger %s (%s, priority %.2f) · total %.3f",
+              objectiveTypeName(c.definition.type),
+              generationRuleName(c.rule),
+              static_cast<double>(c.priority),
+              static_cast<double>(sel.decision.challengerTotal));
+        }
+        ImGui::TextDisabled("  margin %.2f",
+                            static_cast<double>(sel.decision.margin));
+        ImGui::TextDisabled("commit: %s",
+                            commitResultName(sel.commit));
+      };
+
+      // One row per record, newest-first (the snapshot's own order). The
+      // row's label carries the record's identity - agent-scoped by the
+      // PushID below, then time, kind and the one-line summary - so imgui's
+      // own per-id state tracks the expansion across frames, appends and
+      // selection changes (a row's open state follows the record's content,
+      // never its display position - a later append cannot shift it onto
+      // the wrong record). Only kSelection records expand (the ticket's
+      // shape); the other kinds are one-liners - their payloads are the
+      // summary's fields.
+      ImGui::PushID(static_cast<int>(selIndex));
+      for (std::size_t i = 0; i < records.size(); ++i) {
+        const DiagnosticRecord &record = records[i];
+        char head[40];
+        std::snprintf(head, sizeof(head), "t=%llds",
+                      static_cast<long long>(
+                          record.time.time_since_epoch().count()));
+        std::string label =
+            std::string(head) + " · " + diagnosticKindName(record.kind);
+        switch (record.kind) {
+          case DiagnosticKind::kSelection:
+            if (record.selection.has_value()) {
+              label += " · ";
+              label += selectionReasonName(record.selection->decision.reason);
+              label += " · ";
+              label += commitResultName(record.selection->commit);
+            }
+            break;
+          case DiagnosticKind::kHold:
+            if (record.hold.has_value()) {
+              label += " · suspended ";
+              label += objectiveIdText(record.hold->suspendedPrimary);
+            }
+            break;
+          case DiagnosticKind::kPlanReconciliation:
+            if (record.plan.has_value()) {
+              label += " · ";
+              label += reconciliationOutcomeName(record.plan->outcome);
+              if (record.plan->primary.has_value()) {
+                label += " · primary ";
+                label += objectiveIdText(*record.plan->primary);
+              }
+            }
+            break;
+          case DiagnosticKind::kPlanFailure:
+            if (record.planFailure.has_value()) {
+              label += " · ";
+              label += planFailureReasonName(record.planFailure->reason);
+              label += " · objective ";
+              label += objectiveIdText(record.planFailure->objective);
+            }
+            break;
+          case DiagnosticKind::kActionInterrupted:
+            if (record.actionInterrupted.has_value()) {
+              label += " · ";
+              label += actionInterruptReasonName(record.actionInterrupted->reason);
+              label += " · action #";
+              label += std::to_string(static_cast<unsigned long long>(
+                  record.actionInterrupted->action.raw()));
+            }
+            break;
+          case DiagnosticKind::kActionFailed:
+            if (record.actionFailed.has_value()) {
+              label += " · ";
+              label += actionFailureReasonName(record.actionFailed->reason);
+              label += " · action #";
+              label += std::to_string(static_cast<unsigned long long>(
+                  record.actionFailed->action.raw()));
+            }
+            break;
+        }
+        // The selection record expands into its full shape; every other
+        // kind is a one-line bullet (the kind/payload invariant is by
+        // construction - a breached record still renders its label).
+        if (record.kind == DiagnosticKind::kSelection &&
+            record.selection.has_value()) {
+          if (ImGui::TreeNodeEx(label.c_str())) {
+            drawSelectionDetail(*record.selection, i);
+            ImGui::TreePop();
+          }
+        } else {
+          ImGui::BulletText("%s", label.c_str());
+        }
+      }
+      ImGui::PopID();
     }
     ImGui::TreePop();
   }
