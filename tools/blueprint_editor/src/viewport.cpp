@@ -10,6 +10,7 @@
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/character.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/psychology.hpp" // kGroupInfluenceRadiusMetres (SIM-079).
 #include "barricade_editor/editor_geometry.hpp"
 
 #include "imgui.h"
@@ -67,6 +68,22 @@ constexpr ImU32 kSightLineColor =
     IM_COL32(250, 220, 90, 210); ///< One observation's sight-line.
 constexpr ImU32 kRangeCircleColor =
     IM_COL32(120, 220, 130, 90); ///< Selected agent's perception range.
+/// \brief The selected agent's group-fear influence radius (SIM-079): the
+/// fear-family hue at the perception circle's translucency — distinct from
+/// the perception green, the plan magenta and the path cyan, and the same
+/// family as the alarmed dot tint, so the circle and the tint read as one
+/// colour story.
+constexpr ImU32 kGroupFearCircleColor =
+    IM_COL32(245, 120, 60, 90);
+/// Fear tint (SIM-079): the calm → alarm run for a spawned agent's dot,
+/// read through SIM-077's \c agentPsychology. Two linear segments (calm →
+/// amber → alarm) keep the mid-scale a readable "elevated" amber rather
+/// than a muddy green-red mix; the alarm stop is an orange-red distinct
+/// from the flagged agent's red, so "panicking" never reads as "broken".
+constexpr ImU32 kAgentFearMidColor =
+    IM_COL32(246, 190, 72, 255); ///< Half-fear: elevated amber.
+constexpr ImU32 kAgentAlarmColor =
+    IM_COL32(245, 110, 55, 255); ///< Full fear: alarm.
 constexpr ImU32 kPlanPathColor =
     IM_COL32(225, 130, 210, 220); ///< Selected agent's plan route.
 constexpr ImU32 kPlanArrivalColor =
@@ -86,6 +103,57 @@ ImU32 doorStatusColor(DoorStatus status) {
   default:
     return IM_COL32(140, 140, 150, 255); // Locked / broken / destroyed: grey.
   }
+}
+
+/// \brief One channel of an IM_COL32 colour at \c shift (0–255).
+///
+/// The shifts are imgui's own macros — the packing layout is imgui's to
+/// decide (BGRA is opt-in; the default packs R at shift 0), never this
+/// file's to assume.
+int colourChannel(const ImU32 colour, const int shift) {
+  return static_cast<int>((colour >> shift) & 0xFFu);
+}
+
+/// \brief \c from mixed toward \c to by \c u in [0, 1], channel-wise,
+/// alpha kept at 255.
+///
+/// A per-channel float lerp truncated to an integer with a half-step
+/// rounding: exact at \c u = 0 and \c u = 1 whatever the packing layout,
+/// so a tint's endpoints are its endpoint colours bit-for-bit (the calm
+/// baseline and the alarm both render exactly, never a rounding
+/// artifact).
+ImU32 mixChannelColor(const ImU32 from, const ImU32 to, const float u) {
+  const auto mix = [&](const int shift) {
+    const float a = static_cast<float>(colourChannel(from, shift));
+    const float b = static_cast<float>(colourChannel(to, shift));
+    return static_cast<int>(a + (b - a) * u + 0.5f);
+  };
+  return IM_COL32(mix(IM_COL32_R_SHIFT), mix(IM_COL32_G_SHIFT),
+                  mix(IM_COL32_B_SHIFT), 255);
+}
+
+/// \brief The dot colour for a fear fraction (SIM-079).
+///
+/// Calm (0) is \c kAgentColor bit-for-bit — the neutral agent renders
+/// exactly as today — and full fear (1) is \c kAgentAlarmColor exactly,
+/// through \c kAgentFearMidColor at the halfway point. The guards are the
+/// defensive floor, not a re-derivation (SIM-077 owns the fraction's
+/// arithmetic — the fear value over the scale's cap, [0, 1]), and they
+/// are NaN-safe: every comparison against NaN is false, so \c !(fraction
+/// > 0) sends NaN — a broken read — to the calm baseline alongside
+/// negatives and -0, never into the ramp's float→int conversions.
+ImU32 fearTint(const float fraction) {
+  if (!(fraction > 0.0f)) {
+    return kAgentColor; // NaN, -0 and negatives: the calm baseline.
+  }
+  if (fraction >= 1.0f) {
+    return kAgentAlarmColor; // Full fear — and +inf, past the top.
+  }
+  if (fraction <= 0.5f) {
+    return mixChannelColor(kAgentColor, kAgentFearMidColor, fraction * 2.0f);
+  }
+  return mixChannelColor(kAgentFearMidColor, kAgentAlarmColor,
+                         (fraction - 0.5f) * 2.0f);
 }
 
 /// \brief Index of the wall whose segment is nearest \c p, within
@@ -1001,11 +1069,11 @@ void renderViewportPanel(AppState &state) {
   }
 
   // --- Observation view: agents + perception ------------------------------
-  // Placed agents (both views), the selected agent's perception-range
-  // circle, and the latest turn's sight-lines. Agents are transient session
-  // state and the sight-lines show only what perception actually detected
-  // (successful observations); agents are drawn at their live positions, so
-  // turns move them through the map; see sim_session.hpp.
+  // Placed agents (both views), the selected agent's perception-range and
+  // group-fear circles, and the latest turn's sight-lines. Agents are
+  // transient session state and the sight-lines show only what perception
+  // actually detected (successful observations); agents are drawn at their
+  // live positions, so turns move them through the map; see sim_session.hpp.
   {
     const auto &placements = state.session.placements();
     const auto &observations = state.session.observations();
@@ -1034,13 +1102,27 @@ void renderViewportPanel(AppState &state) {
     // Selected agent's perception-range circle: an honest radius from
     // kPerceptionRange, so the range rule is legible on real geometry.
     // Centred on the agent's live position (it walks with the circle).
+    // SIM-079 adds the group-fear influence radius in the same pattern:
+    // both circles are compile-bound — the spawned gate *is* the compile
+    // gate, since a placement is spawned only against the current world —
+    // and defensive the same way: bounds-checked selection, spawned-only.
     if (state.selectedAgent >= 0 &&
         state.selectedAgent < static_cast<int>(placements.size())) {
       const AgentPlacement &sel =
           placements[static_cast<std::size_t>(state.selectedAgent)];
       if (sel.spawned) {
-        dl->AddCircle(worldToScreen(livePositionOf(sel)),
-                      kPerceptionRange * cam.zoom, kRangeCircleColor, 48, 1.5f);
+        const ImVec2 selScreen = worldToScreen(livePositionOf(sel));
+        dl->AddCircle(selScreen, kPerceptionRange * cam.zoom,
+                      kRangeCircleColor, 48, 1.5f);
+        // The group-fear influence radius — kGroupInfluenceRadiusMetres,
+        // the very distance updateGroupFear reads (same room and within
+        // the radius): the selected agent's fear-influence footprint, so
+        // the group-fear story (SIM-034) reads spatially — who is near
+        // whom when fear spreads. A fixed honest radius from the public
+        // constant, like the perception circle: the footprint of the rule,
+        // shown whether or not the selected agent currently carries fear.
+        dl->AddCircle(selScreen, kGroupInfluenceRadiusMetres * cam.zoom,
+                      kGroupFearCircleColor, 48, 1.5f);
       }
     }
 
@@ -1146,17 +1228,32 @@ void renderViewportPanel(AppState &state) {
       }
     }
 
-    // Agent dots + labels (topmost). Spawned agents are green (white when
-    // selected); a flagged (unspawned) agent is red so it reads as "needs
-    // attention" rather than simply missing. Drawn at the live position:
-    // turns move the dot through doors and rooms.
+    // Agent dots + labels (topmost). A spawned agent's dot tints with its
+    // fear fraction (SIM-079): calm is the dot's existing green, rising
+    // through amber to alarm — the group-fear story visible at a glance.
+    // The selected dot stays white (the selection cue outranks the tint;
+    // the State panel reads the selected agent's fear exactly), and a
+    // flagged (unspawned) agent stays red so it reads as "needs attention"
+    // rather than simply missing — it has no live state to tint from. The
+    // tint reads through SIM-077's helper, never re-derived; a nullopt
+    // read — which the session's own lifecycle never produces for a
+    // spawned placement — falls back to the calm colour, never a dressed-
+    // up fear. Drawn at the live position: turns move the dot through
+    // doors and rooms.
     for (std::size_t i = 0; i < placements.size(); ++i) {
       const AgentPlacement &pl = placements[i];
       const bool selected = static_cast<int>(i) == state.selectedAgent;
       const ImVec2 s = worldToScreen(livePositionOf(pl));
-      const ImU32 color =
-          pl.spawned ? (selected ? kAgentColorSelected : kAgentColor)
-                     : kAgentUnspawnedColor;
+      ImU32 color = kAgentUnspawnedColor;
+      if (pl.spawned) {
+        if (selected) {
+          color = kAgentColorSelected;
+        } else if (const auto psych = state.session.agentPsychology(i)) {
+          color = fearTint(psych->fearFraction);
+        } else {
+          color = kAgentColor; // Defensive: no read, today's colour.
+        }
+      }
       dl->AddCircleFilled(s, selected ? 7.0f : 6.0f, color);
       if (!pl.label.empty()) {
         const ImVec2 textSize = ImGui::CalcTextSize(pl.label.c_str());

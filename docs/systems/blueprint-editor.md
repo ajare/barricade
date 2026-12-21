@@ -461,17 +461,30 @@ behave as in the core simulation. Placing and stepping are gated on a
 always sit against the environment being drawn. The time-less
 `stepPerception` probe remains in the library (perception without advancing
 the clock) but the UI offers one time model: the turn. Clicking an agent
-**selects** it (highlighting its range circle) in **any** mode — selection is
-inspection, not mutation, so it is never gated; only *placing* and *stepping*
-need a clean compile.
+**selects** it (highlighting its range and group-fear circles) in **any**
+mode — selection is inspection, not mutation, so it is never gated; only
+*placing* and *stepping* need a clean compile.
 
 ### Rendering
 
 Agents draw as labelled dots in **both** views (world-space overlays), at
-their **live** positions — turns move the dots through doors and rooms. The
-selected agent shows a translucent `kPerceptionRange` circle centred on its
-live position (the constant is public, so the radius is honest), and each
-observation of the latest turn draws a sight-line from observer to observed.
+their **live** positions — turns move the dots through doors and rooms.
+A spawned agent's dot **tints with its fear fraction** (SIM-079): calm is
+the dot's existing green, rising through amber to alarm — queried per
+frame through SIM-077's `agentPsychology` helper, never re-derived, so
+fear 0 renders the dot exactly as today. The selected dot stays white
+(the selection cue outranks the tint; the State panel reads the selected
+agent's fear exactly) and a flagged agent stays red — it has no live state
+to tint from. The selected agent shows a translucent `kPerceptionRange`
+circle centred on its live position (the constant is public, so the radius
+is honest), **plus the group-fear influence radius `kGroupInfluenceRadiusMetres`
+(SIM-079) — the same circle pattern in a fear-family hue distinct from the
+perception green, the plan magenta and the path cyan — so the group-fear
+story (SIM-034) reads spatially: the distance half of `updateGroupFear`'s
+influence rule, the same-room half not drawn** (the circle is the footprint
+of the rule, shown whether or not the selected agent currently carries
+fear). Each observation of the latest turn draws a sight-line from
+observer to observed.
 A dockable **Perception** panel lists the agents (select/delete, with a
 spec-vs-live and movement-status readout), its knowledge, the latest turn's
 observations, and the latest turn's **turn log** — arrivals, interruptions,
