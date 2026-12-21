@@ -81,6 +81,15 @@ if(BARRICADE_BUILD_TOOLS)
     test_editor_paths.cpp
     test_editor_turns.cpp
     test_sim_session.cpp
+    # SIM-090: the CLI runner's run loop, linked into the tests so the
+    # parity cases can compare the session's run against the runner's on
+    # the same document (bit-identical verdicts are the acceptance
+    # criterion). main() lives in main.cpp and stays out of the test
+    # target.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/scenario_runner/scenario_runner.cpp
+  )
+  target_include_directories(barricade_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/scenario_runner
   )
   target_link_libraries(barricade_tests PRIVATE editor_lib)
   target_compile_definitions(barricade_tests PRIVATE

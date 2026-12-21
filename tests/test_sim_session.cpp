@@ -2,8 +2,10 @@
 // editor's observation-view session — buffer -> fresh WorldState, transient
 // agent placements (spawn / re-apply / re-index / flag), scenario loading
 // (SIM-089: the cast reflects, the world builds with the scenario's seed,
-// recompiles re-apply the whole cast), and perception stepping with
-// observation collection. See sim_session.hpp. Everything links
+// recompiles re-apply the whole cast), scenario runs and verdicts (SIM-090:
+// the run-to-limit and the lifted evaluator's verdicts, bit-identical
+// against the CLI runner on the shipped scenarios), and perception stepping
+// with observation collection. See sim_session.hpp. Everything links
 // editor_lib only: no imgui, no GL.
 //
 // The perception cases re-use SIM-013's own geometry (the concave U-room and
@@ -15,13 +17,18 @@
 #include "barricade_editor/editor_buffer.hpp"
 #include "barricade_editor/editor_file.hpp"
 #include "barricade_editor/rebuild.hpp"
+// The CLI runner's run loop (SIM-090's parity ground truth): linked into
+// the test target by tests/CMakeLists.txt (main() stays out).
+#include "scenario_runner.hpp"
 
 #include "barricade/core/vec2.hpp"
+#include "barricade/scenario/scenario_evaluator.hpp"
 #include "barricade/scenario/scenario_loader.hpp"
 #include "barricade/world/character.hpp"
 #include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
+#include "barricade/world/objective_manager.hpp"
 #include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/physical_condition.hpp"
@@ -4625,4 +4632,272 @@ TEST_CASE("scenario: a fourth objective fails insertion and flags the "
           std::string::npos);
   REQUIRE(placement.objectiveError.find("four") != std::string::npos);
   REQUIRE(session.holdings(0)->heldCount() == 3);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario runs and verdicts (SIM-090): the session runs the loaded scenario
+// to its turn limit and evaluates every assertion through the lifted
+// evaluator — the CLI runner's own recipe, in the editor's session. The
+// acceptance criterion is bit-identical verdicts against the runner on the
+// shipped scenarios; the other cases pin the session's own surfaces: honest
+// mid-run reads, the manufactured rejected state (the M2 engine cannot
+// produce it end-to-end — the case's comment carries the finding), and the
+// fail-safe guards.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("scenario: the shipped scenarios run to the limit with the "
+          "runner's verdicts, bit for bit",
+          "[editor]") {
+  const std::vector<std::string> paths = shippedScenarioPaths();
+  REQUIRE(paths.size() >= 3); // The shipped three (the drift guard's floor).
+
+  for (const std::string &path : paths) {
+    CAPTURE(path);
+    // The runner's own run — the CLI's recipe (SIM-038), the ground truth.
+    const scenario::LoadResult parsed = scenario::loadScenarioFile(path);
+    REQUIRE(parsed.ok());
+    const scenario::RunResult runner = scenario::runScenario(parsed.document);
+    REQUIRE(runner.ok());
+    REQUIRE(runner.allPassed()); // The shipped scenarios hold (SIM-088).
+
+    // The session's run: the same document through the session's own
+    // world-build and step paths, verdicts through the lifted evaluator.
+    SimSession session;
+    REQUIRE(session.loadScenario(path).ok());
+    EditBuffer buffer;
+    REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+    session.apply(buffer);
+
+    REQUIRE(session.runScenarioToLimit() == Status::kOk);
+    REQUIRE(session.turnCount() == parsed.document.turnLimit);
+
+    const std::vector<scenario::AssertionResult> verdicts =
+        session.evaluateScenario();
+    REQUIRE(verdicts.size() == runner.assertions.size());
+    for (std::size_t i = 0; i < verdicts.size(); ++i) {
+      CAPTURE(i);
+      const scenario::AssertionResult &mine = verdicts[i];
+      const scenario::AssertionResult &theirs = runner.assertions[i];
+      // Bit-identical: every field, the contract strings included (the
+      // evaluator is one site — the parity is the plumbing's).
+      REQUIRE(mine.instance == theirs.instance);
+      REQUIRE(mine.objective == theirs.objective);
+      REQUIRE(mine.expect == theirs.expect);
+      REQUIRE(mine.passed == theirs.passed);
+      REQUIRE(mine.detail == theirs.detail);
+    }
+  }
+}
+
+TEST_CASE("scenario: a rejected verdict — a personal objective committed "
+          "instead of the given one",
+          "[editor]") {
+  // The engine cannot produce this state end-to-end (SIM-090's finding,
+  // reported): a given objective inserts into the primary slot at
+  // issuance, and no generated candidate can beat it — the scoring terms
+  // give every player primary priority 1.0 against the follow rule's 0.5,
+  // and the commitment bias widens the gap past the switch margin, so the
+  // follow never wins (the probe + arithmetic prove it for every
+  // attribute/personality combination). The format promises rejected; the
+  // M2 engine cannot reach it. So the test manufactures the state the rule
+  // reads: complete the given objective before the first step (the
+  // manager's own terminal transition), then run one turn — generation's
+  // follow candidate commits into the emptied primary slot as a personal
+  // (kInternal) objective, and the tracker sees exactly what the rejected
+  // rule asks: the given never primary, a personal objective primary. What
+  // the case exercises is the session's verdict plumbing — bindings, the
+  // tracker, the accumulators and the evaluator's wiring — not the
+  // engine's unreachability.
+  nlohmann::json document = completedMoveJson();
+  // A companion in scout-1's room: the follow rule reads fresh beliefs,
+  // and beliefs need someone to perceive (the loader requires every
+  // instance to hold an objective — the companion holds a stay).
+  document["instances"].push_back(nlohmann::json{
+      {"name", "companion"},
+      {"character", "scout"},
+      {"room", "west"},
+      {"position", {7.0, 5.0}},
+      {"state", {{"fear", 0}, {"health", 100}, {"fatigue", 0}}},
+      {"objectives", nlohmann::json::array(
+                         {nlohmann::json{{"label", "stay-put"},
+                                         {"type", "stay"}}})}});
+  // The assertion expects the given objective rejected.
+  document["assertions"] = nlohmann::json::array(
+      {nlohmann::json{{"check", "objectiveOutcome"},
+                      {"instance", "scout-1"},
+                      {"objective", "move-east"},
+                      {"expect", "rejected"}}});
+  const std::filesystem::path temp = scenarioTempPath("rejected-manufactured");
+  writeScenario(document, temp);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(temp.string()).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  std::filesystem::remove(temp);
+
+  // Manufacture: the given objective completes before the first step. Its
+  // ObjectiveCompleted queues on the bus (the deferred-delivery model) and
+  // is delivered by the first turn's phase-5 resolve — after the turn log
+  // clears at turn start — so it does join the run accumulators; that is
+  // harmless here: the rejected rule reads the tracker, not completions,
+  // so the manufacturing leaves the rule's evidence untouched.
+  WorldState *world = session.world();
+  REQUIRE(world != nullptr);
+  const ObjectiveSet *holds = session.holdings(0);
+  REQUIRE(holds != nullptr);
+  REQUIRE(holds->primary.has_value());
+  const ObjectiveId given = holds->primary->instance.id;
+  REQUIRE(world->objectives().completeObjective(*world, given) ==
+          ObjectiveHoldResult::kApplied);
+
+  // One turn: perception installs the companion belief, generation commits
+  // the follow into the emptied primary slot as kInternal, and the
+  // tracker samples the fresh primary after the step (the harvest).
+  session.stepTurn();
+
+  const std::vector<scenario::AssertionResult> verdicts =
+      session.evaluateScenario();
+  REQUIRE(verdicts.size() == 1);
+  REQUIRE(verdicts[0].instance == "scout-1");
+  REQUIRE(verdicts[0].objective == "move-east");
+  REQUIRE(verdicts[0].expect == scenario::Outcome::kRejected);
+  REQUIRE(verdicts[0].passed);
+  REQUIRE(verdicts[0].detail == "a personal objective was committed instead");
+}
+
+TEST_CASE("scenario: run-to-limit finishes an open walk — the final turn's "
+          "evidence is never dropped",
+          "[editor]") {
+  // The started-vs-completed gap, pinned (SIM-090's hunt finding): the
+  // turn counter counts turns STARTED, but the evidence harvests on turn
+  // COMPLETION (phase 5's resolve delivers the turn's events). A turn
+  // walked partway through the Turn panel — phase 4 run, phase 5 pending —
+  // with the limit already reached must be finished by Run-to-limit: its
+  // phase-5 deliveries are the scenario's final-turn evidence, and dropping
+  // them while answering kOk would silently falsify the verdicts.
+  nlohmann::json document = completedMoveJson();
+  document["run"]["turnLimit"] = 1;
+  const std::filesystem::path temp = scenarioTempPath("run-limit-open-walk");
+  writeScenario(document, temp);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(temp.string()).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  std::filesystem::remove(temp);
+
+  // Manufacture the final turn's evidence: the completion queues on the
+  // bus (the deferred-delivery model) and rides the turn's phase-5 resolve
+  // — which the partial walk below leaves pending (the same manufacturing
+  // the rejected case uses).
+  WorldState *world = session.world();
+  REQUIRE(world != nullptr);
+  const ObjectiveSet *holds = session.holdings(0);
+  REQUIRE(holds != nullptr);
+  REQUIRE(holds->primary.has_value());
+  REQUIRE(world->objectives().completeObjective(*world,
+                                                holds->primary->instance.id) ==
+          ObjectiveHoldResult::kApplied);
+
+  // Walk turn 1 partway: phase 4 runs, phase 5 (the resolve that delivers
+  // the queued completion) stays pending — the limit is reached with the
+  // walk still open.
+  REQUIRE(session.runUntilPhase(4) == Status::kOk);
+  REQUIRE(session.turnCount() == 1);
+  REQUIRE(session.walkActive());
+
+  // Run-to-limit must finish the open walk even at the limit: the
+  // completion is delivered and harvested, and the verdict reads it.
+  REQUIRE(session.runScenarioToLimit() == Status::kOk);
+  REQUIRE_FALSE(session.walkActive());
+  const std::vector<scenario::AssertionResult> verdicts =
+      session.evaluateScenario();
+  REQUIRE(verdicts.size() == 1);
+  REQUIRE(verdicts[0].passed);
+  REQUIRE(verdicts[0].detail == "objective completed");
+
+  // The limit is now genuinely reached with no open walk: a second press
+  // is the no-op it always was.
+  REQUIRE(session.runScenarioToLimit() == Status::kOk);
+  REQUIRE(session.turnCount() == 1);
+}
+
+TEST_CASE("scenario: evaluate-now mid-run answers honestly — a not-yet-"
+          "decided objective reads as its expectation not held",
+          "[editor]") {
+  // The runner answers only at the run's end; the editor answers at any
+  // point (the ticket's mid-run honesty criterion). Zero turns run: the
+  // tracker has sampled nothing, no completion is in the evidence — the
+  // completed expectation reads as not held, with the evaluator's own
+  // detail saying so.
+  const std::string path =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  SimSession session;
+  REQUIRE(session.loadScenario(path).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+
+  REQUIRE(session.turnCount() == 0);
+  const std::vector<scenario::AssertionResult> verdicts =
+      session.evaluateScenario();
+  REQUIRE(verdicts.size() == 1);
+  REQUIRE_FALSE(verdicts[0].passed);
+  REQUIRE(verdicts[0].detail == "objective was not completed");
+
+  // The run is available from exactly this state: running to the limit
+  // earns the verdict the runner earns (the parity case's ground).
+  REQUIRE(session.runScenarioToLimit() == Status::kOk);
+  REQUIRE(session.turnCount() == session.scenario()->turnLimit);
+  const std::vector<scenario::AssertionResult> afterRun =
+      session.evaluateScenario();
+  REQUIRE(afterRun.size() == 1);
+  REQUIRE(afterRun[0].passed);
+  REQUIRE(afterRun[0].detail == "objective completed");
+
+  // At the limit already: a second press is a no-op answering kOk (the
+  // limit is the scenario's run length, not an increment).
+  REQUIRE(session.runScenarioToLimit() == Status::kOk);
+  REQUIRE(session.turnCount() == session.scenario()->turnLimit);
+}
+
+TEST_CASE("scenario: the run and verdict surfaces fail safe without a "
+          "world or a loaded scenario",
+          "[editor]") {
+  SimSession session;
+
+  // Fresh: no world, no scenario — both surfaces refuse, nothing touched.
+  REQUIRE(session.evaluateScenario().empty());
+  REQUIRE(session.runScenarioToLimit() == Status::kFailure);
+
+  // A loaded scenario, no world yet (the world builds at apply): the
+  // surfaces still refuse — there is nothing to run against and nothing
+  // to evaluate.
+  const std::string scenarioPath =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  REQUIRE(session.loadScenario(scenarioPath).ok());
+  REQUIRE(session.scenario() != nullptr);
+  REQUIRE_FALSE(session.compiled());
+  REQUIRE(session.evaluateScenario().empty());
+  REQUIRE(session.runScenarioToLimit() == Status::kFailure);
+
+  // A world without a scenario (manual placements only): the surfaces
+  // refuse — a run needs a scenario's cast, limit and assertions.
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile((std::filesystem::path(BARRICADE_FIXTURE_DIR) /
+                             "two_rooms_door.json")
+                                .string(),
+                            buffer)
+            .ok);
+  session.reset(); // The scenario drops with the session state.
+  session.apply(buffer);
+  REQUIRE(session.world() != nullptr);
+  REQUIRE(session.scenario() == nullptr);
+  REQUIRE(session.evaluateScenario().empty());
+  REQUIRE(session.runScenarioToLimit() == Status::kFailure);
 }

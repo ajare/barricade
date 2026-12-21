@@ -71,6 +71,7 @@ constexpr const char *kWindowPaths = "Paths";
 constexpr const char *kWindowPerception = "Perception";
 constexpr const char *kWindowDecision = "Decision";
 constexpr const char *kWindowTurn = "Turn";
+constexpr const char *kWindowScenario = "Scenario";
 constexpr const char *kWindowState = "State";
 constexpr const char *kWindowCharacters = "Characters";
 constexpr const char *kWindowStatus = "Status";
@@ -229,6 +230,19 @@ void resetDecisionView(AppState &state) {
   state.probeCommit = SelectionCommitResult::kFailed;
 }
 
+/// \brief Reset the scenario verdict cache (SIM-090).
+///
+/// The same compile-bound discipline as \c resetDecisionView's snapshots:
+/// the verdicts describe the evidence the run collected against the world
+/// the last compile built (the session's accumulators and tracker reset
+/// with it), so they drop rather than silently describe a world that no
+/// longer exists.
+void resetScenarioVerdicts(AppState &state) {
+  state.hasScenarioVerdicts = false;
+  state.scenarioVerdicts.clear();
+  state.scenarioVerdictsAtTurn = -1;
+}
+
 /// \brief The compile message shown after Apply & compile (proposal §5:
 /// the status bar says recompiling resets door statuses).
 std::string compileSummary(const RebuildReport &report,
@@ -314,6 +328,12 @@ void applyAndCompile(AppState &state) {
   state.hasProbeCommit = false;
   state.probeCommit = SelectionCommitResult::kFailed;
 
+  // The scenario verdicts ride the same discipline (SIM-090): the evidence
+  // behind them died with the old world (the session's accumulators and
+  // tracker reset with it), so the cached verdicts go — a recompile is a
+  // fresh run, and its verdicts are earned by running it.
+  resetScenarioVerdicts(state);
+
   state.statusMessage = compileSummary(state.report(), state.env());
 
   // The rebuild's runtime-index prediction assumes compile emits exactly
@@ -351,6 +371,8 @@ void loadFile(AppState &state, const std::string &path) {
   state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
   resetDecisionView(state); // The new document's picks and snapshots.
+  resetScenarioVerdicts(state); // Nor the verdict cache (the session reset
+                                // dropped the scenario and its evidence).
   state.pathInput = path;
   state.statusMessage = "loaded " + path + " (" +
                         std::to_string(state.buffer.roomCount()) + " room(s), " +
@@ -592,6 +614,8 @@ void loadScenarioFile(AppState &state, const std::string &path) {
   state.placeAgentMode = false;
   resetPathTool(state);
   resetDecisionView(state); // The new document's picks and snapshots.
+  resetScenarioVerdicts(state); // Nor the verdict cache: the fresh scenario
+                                // earns its verdicts by running (SIM-090).
   state.pathInput = parsed.document.blueprintPath; // The open document.
   state.scenarioPathInput = path;
   state.session.apply(state.buffer);
@@ -1297,6 +1321,8 @@ void drawModals(AppState &state) {
                                // transient; New drops them with the world.
         resetPathTool(state);
         resetDecisionView(state); // Nor decision picks or snapshots.
+        resetScenarioVerdicts(state); // Nor the verdict cache (New drops the
+                                      // scenario — session.reset does).
         state.confirmAction = AppState::ConfirmAction::kNone;
         state.statusMessage = "new session";
         ImGui::CloseCurrentPopup();
@@ -1726,6 +1752,41 @@ std::string objectiveIdText(ObjectiveId id) {
 /// shape as \c objectiveIdText, for the outcome records' action field.
 std::string actionIdText(ActionId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
+}
+
+/// \brief Display name for a scenario assertion's expected \c Outcome —
+/// the Scenario panel's "expect" column (SIM-090). The same vocabulary the
+/// CLI runner prints (scenario_runner's outcomeName), kept shell-local for
+/// the same reason: presentation, not logic.
+const char *scenarioOutcomeName(scenario::Outcome outcome) {
+  switch (outcome) {
+  case scenario::Outcome::kCompleted:
+    return "completed";
+  case scenario::Outcome::kRejected:
+    return "rejected";
+  case scenario::Outcome::kPlanFailed:
+    return "planFailed";
+  case scenario::Outcome::kNoPlan:
+    return "noPlan";
+  }
+  return "?"; // Fail-closed.
+}
+
+/// \brief Display name for a scenario objective's \c ObjectiveKind — the
+/// Scenario panel's cast readout (SIM-090). The format's executable subset
+/// (the loader's D2 vocabulary); ASCII, like every rendered string here.
+const char *scenarioObjectiveKindName(scenario::ObjectiveKind kind) {
+  switch (kind) {
+  case scenario::ObjectiveKind::kMoveToLocation:
+    return "moveToLocation";
+  case scenario::ObjectiveKind::kFollow:
+    return "follow";
+  case scenario::ObjectiveKind::kStay:
+    return "stay";
+  case scenario::ObjectiveKind::kInvestigate:
+    return "investigate";
+  }
+  return "?"; // Fail-closed.
 }
 
 // ---------------------------------------------------------------------------
@@ -2568,6 +2629,15 @@ void drawPerceptionPanel(AppState &state) {
           // names the objective and the reason only.
           text = "selected objective " + objectiveIdText(e->objective) +
                  " - " + selectionReasonName(e->reason);
+        } else if (const PlanFailed *e =
+                       std::get_if<PlanFailed>(&entry.event)) {
+          // The plan-failure signal (SIM-090): whose plan failed, why (the
+          // payload's structured sub-reason — no string parsing) and for
+          // which objective. A transient objective's abandonment follows as
+          // its own line (the differential: cause before effect).
+          text = std::string(labelOf(e->agent)) + " plan failed (" +
+                 planFailureReasonName(e->reason) + ") for objective " +
+                 objectiveIdText(e->objective);
         } else if (const PsychologyChanged *e =
                        std::get_if<PsychologyChanged>(&entry.event)) {
           // The M3 state family (SIM-077): cause-agnostic delta readouts —
@@ -2867,6 +2937,184 @@ void drawTurnPanel(AppState &state) {
       }
     }
     ImGui::EndTable();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario panel (SIM-090): the loaded scenario's run and verdict surface.
+//
+// The scenario's payoff: the loaded document (name, notes, seed, turn
+// limit, cast, instances, assertions), the run control (the manual
+// "Run to turn limit" — no auto-play, the established rule — and the
+// "Evaluate now" for mid-run honesty) and the live verdicts the session's
+// evaluator answers. The panel renders verdicts; it never re-derives them
+// (the lifted evaluator's rule, SIM-088 — every detail string is the
+// evaluator's own contract text, rendered verbatim). Rendered strings stay
+// ASCII with the middot separator, like every other panel here.
+// ---------------------------------------------------------------------------
+
+void drawScenarioPanel(AppState &state) {
+  const scenario::ScenarioDocument *doc = state.session.scenario();
+  if (doc == nullptr) {
+    ImGui::TextDisabled("no scenario loaded - File > Open Scenario loads one\n"
+                        "(the run and verdict surfaces follow the load).");
+    return;
+  }
+
+  SimSession &session = state.session;
+  // The same staleness discipline as the Turn panel: acting on a stale
+  // world would show a run that does not match the buffer being edited.
+  const bool canAct = state.compiled && !state.bufferDirty;
+
+  // --- Header ---------------------------------------------------------------
+  ImGui::Text("Scenario   ·   %s",
+              doc->name.empty() ? "<unnamed>" : doc->name.c_str());
+  if (!doc->notes.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", doc->notes.c_str());
+    ImGui::PopStyleColor();
+  }
+  ImGui::Text(
+      "seed %llu   ·   turn limit %d   ·   %zu character(s), %zu instance(s),"
+      " %zu assertion(s)",
+      static_cast<unsigned long long>(doc->seed), doc->turnLimit,
+      doc->characters.size(), doc->instances.size(), doc->assertions.size());
+  ImGui::Text("turn %d / %d%s", session.turnCount(), doc->turnLimit,
+              session.turnCount() >= doc->turnLimit ? "   ·   limit reached"
+                                                    : "");
+
+  // --- Actions ---------------------------------------------------------------
+  // Manual by design: one press runs the whole run (the session steps its
+  // turns to the scenario's limit), stepping stays available turn by turn
+  // (the Turn panel), and Evaluate now answers honestly at any point.
+  if (!canAct) {
+    ImGui::BeginDisabled();
+  }
+  if (ImGui::Button("Run to turn limit")) {
+    const Status runStatus = session.runScenarioToLimit();
+    if (runStatus != Status::kOk) {
+      // The runner's pattern (scenario_runner.cpp's loop): the failing
+      // turn is 0-based; the session counts started turns, so the failed
+      // turn's index sits one below the count (belt-and-braces floor at 0
+      // for a failure with no turn started — a compile without a world
+      // cannot reach here: the buttons are gated above).
+      state.statusMessage = "simulation step failed at turn " +
+                            std::to_string(session.turnCount() > 0
+                                               ? session.turnCount() - 1
+                                               : 0);
+    } else {
+      // The run is complete (or the limit was already reached): the
+      // verdicts refresh with it — Evaluate now stays for mid-run honesty.
+      state.scenarioVerdicts = session.evaluateScenario();
+      state.hasScenarioVerdicts = true;
+      state.scenarioVerdictsAtTurn = session.turnCount();
+      state.statusMessage = "scenario run to turn limit " +
+                            std::to_string(doc->turnLimit) + " (" +
+                            std::to_string(session.turnCount()) +
+                            " turn(s) run)";
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Evaluate now")) {
+    // The honest read at any point: a not-yet-decided objective reads as
+    // its expectation not held, with the evaluator's own detail saying so.
+    state.scenarioVerdicts = session.evaluateScenario();
+    state.hasScenarioVerdicts = true;
+    state.scenarioVerdictsAtTurn = session.turnCount();
+    state.statusMessage =
+        "scenario evaluated at turn " + std::to_string(session.turnCount());
+  }
+  if (!canAct) {
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("(buffer edited - Apply & compile first)");
+  }
+
+  // --- Assertions (live verdicts) ---------------------------------------------
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Assertions (live verdicts)",
+                        ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!state.hasScenarioVerdicts) {
+      ImGui::TextDisabled("(not evaluated yet - Run to turn limit, or Evaluate\n"
+                          "now for mid-run honesty: a not-yet-decided objective\n"
+                          "reads as its expectation not held, with the detail\n"
+                          "saying so)");
+    } else if (state.scenarioVerdicts.empty()) {
+      ImGui::TextDisabled("(no assertions)"); // Defense-in-depth: the loader
+                                              // refuses empty assertion lists.
+    } else {
+      ImGui::TextDisabled("evaluated at turn %d%s",
+                          state.scenarioVerdictsAtTurn,
+                          state.scenarioVerdictsAtTurn != session.turnCount()
+                              ? "   ·   turns have run since - Evaluate now "
+                                "refreshes"
+                              : "");
+      for (const scenario::AssertionResult &verdict : state.scenarioVerdicts) {
+        // The evaluator's contract strings rendered verbatim (the detail
+        // is pinned by tests — a refactor may not reword them).
+        const ImVec4 color = verdict.passed
+                                 ? ImVec4(0.5f, 0.9f, 0.5f, 1.0f)
+                                 : ImVec4(1.0f, 0.4f, 0.35f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::TextWrapped("%s / %s   ·   expect %s   ·   %s   ·   %s",
+                           verdict.instance.c_str(), verdict.objective.c_str(),
+                           scenarioOutcomeName(verdict.expect),
+                           verdict.passed ? "PASS" : "FAIL",
+                           verdict.detail.c_str());
+        ImGui::PopStyleColor();
+      }
+    }
+    ImGui::TreePop();
+  }
+
+  // --- Cast & instances (the document as authored) ------------------------------
+  // The scenario's own readout: what the format carries, rendered from the
+  // held document — the placements' live state (and their keep-and-flag
+  // errors) live in the Agents panel.
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Cast (characters)", 0)) {
+    for (const scenario::CharacterType &character : doc->characters) {
+      ImGui::BulletText(
+          "%s   ·   bravery %d · intelligence %d · awareness %d · strength %d"
+          " · agility %d · stealth %d · leadership %d",
+          character.name.c_str(), character.attributes.bravery,
+          character.attributes.intelligence, character.attributes.awareness,
+          character.attributes.strength, character.attributes.agility,
+          character.attributes.stealth, character.attributes.leadership);
+    }
+    ImGui::TreePop();
+  }
+  if (ImGui::TreeNodeEx("Instances", 0)) {
+    for (const scenario::Instance &instance : doc->instances) {
+      ImGui::BulletText(
+          "%s [%s] in %s at (%.1f, %.1f)   ·   fear %d · health %d · fatigue %d",
+          instance.name.c_str(), instance.character.c_str(),
+          instance.room.c_str(), instance.x, instance.y,
+          instance.state.fear, instance.state.health, instance.state.fatigue);
+      for (const scenario::Objective &objective : instance.objectives) {
+        // The target in the format's own vocabulary, ASCII only.
+        std::string target;
+        switch (objective.target.kind) {
+        case scenario::TargetKind::kRoom:
+          target = "room " + objective.target.room;
+          break;
+        case scenario::TargetKind::kPoint:
+          target = "point (" + std::to_string(objective.target.x) + ", " +
+                   std::to_string(objective.target.y) + ")";
+          break;
+        case scenario::TargetKind::kInstance:
+          target = "follows " + objective.target.instance;
+          break;
+        case scenario::TargetKind::kNone:
+          target = "no target";
+          break;
+        }
+        ImGui::TextDisabled("    \"%s\": %s -> %s", objective.label.c_str(),
+                            scenarioObjectiveKindName(objective.type),
+                            target.c_str());
+      }
+    }
+    ImGui::TreePop();
   }
 }
 
@@ -4569,6 +4817,10 @@ int runApp(const std::string &loadPath, const std::string &scenarioPath) {
         // State panel (SIM-078): the selected agent's live M3 state — a
         // tab with the simulation views too (it reads what they produce).
         ImGui::DockBuilderDockWindow(kWindowState, perceptionId);
+        // Scenario panel (SIM-090): the loaded scenario's run and verdict
+        // surface — a tab with the simulation views too (it drives the
+        // turns they show and renders the verdicts they earn).
+        ImGui::DockBuilderDockWindow(kWindowScenario, perceptionId);
         // Characters panel (SIM-074): authored character definitions — a
         // tab with the simulation views too (it is what Place agent places
         // from, and it is authored session state like the placements).
@@ -4637,6 +4889,15 @@ int runApp(const std::string &loadPath, const std::string &scenarioPath) {
     // Perception / Decision).
     ImGui::Begin(kWindowTurn);
     drawTurnPanel(state);
+    ImGui::End();
+
+    // Scenario panel (SIM-090): the loaded scenario's run and verdict
+    // surface — a tab with the simulation views. Not gated on the turn walk:
+    // the run control steps the turns itself (the Turn panel stays the
+    // manual, phase-by-phase view), and the reads fail safe without a
+    // scenario (the panel says so).
+    ImGui::Begin(kWindowScenario);
+    drawScenarioPanel(state);
     ImGui::End();
 
     // State panel (SIM-078): the selected agent's live M3 state - a tab with

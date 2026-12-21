@@ -281,6 +281,26 @@ struct AppState {
   bool hasProbeCommit = false;
   SelectionCommitResult probeCommit = SelectionCommitResult::kFailed;
 
+  // --- Scenario run (SIM-090) ----------------------------------------------
+  /// The cached verdicts of the last \c SimSession::evaluateScenario.
+  ///
+  /// Compile-bound, like the decision view's snapshots: the verdicts
+  /// describe the evidence the run collected against the world the last
+  /// compile built, so they drop at the next Apply & compile / load / New
+  /// (\c resetScenarioVerdicts). The Scenario panel renders these — it
+  /// never re-derives a verdict (the lifted evaluator's rule, SIM-088).
+  /// \c hasScenarioVerdicts distinguishes "not evaluated yet" (the
+  /// panel's ready state) from "evaluated, list empty" (the loader refuses
+  /// empty assertion lists, so the empty-with-flag state is
+  /// defense-in-depth).
+  bool hasScenarioVerdicts = false;
+  std::vector<scenario::AssertionResult> scenarioVerdicts;
+  /// The session turn count when the verdicts were evaluated (SIM-090):
+  /// the panel says so, and flags the cache when turns have run since —
+  /// the snapshot's honesty without hiding the verdicts. -1 when never
+  /// evaluated.
+  int scenarioVerdictsAtTurn = -1;
+
   // --- Turn view (phase-by-phase turn stepping) ----------------------------
   // The Turn panel walks the session's scheduler turn one phase — or, inside
   // phase 4, one system — at a time. The walk itself lives in the session

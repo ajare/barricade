@@ -64,10 +64,29 @@
 /// room that fails to rebuild keeps-and-flags its placements rather than
 /// dropping them silently (the editor's philosophy over the runner's
 /// fail-loud: in the editor a partial world is inspectable). The document
-/// (assertions, seed, turn limit) is held for the evaluator (SIM-090), and
-/// the world builds with the scenario's seed — recorded fidelity (SIM-038
-/// §8.2: today's runs are seed-independent). No \c barricade_core change:
-/// the editor consumes the lifted format (SIM-088) as a pure client.
+/// (assertions, seed, turn limit) is held for the run and verdicts
+/// (SIM-090), and the world builds with the scenario's seed — recorded
+/// fidelity (SIM-038 §8.2: today's runs are seed-independent). No \c
+/// barricade_core change: the editor consumes the lifted format (SIM-088)
+/// as a pure client.
+///
+/// \par Scenario run and verdicts (SIM-090)
+/// A loaded scenario is runnable: \c runScenarioToLimit steps the session's
+/// turns to the scenario's limit (the \c stepTurn path — \c runUntilPhase(5)
+/// — whose \c Status the step-failure report needs), and \c evaluateScenario
+/// answers every assertion's verdict through the **lifted evaluator**
+/// (SIM-088): the panel renders those verdicts, it never re-derives them.
+/// The evidence the evaluator reads is collected while the turns run, not
+/// reconstructed at the end: \c ObjectiveCompleted / \c PlanFailed ride the
+/// turn log (the collector subscribes both) and are harvested per completed
+/// turn into run-lived accumulators, and the shared \c PrimaryTracker
+/// samples the committed set after every turn — the runner's loop body
+/// mirrored. The instance bindings the evaluator resolves assertions
+/// against are built from the current placements at observe/evaluate time
+/// (first-match on the instance name — the house resolution rule; a flagged
+/// or removed placement reads "objective not found", the evaluator's own
+/// honest answer). Every piece is compile-bound: a recompile is a fresh run,
+/// so the accumulators and the tracker reset with the world.
 ///
 /// \par M3 state reads (SIM-077)
 /// The M3 dynamics — fear recovery and spread, condition changes,
@@ -112,6 +131,7 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/scenario/scenario_document.hpp"
+#include "barricade/scenario/scenario_evaluator.hpp"
 #include "barricade/scenario/scenario_loader.hpp"
 
 #include "barricade/world/action_executor.hpp"
@@ -231,6 +251,15 @@ struct AgentPlacement {
   /// point coordinates); the target mapping (room name → room id, instance
   /// name → character) resolves at re-apply. Empty for manual placements.
   std::vector<scenario::Objective> objectives;
+
+  /// The issued ids of \c objectives, index-parallel (SIM-090): every slot
+  /// holds the id the manager handed out for that objective, or the invalid
+  /// token where the issuance was refused (SIM-089's flag paths) — the
+  /// bindings the evaluator resolves assertions against read this, so a
+  /// refused objective reads "objective not found" rather than binding a
+  /// dead id. An apply-time record, not an authored spec: pass 1 resets it
+  /// and pass 2 fills it at every re-apply (the live half's discipline).
+  std::vector<ObjectiveId> objectiveIds;
 
   CharacterId character = invalidId<CharacterId>(); ///< Live entity, current world.
   bool spawned = false;     ///< True iff the spec spawned into the current world.
@@ -362,8 +391,10 @@ class ObservationCollector {
 /// \c MovementCompleted, \c MovementInterrupted, \c CharacterEnteredRoom,
 /// the objective lifecycle family (\c ObjectiveStarted,
 /// \c ObjectiveSuspended, \c ObjectiveResumed, \c ObjectiveCompleted,
-/// \c ObjectiveAbandoned, \c ObjectiveSelected) and the M3 state family
-/// (\c PsychologyChanged, \c PhysicalConditionChanged,
+/// \c ObjectiveAbandoned, \c ObjectiveSelected), the plan-failure signal
+/// \c PlanFailed (SIM-090: the verdict evidence — a \c planFailed
+/// expectation reads this event, the runner's own evidence) and the M3
+/// state family (\c PsychologyChanged, \c PhysicalConditionChanged,
 /// \c RelationshipChanged) — appending each delivered
 /// payload by value (the \c EventRecorder pattern). The session clears it per
 /// turn and reads it for display; the shell formats the entries with its
@@ -391,9 +422,9 @@ class TurnEventCollector {
   /// delivered \c MovementCompleted, \c MovementInterrupted,
   /// \c CharacterEnteredRoom, objective lifecycle event (\c ObjectiveStarted
   /// / \c Suspended / \c Resumed / \c Completed / \c Abandoned /
-  /// \c Selected) or M3 state event (\c PsychologyChanged /
-  /// \c PhysicalConditionChanged / \c RelationshipChanged) is appended to
-  /// \c entries(). Subscribing
+  /// \c Selected), \c PlanFailed (SIM-090) or M3 state event (\c
+  /// PsychologyChanged / \c PhysicalConditionChanged / \c RelationshipChanged)
+  /// is appended to \c entries(). Subscribing
   /// twice appends twice (the bus does not deduplicate), so the session
   /// subscribes exactly once per world.
   void subscribe(EventBus &bus);
@@ -514,14 +545,60 @@ class SimSession {
   ///
   /// Session state: held from \c loadScenario until the next \c reset /
   /// \c loadScenario — assertions, seed and turn limit included (SIM-090
-  /// evaluates them). The document is held as loaded: \c removeAgent drops
-  /// a placement but does not edit the held document (reconciling the two
-  /// is the evaluator's business, SIM-090). Copy-value reads of the world
-  /// the scenario built go through the usual read surface (\c
+  /// runs and evaluates them). The document is held as loaded: \c
+  /// removeAgent drops a placement but does not edit the held document —
+  /// the run/evaluate surfaces reconcile the two at resolve time (first
+  /// match on the instance name; a dropped placement's instance binds to
+  /// no character, and the evaluator answers "objective not found" for
+  /// its assertions — the honest read, never a crash). Copy-value reads of
+  /// the world the scenario built go through the usual read surface (\c
   /// agentPsychology &c.).
   const scenario::ScenarioDocument *scenario() const noexcept {
     return scenario_.has_value() ? &*scenario_ : nullptr;
   }
+
+  /// \brief Run the loaded scenario to its turn limit (SIM-090).
+  ///
+  /// Steps the session's turns — the \c stepTurn path (\c runUntilPhase(5)
+  /// — until the scenario's \c turnLimit turns have run, sampling the
+  /// shared \c PrimaryTracker after every completed turn (the runner's
+  /// loop body, SIM-088's sampler) and harvesting the turn log's
+  /// \c ObjectiveCompleted / \c PlanFailed into the run-lived accumulators
+  /// the evaluator reads. Manual by design: one press runs the whole run,
+  /// the established no-auto-play rule — stepping stays available turn by
+  /// turn (\c stepTurn / the Turn panel), and \c evaluateScenario answers
+  /// honestly at any point.
+  ///
+  /// Turns already run count against the limit (the limit is the scenario's
+  /// run length, not an increment). An open walk — a turn started through
+  /// the Turn panel and not yet completed — is finished first even at or
+  /// past the limit: the evidence harvests on turn completion (phase 5's
+  /// resolve), and dropping a final turn's unharvested deliveries while
+  /// answering \c kOk would silently falsify the verdicts. With no open
+  /// walk at or past the limit, this is a no-op answering \c kOk. A step
+  /// that fails stops the run with the step's \c Status — the shell reports
+  /// it the runner's way ("simulation step failed at turn N"); the evidence
+  /// collected up to the failure stands (the runner evaluates what it has).
+  /// Fails safe without a world or a loaded scenario: \c kFailure, nothing
+  /// run, nothing touched.
+  Status runScenarioToLimit();
+
+  /// \brief Evaluate every assertion of the loaded scenario (SIM-090).
+  ///
+  /// The lifted evaluator (SIM-088) fed from the session's own surfaces:
+  /// the instance bindings resolved from the current placements (first
+  /// match on the instance name — the house rule; a refused objective's
+  /// invalid id never binds), the harvested \c ObjectiveCompleted /
+  /// \c PlanFailed accumulators, the tracker's per-turn samples and the
+  /// world's decision diagnostics for the \c noPlan scan. One verdict per
+  /// assertion, in document order — the shell renders these, it never
+  /// re-derives them. Honest at any point: a not-yet-decided objective
+  /// reads as its expectation not held, with the evaluator's own detail
+  /// saying so ("absence reads honestly" applied to pass/fail).
+  ///
+  /// Fails safe without a world or a loaded scenario: an empty verdict
+  /// list, nothing touched.
+  std::vector<scenario::AssertionResult> evaluateScenario();
 
   // --- Placements ---------------------------------------------------------
 
@@ -1231,6 +1308,35 @@ class SimSession {
   /// cleared, so \c stepTurn and the phase-walk run methods agree.
   void ensureTurnStarted();
 
+  /// \brief Harvest a completed turn's verdict evidence (SIM-090).
+  ///
+  /// Called from the walk run methods after every substep: when the
+  /// current turn's walk is complete, the turn log's \c ObjectiveCompleted
+  /// / \c PlanFailed payloads join the run-lived accumulators (the log
+  /// clears per turn; the accumulators live as long as the run — the
+  /// runner's recorder spans the run, this mirrors it turn by turn), and
+  /// the shared \c PrimaryTracker samples every instance's committed set
+  /// against the freshly-built bindings — after the step resolved, the
+  /// runner's loop body. Gated: no world, no scenario, no completed walk —
+  /// a no-op. Idempotent per turn by construction: the next \c
+  /// ensureTurnStarted begins a new walk before any later harvest.
+  void harvestCompletedTurn();
+
+  /// \brief The evaluator's instance bindings, built from the current
+  /// placements (SIM-090).
+  ///
+  /// One \c InstanceBindings per \c ScenarioDocument::instances entry, in
+  /// document order: the instance's character is the first placement whose
+  /// label matches the instance name (the house resolution rule — a
+  /// placement the scenario never mentioned can share an instance's label
+  /// only after the scenario's own was removed, and then the manual
+  /// placement binds honestly), and its objectives map every successfully
+  /// issued objective's label to its issued id (\c objectiveIds; a
+  /// refused issuance never binds — the evaluator answers "objective not
+  /// found"). Built on demand (observe/evaluate): characters and issued ids
+  /// are world facts, and a re-apply re-issues them.
+  std::vector<scenario::InstanceBindings> scenarioBindings() const;
+
   /// \brief Per-step observation sink. Declared \em before \c world_ so it is
   /// destroyed \em after it: the collector always outlives the bus it is
   /// subscribed to (see ObservationCollector::subscribe).
@@ -1265,6 +1371,20 @@ class SimSession {
   /// seed and turn limit ride along for the evaluator (SIM-090). Dropped
   /// by \c reset like the rest of the session state.
   std::optional<scenario::ScenarioDocument> scenario_;
+
+  /// \brief The scenario run evidence (SIM-090), collected while the turns
+  /// run and read by \c evaluateScenario — compile-bound (a recompile is a
+  /// fresh run: the accumulators and the tracker reset with the world, the
+  /// runner's recorder discipline). \c completedEvents_ / \c planFailedEvents_
+  /// are the harvested \c ObjectiveCompleted / \c PlanFailed payloads of
+  /// every completed turn (the runner records both families for the whole
+  /// run; the session harvests turn by turn — the turn log clears, these
+  /// do not). \c tracking_ is the shared \c PrimaryTracker (SIM-088's
+  /// sampler — no client may drift it), sized to the document's instances,
+  /// sampled after every completed turn; \c nullopt without a scenario.
+  std::vector<ObjectiveCompleted> completedEvents_;
+  std::vector<PlanFailed> planFailedEvents_;
+  std::optional<scenario::PrimaryTracker> tracking_;
 
   /// Authored relationship pair specs (SIM-076): session state, in authoring
   /// order — one spec per (from, to, dimension) triple. Placement indices

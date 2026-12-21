@@ -177,6 +177,11 @@ void TurnEventCollector::subscribe(EventBus &bus) {
   subscribeTo<ObjectiveCompleted>(bus);
   subscribeTo<ObjectiveAbandoned>(bus);
   subscribeTo<ObjectiveSelected>(bus);
+  // The plan-failure signal (SIM-090): the verdict evidence — a scenario's
+  // planFailed expectation reads this event (the runner's own evidence,
+  // SIM-038 §5.2), so the turn log carries it too: whatever the editor
+  // does, the log says so (the lifecycle family's rule).
+  subscribeTo<PlanFailed>(bus);
   // The M3 state family (SIM-077): the dynamics the turn now makes visible
   // — fear recovery and group spread (PsychologyChanged), condition deltas
   // (PhysicalConditionChanged) and relationship movement
@@ -277,6 +282,16 @@ void SimSession::apply(const EditBuffer &buffer) {
   // which is replaced below — a live cursor would dangle).
   turnWalkStarted_ = false;
   turnCursor_ = Scheduler::StepCursor{};
+  // The scenario run evidence (SIM-090) is compile-bound: a recompile is a
+  // fresh run (the fresh-run model the placements live by), so the harvested
+  // event accumulators clear and the tracker re-sizes to the document's
+  // instances — the runner's recorder discipline, per world.
+  completedEvents_.clear();
+  planFailedEvents_.clear();
+  tracking_.reset();
+  if (scenario_.has_value()) {
+    tracking_.emplace(scenario_->instances.size());
+  }
 
   // Install the knowledge subscriber (SIM-014) on the fresh bus, before the
   // first resolve: every step's observations then become the observing
@@ -347,7 +362,12 @@ void SimSession::reset() noexcept {
   definitionIds_.clear();
   // The loaded scenario and its seed drop too (SIM-089): New / Load starts
   // from the default seed — the scenario is session state, not a document.
+  // So does its run evidence (SIM-090): the accumulators and the tracker
+  // describe the run the scenario drove, and the run is gone with the world.
   scenario_.reset();
+  completedEvents_.clear();
+  planFailedEvents_.clear();
+  tracking_.reset();
   worldSeed_ = kDefaultSimulationSeed;
   report_ = RebuildReport{};
   observerDef_ = invalidId<AgentDefinitionId>();
@@ -426,6 +446,12 @@ scenario::LoadResult SimSession::loadScenario(const std::string &path) {
   definitions_ = std::move(definitions);
   scenario_ = document;
   worldSeed_ = document.seed;
+  // The run evidence starts here (SIM-090): the shared tracker sizes to
+  // the document's instances (reset() cleared the accumulators and the old
+  // tracker). The world builds at the next apply — apply re-sizes the
+  // tracker for the fresh world (a no-op re-size while the instance count
+  // holds; the evidence is compile-bound either way).
+  tracking_.emplace(document.instances.size());
   for (const scenario::Instance &instance : document.instances) {
     AgentPlacement placement;
     placement.label = instance.name;
@@ -462,6 +488,12 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
     placement.spawned = false;
     placement.error.clear();
     placement.objectiveError.clear();
+    // The issued-id record (SIM-090) resets with the run: every slot starts
+    // invalid, and pass 2 fills the ids it issues (a refused issuance — or
+    // an unspawned placement's skipped pass — reads invalid: the bindings
+    // never bind a dead id).
+    placement.objectiveIds.assign(placement.objectives.size(),
+                                  invalidId<ObjectiveId>());
 
     if (world_ == nullptr) {
       placement.error = "no world";
@@ -546,7 +578,8 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
         !placement.character.valid() || world_ == nullptr) {
       continue;
     }
-    for (const scenario::Objective &objective : placement.objectives) {
+    for (std::size_t o = 0; o < placement.objectives.size(); ++o) {
+      const scenario::Objective &objective = placement.objectives[o];
       ObjectiveTarget target;
       switch (objective.target.kind) {
       case scenario::TargetKind::kRoom: {
@@ -600,6 +633,13 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
         flagObjectiveError(
             placement, "objective \"" + objective.label +
                            "\": insertion failed");
+      } else {
+        // The issued id (SIM-090): the index-parallel slot pass 1 reset —
+        // the bindings the evaluator resolves assertions against read it,
+        // and the failure branch leaves the invalid token, so a refused
+        // objective never binds (the runner binds exactly its inserted
+        // objectives; this mirrors that).
+        placement.objectiveIds[o] = objectiveId;
       }
     }
   }
@@ -629,6 +669,117 @@ void SimSession::reapplyRelationships() {
     applyRelationship(*world_, from.character, to.character, spec.dimension,
                       spec.value);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario run and verdicts (SIM-090)
+// ---------------------------------------------------------------------------
+
+std::vector<scenario::InstanceBindings> SimSession::scenarioBindings() const {
+  std::vector<scenario::InstanceBindings> bindings;
+  if (!scenario_.has_value()) {
+    return bindings;
+  }
+  bindings.resize(scenario_->instances.size());
+  for (std::size_t i = 0; i < scenario_->instances.size(); ++i) {
+    const scenario::Instance &instance = scenario_->instances[i];
+    // The instance binds to the first placement carrying its name (the
+    // house resolution rule — the same first-match the evaluator applies
+    // to instance names): a scenario placement is created in instance
+    // order, so the scenario's own placement wins while it stands; a
+    // removed one leaves a same-label manual placement (added later) to
+    // bind honestly — its empty objective record answers "objective not
+    // found" for every assertion naming the instance.
+    for (std::size_t p = 0; p < placements_.size(); ++p) {
+      if (placements_[p].label != instance.name) {
+        continue;
+      }
+      bindings[i].character = placementCharacter(placements_, p);
+      for (std::size_t o = 0;
+           o < placements_[p].objectives.size() &&
+           o < placements_[p].objectiveIds.size();
+           ++o) {
+        // Only issued objectives bind (the runner binds exactly its
+        // inserted ones): a refused issuance keeps the invalid token and
+        // reads "objective not found" — the evaluator's own honest answer.
+        if (placements_[p].objectiveIds[o].valid()) {
+          bindings[i].objectives[placements_[p].objectives[o].label] =
+              placements_[p].objectiveIds[o];
+        }
+      }
+      break; // First match wins.
+    }
+  }
+  return bindings;
+}
+
+void SimSession::harvestCompletedTurn() {
+  if (world_ == nullptr || !scenario_.has_value() || !turnWalkStarted_ ||
+      !turnCursor_.done()) {
+    return;
+  }
+  // The two event families the evaluator reads (SIM-090): the turn log
+  // clears per turn, the accumulators live as long as the run — the
+  // runner's recorder spans the run, this mirrors it turn by turn. The
+  // payloads are copied by value (the Entry's own discipline).
+  for (const TurnEventCollector::Entry &entry : turnLog_.entries()) {
+    if (const ObjectiveCompleted *event =
+            std::get_if<ObjectiveCompleted>(&entry.event)) {
+      completedEvents_.push_back(*event);
+    } else if (const PlanFailed *event =
+                   std::get_if<PlanFailed>(&entry.event)) {
+      planFailedEvents_.push_back(*event);
+    }
+  }
+  // The committed-set sampling (SIM-088's shared tracker — no client may
+  // drift it): after the step resolved, the runner's loop body. The
+  // bindings are world facts, rebuilt on demand (characters and issued ids
+  // are stable within a world; a re-apply re-issues both).
+  if (tracking_.has_value()) {
+    tracking_->observe(*world_, scenarioBindings());
+  }
+}
+
+Status SimSession::runScenarioToLimit() {
+  if (world_ == nullptr || !scenario_.has_value()) {
+    return Status::kFailure; // Fail-safe: nothing run, nothing touched.
+  }
+  // Turns already run count against the limit (the limit is the scenario's
+  // run length, not an increment). The stepTurn path — runUntilPhase(5) —
+  // whose Status the step-failure report needs (stepTurn itself answers
+  // void); a failed step stops the run and the evidence collected up to it
+  // stands (the runner evaluates what it has).
+  //
+  // The open walk joins the condition: turnCount_ counts turns STARTED,
+  // but the evidence harvests on turn COMPLETION (phase 5's resolve
+  // delivers the turn's events — harvestCompletedTurn's gate). A turn
+  // walked partway through the Turn panel (phase 4 run, phase 5 pending)
+  // with the limit already reached would otherwise no-op past its
+  // unharvested final-turn evidence while answering kOk — silently
+  // falsifying the verdicts. Finishing the open walk first is the honest
+  // read: each runUntilPhase(5) completes the in-progress turn (no new
+  // turn starts while a walk is active) before the limit check binds.
+  while (turnCount_ < scenario_->turnLimit || walkActive()) {
+    const Status status = runUntilPhase(5);
+    if (status != Status::kOk) {
+      return status;
+    }
+  }
+  return Status::kOk;
+}
+
+std::vector<scenario::AssertionResult> SimSession::evaluateScenario() {
+  std::vector<scenario::AssertionResult> verdicts;
+  if (world_ == nullptr || !scenario_.has_value()) {
+    return verdicts; // Fail-safe: an empty list, nothing touched.
+  }
+  // Belt-and-braces: tracking_ is always built alongside scenario_ (the
+  // load and every apply size it); a size-0 tracker bounds-checks to
+  // "never seen" — the honest answer for a run nothing sampled.
+  const scenario::PrimaryTracker none(0);
+  return scenario::evaluateVerdicts(*world_, *scenario_, scenarioBindings(),
+                                    completedEvents_, planFailedEvents_,
+                                    tracking_.has_value() ? *tracking_ : none);
 }
 
 Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
@@ -668,8 +819,9 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
   // scenario objectives — the fields scenario loading fills (SIM-089).
   placements_.push_back(AgentPlacement{
       std::move(label), bufferRoom, std::string(), position, definition,
-      AgentStateSeed{}, std::vector<scenario::Objective>{}, character, true,
-      std::string(), std::string()});
+      AgentStateSeed{}, std::vector<scenario::Objective>{},
+      std::vector<ObjectiveId>{}, character, true, std::string(),
+      std::string()});
   // Apply the seed at initial spawn too (SIM-075): a no-op today — the
   // default seed equals the fresh-spawn component values (calm/healthy),
   // so every delta is zero and nothing publishes — but it keeps the
@@ -1286,7 +1438,17 @@ Status SimSession::runNextSubstep() {
   // walk or begins a new turn), and StepCursor::runNext guards a spent one,
   // so the walk only ever moves forward — it never rewinds.
   ensureTurnStarted();
-  return turnCursor_.runNext(*world_);
+  const Status status = turnCursor_.runNext(*world_);
+  // The completed turn's verdict evidence (SIM-090): the substep that
+  // closed the walk (phase 5's resolve) delivered this turn's events —
+  // harvest them before the next turn's start clears the log. Gated on the
+  // step's own success: a failed step is never sampled (the runner's loop
+  // body — observe follows a successful step only), and the guard skips
+  // every substep that leaves the walk active.
+  if (status == Status::kOk) {
+    harvestCompletedTurn();
+  }
+  return status;
 }
 
 Status SimSession::runUntilPhase(int phase) {
@@ -1304,9 +1466,16 @@ Status SimSession::runUntilPhase(int phase) {
     }
     const Status status = turnCursor_.runNext(*world_);
     if (status != Status::kOk) {
-      return status; // a phase-2 failure spends the walk.
+      // A phase-2 failure spends the walk. No harvest: the failed turn is
+      // never sampled (the runner's loop body), and phase 2 precedes any
+      // event delivery — its log holds nothing the verdicts read.
+      return status;
     }
   }
+  // The completed turn's verdict evidence (SIM-090) — the walk's close
+  // delivered this turn's events; the guard skips the early-break exits
+  // (target reached before the walk completed).
+  harvestCompletedTurn();
   return Status::kOk;
 }
 

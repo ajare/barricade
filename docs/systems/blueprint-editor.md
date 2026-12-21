@@ -837,6 +837,48 @@ The load itself is fail-closed and atomic: a malformed scenario leaves buffer
 and session untouched, the errors joining the status bar. Assertions and the
 turn limit ride as session state for the evaluator (SIM-090).
 
+### Scenario run and verdicts (SIM-090)
+
+The **Scenario** panel (tabbed with the simulation views) is the payoff
+surface for a loaded scenario: the document as authored (name, notes, seed,
+turn limit, cast, instances, assertions) and the run control. **Run to turn
+limit** steps the session's turns — the `stepTurn` path — to the scenario's
+limit: the manual run the established no-auto-play rule allows (stepping stays
+available turn by turn in the Turn panel). An open walk — a turn started
+through the Turn panel and not yet completed — is finished first even at or
+past the limit: the evidence harvests on turn *completion* (phase 5's
+resolve), and dropping a final turn's unharvested deliveries while answering
+success would silently falsify the verdicts. **Evaluate now** answers at any
+point, honestly: the lifted evaluator ([scenarios.md](scenarios.md)) fed from
+the session's own evidence — the instance bindings resolved from the current
+placements (first match on the instance name; a refused objective's invalid id
+never binds), the `ObjectiveCompleted` / `PlanFailed` payloads harvested from
+each completed turn (`TurnEventCollector` subscribes `PlanFailed` — the
+verdict evidence), and the shared `PrimaryTracker` (SIM-088's sampler) sampled
+after every completed turn: the runner's loop body, turn by turn. The run
+evidence is compile-bound like the decision view's snapshots — a recompile is
+a fresh run, and its verdicts are earned by running it. The panel renders
+verdicts; it never re-derives them: pass/fail with the evaluator's own detail
+strings verbatim (a reword is a behaviour change, pinned by tests), and a
+not-yet-decided objective reads as its expectation not held, with the detail
+saying so (mid-run honesty). A step failure reports to the status bar the
+runner's way (`simulation step failed at turn N`, 0-based); the evidence
+collected up to the failure stands. Without a world or a loaded scenario both
+surfaces fail safe (the failure Status / the empty verdict list).
+
+The tests pin the acceptance criterion: the three shipped scenarios run to
+their limits in the session produce **bit-identical verdicts to the CLI
+runner** (`tests/test_sim_session.cpp` links the runner's run loop for the
+parity cases — two world owners, one evaluator). The `rejected` verdict is
+pinned against a manufactured state (the test completes the given objective
+before the first step, then runs one turn): the M2 engine cannot produce that
+state end-to-end — a given objective inserts into the primary slot at
+issuance, and no generated candidate beats it (the scoring terms give every
+player primary priority 1.0 against the follow rule's 0.5, and the commitment
+bias widens the gap past the switch margin) — so the format's promise and the
+engine's reach diverge today; the evaluator's rule is correct, the state is
+simply unreachable, and the finding is reported rather than fixed.
+
 ## Usage
 
 ```
@@ -853,7 +895,7 @@ error, not a silent fallthrough.
 
 ### Panels
 
-One window, ten dockable panels (drag/float freely; the layout is applied
+One window, eleven dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
 **Viewport** (DrawList rendering), **Inspector** (selection + errors),
 **Paths** (the path tool: endpoint pickers + waypoint readout; the route
@@ -863,6 +905,9 @@ knowledge), **Decision** (wants + the decision probe + planner + action
 vocabulary; tabbed with Perception; hidden until the turn walk reaches the
 Objectives system), **Turn** (the scheduler's turn
 lifecycle, phase by phase; tabbed with Perception and Decision),
+**Scenario** (the loaded scenario's run and verdicts — the manual
+run-to-limit and evaluate-now, the live verdicts with the evaluator's own
+details, the cast and instances readout; tabbed with the simulation views),
 **State** (the selected agent's live M3 state — psychology, condition,
 relationships, authored properties; tabbed with the simulation views;
 inspection only, never gated),

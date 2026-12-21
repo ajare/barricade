@@ -6,7 +6,9 @@ rules live in the core (SIM-088: `include/barricade/scenario/`, `src/scenario/`)
 — the scenario format is a client-facing contract, so every client consumes one
 site. Two clients consume it: the headless runner `barricade_scenario`
 (`tools/scenario_runner/`) and the blueprint editor (SIM-089:
-`SimSession::loadScenario` — File > Open Scenario, or `--scenario FILE.json`).
+`SimSession::loadScenario` — File > Open Scenario, or `--scenario FILE.json`;
+SIM-090: the session runs the scenario to its turn limit and answers the
+assertions through this site's evaluator).
 Both are gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**), so the default
 build is unaffected — but the format itself, and its loader and verdict tests,
 are always built (see [Code layout](#code-layout)).
@@ -196,11 +198,14 @@ any future client all consume one site:
 | Loader | `include/barricade/scenario/scenario_loader.hpp`, `src/scenario/scenario_loader.cpp` | The one door into the format: JSON text → validated document, fail-closed, blueprint-path resolution. The only JSON consumer, which is why `nlohmann_json` is a PUBLIC dependency of `barricade_core`. |
 | Evaluator | `include/barricade/scenario/scenario_evaluator.hpp`, `src/scenario/scenario_evaluator.cpp` | The four verdict rules and the per-turn primary tracking (`PrimaryTracker`), in one site. Pure with respect to the world-build: it consumes evidence a client collected while running (bindings, events, tracking) plus the world only for the `noPlan` scan. Verdict detail strings are pinned by tests — they are the runner's verdict output, so a reword is a behaviour change. |
 | Runner | `tools/scenario_runner/` | The CLI + the world-build recipe + the run loop. Deliberately per-consumer: the runner builds through `SimHarness`, the editor through `SimSession` — two world owners, so the build is not shared (lifting it would drag test support into the core). Gated behind `BARRICADE_BUILD_TOOLS` like the editor. |
-| Editor | `tools/blueprint_editor/` | The scenario client (SIM-089): `SimSession::loadScenario` reflects the cast into the session — definitions, seeded placements, scenario objectives — the world builds with the scenario's seed, and recompiles re-apply the whole cast. Room mapping is keep-and-flag (the editor's philosophy over the runner's fail-loud). |
+| Editor | `tools/blueprint_editor/` | The scenario client (SIM-089 loads, SIM-090 runs and verdicts): `SimSession::loadScenario` reflects the cast into the session — definitions, seeded placements, scenario objectives — the world builds with the scenario's seed, and recompiles re-apply the whole cast. Room mapping is keep-and-flag (the editor's philosophy over the runner's fail-loud). `runScenarioToLimit` steps the session's turns to the scenario's limit (the runner's loop body, turn by turn: the tracker samples after every completed turn, the turn log's `ObjectiveCompleted` / `PlanFailed` join the run accumulators), and `evaluateScenario` feeds this site's evaluator from the session's evidence — the shipped scenarios' session verdicts are bit-identical to the runner's (pinned in `tests/test_sim_session.cpp`, which links the runner's run loop). |
 
 Tests: `tests/test_scenario_format.cpp` is the format's drift guard and runs in
 the ungated default build (the format is core, so no tools need be enabled) —
 the shipped files' parse is pinned file by file, every fail-closed branch is
 pinned by name, and the evaluator's verdicts and detail strings are pinned
 branch by branch. The end-to-end parity guard remains the `scenario_*` CTest
-registrations, which run the runner binary over `tests/scenarios/`.
+registrations, which run the runner binary over `tests/scenarios/`; the
+editor's parity against the same ground is pinned in the `[editor]` suite
+(`tests/test_sim_session.cpp` links the runner's run loop — the two world
+owners must answer identically).
