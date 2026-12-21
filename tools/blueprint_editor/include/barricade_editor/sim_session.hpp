@@ -49,6 +49,26 @@
 /// path only. Placement indices re-index exactly like the placements
 /// themselves; pairs touching a removed placement drop.
 ///
+/// \par Scenario loading (SIM-089)
+/// The session can hold a scenario — its cast, starting state, objectives
+/// and assertions — so the differentiation setups that only exist as
+/// headless CTest runs become inspectable and steppable in the editor.
+/// \c loadScenario reflects a parsed scenario into the session's own state
+/// surfaces: each \c characters[] entry becomes an authored definition
+/// (SIM-074), each \c instances[] entry a placement with seeded state
+/// (SIM-075) and scenario objectives re-issued at every re-apply (the
+/// fresh-run model — the scenario becomes the document's authoring state,
+/// not a one-shot world). The format's D7 split (characters are types,
+/// instances are placements) maps 1:1 onto the definition/placement split.
+/// Room names re-resolve against the current buffer at every apply — a
+/// room that fails to rebuild keeps-and-flags its placements rather than
+/// dropping them silently (the editor's philosophy over the runner's
+/// fail-loud: in the editor a partial world is inspectable). The document
+/// (assertions, seed, turn limit) is held for the evaluator (SIM-090), and
+/// the world builds with the scenario's seed — recorded fidelity (SIM-038
+/// §8.2: today's runs are seed-independent). No \c barricade_core change:
+/// the editor consumes the lifted format (SIM-088) as a pure client.
+///
 /// \par M3 state reads (SIM-077)
 /// The M3 dynamics — fear recovery and spread, condition changes,
 /// relationship movement — run in the turn but were invisible: nothing read
@@ -91,6 +111,8 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/status.hpp"
 #include "barricade/core/vec2.hpp"
+#include "barricade/scenario/scenario_document.hpp"
+#include "barricade/scenario/scenario_loader.hpp"
 
 #include "barricade/world/action_executor.hpp"
 #include "barricade/world/character.hpp"
@@ -117,6 +139,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -174,14 +197,21 @@ struct RelationshipSpec {
 
 /// \brief One transient agent placement (session state, not document state).
 ///
-/// The durable half is the spec — \c label, \c bufferRoom, \c position,
-/// \c definition — which survives recompiles by being re-spawned (see \c
-/// SimSession). The live half — \c character — is the entity token in the
-/// **current** world; it is reset on every re-apply (a fresh world mints
-/// fresh tokens).
+/// The durable half is the spec — \c label, \c bufferRoom, \c roomName,
+/// \c position, \c definition, \c objectives — which survives recompiles by
+/// being re-spawned (see \c SimSession). The live half — \c character — is
+/// the entity token in the **current** world; it is reset on every
+/// re-apply (a fresh world mints fresh tokens).
 struct AgentPlacement {
   std::string label;          ///< Diagnostic label shown in the UI.
   std::size_t bufferRoom = 0; ///< Buffer room index (mapped via report.roomIds).
+
+  /// The scenario room name (SIM-089): non-empty for scenario placements,
+  /// re-resolved against the current buffer's room names at every apply —
+  /// a name that no longer resolves keeps the placement flagged, never
+  /// dropped. Empty for manual placements: \c bufferRoom is authoritative.
+  std::string roomName;
+
   Vec2 position;              ///< World-space spawn position (strict interior).
 
   /// The authored definition the spec spawns from: an index into \c
@@ -195,9 +225,23 @@ struct AgentPlacement {
   /// SimSession::seedState).
   AgentStateSeed seed;
 
+  /// The scenario objectives (SIM-089): re-issued after every spawn, in
+  /// authored order, through the player source — the runner's issuance
+  /// pattern. Held in the format's authored form (room/instance names,
+  /// point coordinates); the target mapping (room name → room id, instance
+  /// name → character) resolves at re-apply. Empty for manual placements.
+  std::vector<scenario::Objective> objectives;
+
   CharacterId character = invalidId<CharacterId>(); ///< Live entity, current world.
   bool spawned = false;     ///< True iff the spec spawned into the current world.
   std::string error;        ///< Why a re-spawn failed; empty when \c spawned.
+
+  /// The first scenario objective that failed to insert after the spawn
+  /// (SIM-089): empty when every objective inserted or the placement holds
+  /// none. The placement stays spawned — a failed objective is flagged
+  /// here, never dropped silently (the keep-and-flag rule's objective
+  /// mirror). First failure wins; the remaining objectives still attempt.
+  std::string objectiveError;
 };
 
 /// \brief One authored character definition (session state, not document
@@ -417,8 +461,8 @@ class SimSession {
   /// every agent is back at its spec position, idle.
   void apply(const EditBuffer &buffer);
 
-  /// \brief Discard the world, the placements and the authored definitions
-  /// (New / Load).
+  /// \brief Discard the world, the placements, the authored definitions
+  /// and the loaded scenario (New / Load).
   void reset() noexcept;
 
   /// \brief The session's world, or \c nullptr when not compiled.
@@ -433,6 +477,51 @@ class SimSession {
 
   /// \brief The shared observer definition added to each fresh world.
   AgentDefinitionId observerDefinition() const noexcept { return observerDef_; }
+
+  // --- Scenario loading (SIM-089) ---------------------------------------------
+
+  /// \brief Load a scenario file into the session: parse, validate, reflect.
+  ///
+  /// Over the core's lifted loader (SIM-088) — the one door into the
+  /// format. **Fail-closed and atomic**: on any failure the session is
+  /// untouched, and the errors are the loader's list plus the cast
+  /// validation's (the runner's error-list posture — the shell surfaces
+  /// them to the status bar). On success:
+  ///
+  /// - the session state resets — the previous world and cast drop (a
+  ///   scenario replaces the session's cast the way New would),
+  /// - each \c characters[] entry becomes an authored definition
+  ///   (validate-once, SIM-074's posture — the loader's range checks make
+  ///   a rejection unreachable, the check is made explicit anyway),
+  /// - each \c instances[] entry becomes a placement: label = instance
+  ///   name, room by name (re-resolved against the buffer at every apply),
+  ///   seeded state (SIM-075's surface), scenario objectives,
+  /// - the document (assertions, seed, turn limit) is held for the
+  ///   evaluator (SIM-090), and the world's master seed becomes the
+  ///   scenario's — recorded fidelity (SIM-038 §8.2), no core change.
+  ///
+  /// The world builds at the next \c apply — with the whole cast re-applied
+  /// from these specs (the fresh-run model: recompiles re-apply the
+  /// scenario, it is the document's authoring state, not a one-shot world).
+  ///
+  /// \return the loader's result: \c errors empty iff the cast was
+  ///   reflected. On success the document rides along, so a caller may
+  ///   gate on the parse (e.g. load the referenced blueprint first) and
+  ///   still hand the very same document to \c apply without re-reading.
+  scenario::LoadResult loadScenario(const std::string &path);
+
+  /// \brief The loaded scenario, or \c nullptr when none is loaded.
+  ///
+  /// Session state: held from \c loadScenario until the next \c reset /
+  /// \c loadScenario — assertions, seed and turn limit included (SIM-090
+  /// evaluates them). The document is held as loaded: \c removeAgent drops
+  /// a placement but does not edit the held document (reconciling the two
+  /// is the evaluator's business, SIM-090). Copy-value reads of the world
+  /// the scenario built go through the usual read surface (\c
+  /// agentPsychology &c.).
+  const scenario::ScenarioDocument *scenario() const noexcept {
+    return scenario_.has_value() ? &*scenario_ : nullptr;
+  }
 
   // --- Placements ---------------------------------------------------------
 
@@ -1094,8 +1183,19 @@ class SimSession {
   void clearDiagnostics(std::size_t placementIndex);
 
  private:
-  /// \brief Re-spawn every placement spec into the current world (after apply).
-  void reapplyPlacements();
+  /// \brief Re-spawn every placement spec into the current world (after
+  /// apply), and re-issue every scenario objective behind it (SIM-089).
+  ///
+  /// Two passes over the specs: spawn + seed first (a follow objective can
+  /// name an instance that is already in the world, whatever the
+  /// declaration order), then the objectives — the runner's §6→§7 ordering.
+  /// Scenario placements (a non-empty \c roomName) re-resolve their room
+  /// against \c buffer's room names first (the first match — the house
+  /// resolution rule; the buffer permits duplicate names, the runner errors
+  /// on them); manual placements keep the index discipline untouched. An
+  /// objective whose target cannot resolve is flagged on the placement
+  /// (\c objectiveError — first failure wins), the rest still attempt.
+  void reapplyPlacements(const EditBuffer &buffer);
 
   /// \brief Re-apply every relationship spec into the current world — after
   /// \c reapplyPlacements, so both endpoints resolve to the fresh tokens
@@ -1154,6 +1254,17 @@ class SimSession {
 
   RebuildReport report_;              ///< Last rebuild (room id mapping).
   std::vector<AgentPlacement> placements_; ///< Transient specs.
+
+  /// \brief The world's master seed (SIM-089): the loaded scenario's seed
+  /// while one is held, \c kDefaultSimulationSeed otherwise. Recorded
+  /// fidelity (SIM-038 §8.2 — today's runs are seed-independent; it matters
+  /// the moment randomness lands); every apply builds the world with it.
+  std::uint64_t worldSeed_ = kDefaultSimulationSeed;
+
+  /// \brief The loaded scenario (SIM-089): session state — assertions,
+  /// seed and turn limit ride along for the evaluator (SIM-090). Dropped
+  /// by \c reset like the rest of the session state.
+  std::optional<scenario::ScenarioDocument> scenario_;
 
   /// Authored relationship pair specs (SIM-076): session state, in authoring
   /// order — one spec per (from, to, dimension) triple. Placement indices

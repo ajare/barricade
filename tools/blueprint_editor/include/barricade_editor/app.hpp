@@ -313,29 +313,37 @@ struct AppState {
   /// Path of the file currently loaded or saved. The native file dialogs
   /// default to its folder (and file name for Save).
   std::string pathInput;
+  /// Path of the last scenario loaded (SIM-089): the scenario dialog
+  /// defaults to its folder. The scenario's blueprint rides in \c pathInput
+  /// (it is the open document).
+  std::string scenarioPathInput;
   std::string statusMessage; ///< Last validation / operation message.
 
-  /// One-shot request for a native file dialog (File > Open / Save). The
-  /// menu raises the flag; the main loop runs the dialog outside the imgui
-  /// frame, because the platform dialog blocks in its own modal loop and
-  /// would strand the imgui window stack mid-frame.
-  enum class FileDialog { kNone, kOpen, kSave };
+  /// One-shot request for a native file dialog (File > Open Blueprint /
+  /// Save Blueprint / Open Scenario). The menu raises the flag; the main
+  /// loop runs the dialog outside the imgui frame, because the platform
+  /// dialog blocks in its own modal loop and would strand the imgui window
+  /// stack mid-frame.
+  enum class FileDialog { kNone, kOpen, kSave, kScenario };
   FileDialog pendingFileDialog = FileDialog::kNone;
 
-  /// Destructive-action confirmation (New; or Load over unsaved work).
-  enum class ConfirmAction { kNone, kNew, kLoad };
+  /// Destructive-action confirmation (New; Load over unsaved work; Open
+  /// Scenario over unsaved work — SIM-089).
+  enum class ConfirmAction { kNone, kNew, kLoad, kLoadScenario };
   ConfirmAction confirmAction = ConfirmAction::kNone;
   bool openConfirmRequest = false; ///< One-shot: open the confirm popup.
   std::string pendingLoadPath;     ///< Load target stashed behind the confirm.
+  std::string pendingScenarioPath; ///< Scenario target stashed behind the confirm.
 };
 
 /// \brief Run the editor GUI (imgui docking + GLFW + OpenGL3).
 ///
 /// Blocks until the window closes; returns the process exit code. If
-/// \c loadPath is non-empty it is loaded at startup; a failed load shows
-/// its errors in the status bar and leaves an empty session open (the
-/// tool must never die on a bad file).
-int runApp(const std::string &loadPath);
+/// \c loadPath or \c scenarioPath is non-empty, it is loaded at startup
+/// (the two are mutually exclusive — a scenario brings its own blueprint);
+/// a failed load shows its errors in the status bar and leaves an empty
+/// session open (the tool must never die on a bad file).
+int runApp(const std::string &loadPath, const std::string &scenarioPath);
 
 // --- Viewport panel (viewport.cpp) ------------------------------------------
 

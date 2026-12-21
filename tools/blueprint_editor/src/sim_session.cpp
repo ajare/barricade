@@ -2,6 +2,7 @@
 
 #include "barricade_editor/sim_session.hpp"
 
+#include "barricade/world/orders.hpp"
 #include "barricade/world/room.hpp"
 
 #include <map>
@@ -73,6 +74,66 @@ Relationship relationshipTowardTarget(const WorldState &world,
   return Relationship::neutral();
 }
 
+// --- Scenario reflection helpers (SIM-089) -----------------------------------
+//
+// The format-side conversions live at each client's edge (the document
+// header's rule: no engine types in the format), so the runner has its own
+// copies (scenario_runner.cpp) and so does the session. The mappings are
+// one-to-one: the loader's executable subset (D2) mirrors the engine's
+// executable vocabulary exactly.
+
+/// \brief Map a scenario objective kind onto the engine's objective type.
+ObjectiveType scenarioEngineType(scenario::ObjectiveKind kind) {
+  switch (kind) {
+  case scenario::ObjectiveKind::kMoveToLocation:
+    return ObjectiveType::kMoveToLocation;
+  case scenario::ObjectiveKind::kFollow:
+    return ObjectiveType::kFollow;
+  case scenario::ObjectiveKind::kStay:
+    return ObjectiveType::kStay;
+  case scenario::ObjectiveKind::kInvestigate:
+    return ObjectiveType::kInvestigate;
+  }
+  // The loader never emits one (the closed D2 vocabulary); the belt-and-
+  // braces answer mirrors the runner's helper.
+  return ObjectiveType::kMoveToLocation;
+}
+
+/// \brief Pack a scenario attribute set into the engine's complete-array
+/// form — \c AttributeKind declaration order (the document header's field
+/// order mirrors it exactly).
+std::array<AttributeValue, kAttributeCount>
+scenarioAttributeArray(const scenario::Attributes &attributes) {
+  return {{static_cast<AttributeValue>(attributes.bravery),
+           static_cast<AttributeValue>(attributes.intelligence),
+           static_cast<AttributeValue>(attributes.awareness),
+           static_cast<AttributeValue>(attributes.strength),
+           static_cast<AttributeValue>(attributes.agility),
+           static_cast<AttributeValue>(attributes.stealth),
+           static_cast<AttributeValue>(attributes.leadership)}};
+}
+
+/// \brief Pack a scenario personality into the engine's complete-array
+/// form — \c PersonalityTraitKind order (same mirror as above).
+std::array<PersonalityTendency, kPersonalityTraitCount>
+scenarioPersonalityArray(const scenario::Personality &personality) {
+  return {{static_cast<PersonalityTendency>(personality.riskPreference),
+           static_cast<PersonalityTendency>(personality.sociability),
+           static_cast<PersonalityTendency>(personality.caution),
+           static_cast<PersonalityTendency>(personality.emotionalStability)}};
+}
+
+/// \brief Flag the first objective failure on a placement (SIM-089): first
+/// wins — the note names one objective — and the remaining objectives still
+/// attempt (a partial objective set is inspectable, never dropped
+/// silently).
+void flagObjectiveError(AgentPlacement &placement,
+                        const std::string &message) {
+  if (placement.objectiveError.empty()) {
+    placement.objectiveError = message;
+  }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -137,11 +198,14 @@ void SimSession::apply(const EditBuffer &buffer) {
   report_ = rebuildBlueprint(buffer);
 
   // A fresh world per compile: WorldState is non-movable and Blueprint only
-  // grows, so the session rebuilds rather than mutates. The default seed is
-  // fine — perception, spawn, movement and knowledge consume no
-  // randomness, so runs are deterministic regardless of the seed (the
-  // SIM-016 reproducibility criterion holds editor-side).
-  world_ = std::make_unique<WorldState>();
+  // grows, so the session rebuilds rather than mutates. The master seed is
+  // the session's (SIM-089): the loaded scenario's seed while one is held —
+  // recorded fidelity (SIM-038 §8.2: perception, spawn, movement and
+  // knowledge consume no randomness today, so runs are deterministic
+  // regardless of the seed — the SIM-016 reproducibility criterion holds
+  // editor-side; it matters the moment randomness lands) — and
+  // kDefaultSimulationSeed otherwise.
+  world_ = std::make_unique<WorldState>(worldSeed_);
 
   // Replay the report's blueprint into the world's blueprint. Rooms are
   // replayed in ascending id order, so the world re-issues the same ids
@@ -259,8 +323,10 @@ void SimSession::apply(const EditBuffer &buffer) {
   scheduler_ = std::make_unique<Scheduler>();
   installSimulationSystems(*scheduler_);
 
-  // Re-apply the transient placements against the fresh world.
-  reapplyPlacements();
+  // Re-apply the transient placements against the fresh world — and, for
+  // the scenario placements, re-resolve their rooms and re-issue their
+  // objectives (SIM-089; the buffer carries the room names).
+  reapplyPlacements(buffer);
 
   // Re-apply the authored relationships (SIM-076) — after every placement
   // re-spawns, so both endpoints resolve to this world's fresh tokens.
@@ -279,6 +345,10 @@ void SimSession::reset() noexcept {
   // them — a new session starts from the shared Observer alone.
   definitions_.clear();
   definitionIds_.clear();
+  // The loaded scenario and its seed drop too (SIM-089): New / Load starts
+  // from the default seed — the scenario is session state, not a document.
+  scenario_.reset();
+  worldSeed_ = kDefaultSimulationSeed;
   report_ = RebuildReport{};
   observerDef_ = invalidId<AgentDefinitionId>();
   generation_ = 0;
@@ -290,15 +360,125 @@ void SimSession::reset() noexcept {
   turnLog_.clear();
 }
 
-void SimSession::reapplyPlacements() {
+scenario::LoadResult SimSession::loadScenario(const std::string &path) {
+  // The one door into the format (SIM-088): parse + validate, fail-closed.
+  scenario::LoadResult result = scenario::loadScenarioFile(path);
+  if (!result.ok()) {
+    return result; // Rejected: the session is untouched.
+  }
+  const scenario::ScenarioDocument &document = result.document;
+
+  // Validate the cast and pack the definitions before committing anything
+  // (atomic: a rejection leaves the session exactly as it was). The checks
+  // are the definition surface's own (SIM-074's validate-once posture,
+  // kept in step with addCharacterDefinition); the loader's range checks
+  // (0..100 / -100..+100) make the tryCreate rejections unreachable in
+  // practice — the check is made explicit anyway.
+  std::vector<CharacterDefinitionSpec> definitions;
+  definitions.reserve(document.characters.size());
+  std::map<std::string, std::size_t> definitionIndexByName;
+  for (std::size_t i = 0; i < document.characters.size(); ++i) {
+    const scenario::CharacterType &character = document.characters[i];
+    if (character.name.empty()) {
+      result.errors.push_back("characters[" + std::to_string(i) +
+                              "]: empty character name");
+      continue;
+    }
+    const std::optional<AttributeSet> attributeSet =
+        AttributeSet::tryCreate(scenarioAttributeArray(character.attributes));
+    const std::optional<PersonalityDefinition> personality =
+        PersonalityDefinition::tryCreate(
+            scenarioPersonalityArray(character.personality));
+    if (!attributeSet.has_value() || !personality.has_value()) {
+      result.errors.push_back("character \"" + character.name + "\": invalid " +
+                              (!attributeSet.has_value()
+                                   ? "attribute set"
+                                   : "personality"));
+      continue;
+    }
+    definitions.push_back(CharacterDefinitionSpec{
+        character.name, *attributeSet, *personality, false});
+    // The loader refuses duplicate character names, so the first insert
+    // wins (the house resolution rule).
+    definitionIndexByName.emplace(character.name, i);
+  }
+  // An instance must reference a character type of the same document. The
+  // loader validates this already (validateReferences) — the guard is
+  // defense-in-depth, the session's belt-and-braces posture, and it mirrors
+  // the runner's check (which records the same class of error and drops the
+  // instance; the editor would refuse the load — a dangling cast reference
+  // is not a world-mapping mismatch; those keep-and-flag at apply time).
+  for (const scenario::Instance &instance : document.instances) {
+    if (definitionIndexByName.count(instance.character) == 0) {
+      result.errors.push_back("instance \"" + instance.name +
+                              "\": unknown character \"" +
+                              instance.character + "\"");
+    }
+  }
+  if (!result.errors.empty()) {
+    return result; // Rejected: nothing committed, the session untouched.
+  }
+
+  // Commit: the scenario replaces the session's cast (the fresh-run model —
+  // everything above re-applies from these specs at every apply). The
+  // reflection cannot fail past this point: the checks above are total.
+  reset();
+  definitions_ = std::move(definitions);
+  scenario_ = document;
+  worldSeed_ = document.seed;
+  for (const scenario::Instance &instance : document.instances) {
+    AgentPlacement placement;
+    placement.label = instance.name;
+    placement.roomName = instance.room;
+    placement.position =
+        Vec2(static_cast<float>(instance.x), static_cast<float>(instance.y));
+    placement.definition = definitionIndexByName.at(instance.character);
+    placement.seed = AgentStateSeed{
+        static_cast<PsychologyValue>(instance.state.fear),
+        static_cast<ConditionValue>(instance.state.health),
+        static_cast<ConditionValue>(instance.state.fatigue)};
+    placement.objectives = instance.objectives;
+    placements_.push_back(std::move(placement));
+  }
+  // The world builds at the next apply — with the scenario's seed and the
+  // whole cast re-applied from these specs (recompile discipline).
+  return result;
+}
+
+void SimSession::reapplyPlacements(const EditBuffer &buffer) {
+  // The scenario room-name map (SIM-089): buffer room name → buffer room
+  // index, first match (the house resolution rule — the buffer permits
+  // duplicate names; the runner errors on them, the editor resolves the
+  // first). Every buffer room maps; a room the rebuild skipped answers an
+  // invalid id in report_.roomIds, and the placement's own flag says so.
+  std::map<std::string, std::size_t> roomIndexByName;
+  for (std::size_t i = 0; i < buffer.rooms().size(); ++i) {
+    roomIndexByName.emplace(buffer.rooms()[i].name, i); // First wins.
+  }
+
+  // Pass 1 — spawn and seed every spec.
   for (AgentPlacement &placement : placements_) {
     placement.character = invalidId<CharacterId>();
     placement.spawned = false;
     placement.error.clear();
+    placement.objectiveError.clear();
 
     if (world_ == nullptr) {
       placement.error = "no world";
       continue;
+    }
+    // Scenario placements (SIM-089) re-resolve their room by name against
+    // the current buffer; manual placements keep the index discipline. A
+    // name that no longer resolves keeps the placement flagged — the
+    // editor's philosophy over the runner's fail-loud: in the editor a
+    // partial world is inspectable.
+    if (!placement.roomName.empty()) {
+      const auto roomIt = roomIndexByName.find(placement.roomName);
+      if (roomIt == roomIndexByName.end()) {
+        placement.error = "unknown room \"" + placement.roomName + "\"";
+        continue;
+      }
+      placement.bufferRoom = roomIt->second;
     }
     if (placement.bufferRoom >= report_.roomIds.size()) {
       placement.error = "room index out of range";
@@ -344,6 +524,83 @@ void SimSession::reapplyPlacements() {
       // spawnCharacter's only runtime failure here is validation: the
       // position is no longer strictly inside the (possibly edited) room.
       placement.error = "position is not strictly inside the room";
+    }
+  }
+
+  // Pass 2 — re-issue the scenario objectives (SIM-089), after every spawn
+  // so a follow objective can name an instance that is already in the
+  // world, whatever the declaration order (the runner's §6→§7 ordering).
+  // The first failure is flagged on the placement (objectiveError — first
+  // wins) and the rest still attempt: a partial objective set is
+  // inspectable, never dropped silently. Unspawned placements skip — their
+  // room/position flag already stands.
+  std::map<std::string, CharacterId> characterByLabel;
+  for (const AgentPlacement &placement : placements_) {
+    if (placement.spawned && placement.character.valid()) {
+      characterByLabel.emplace(placement.label, placement.character);
+    }
+  }
+  for (std::size_t i = 0; i < placements_.size(); ++i) {
+    AgentPlacement &placement = placements_[i];
+    if (placement.objectives.empty() || !placement.spawned ||
+        !placement.character.valid() || world_ == nullptr) {
+      continue;
+    }
+    for (const scenario::Objective &objective : placement.objectives) {
+      ObjectiveTarget target;
+      switch (objective.target.kind) {
+      case scenario::TargetKind::kRoom: {
+        // The runner's roomByName held only rooms the world actually
+        // handed ids for; a skipped room reads as unknown here too.
+        const auto roomIt = roomIndexByName.find(objective.target.room);
+        const bool resolved =
+            roomIt != roomIndexByName.end() &&
+            roomIt->second < report_.roomIds.size() &&
+            report_.roomIds[roomIt->second].valid();
+        if (!resolved) {
+          flagObjectiveError(
+              placement, "objective \"" + objective.label +
+                             "\": unknown target room \"" +
+                             objective.target.room + "\"");
+          continue;
+        }
+        target = RoomTarget{report_.roomIds[roomIt->second]};
+        break;
+      }
+      case scenario::TargetKind::kPoint:
+        target = PointTarget{
+            Vec2(static_cast<float>(objective.target.x),
+                 static_cast<float>(objective.target.y))};
+        break;
+      case scenario::TargetKind::kInstance: {
+        const auto targetIt = characterByLabel.find(objective.target.instance);
+        if (targetIt == characterByLabel.end()) {
+          flagObjectiveError(
+              placement,
+              "objective \"" + objective.label + "\": unknown follow target \"" +
+                  objective.target.instance + "\"");
+          continue;
+        }
+        target = EntityTarget{targetIt->second};
+        break;
+      }
+      case scenario::TargetKind::kNone:
+        target = StayTarget{};
+        break;
+      }
+      ObjectiveDefinition definition;
+      definition.type = scenarioEngineType(objective.type);
+      ObjectiveId objectiveId;
+      // The session's own issuance path — the player source, the runner's
+      // priority (the manager's capacity rule reads it: a full set refuses
+      // rather than evicting).
+      const ObjectiveInsertResult inserted = issueObjective(
+          i, definition, target, kPlayerOrderPriority, objectiveId);
+      if (inserted != ObjectiveInsertResult::kInserted) {
+        flagObjectiveError(
+            placement, "objective \"" + objective.label +
+                           "\": insertion failed");
+      }
     }
   }
 }
@@ -407,9 +664,12 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
   if (!ok(s)) {
     return s; // Validation failure: nothing appended.
   }
-  placements_.push_back(AgentPlacement{std::move(label), bufferRoom, position,
-                                       definition, AgentStateSeed{},
-                                       character, true, std::string()});
+  // A manual placement: no room name (the index is authoritative) and no
+  // scenario objectives — the fields scenario loading fills (SIM-089).
+  placements_.push_back(AgentPlacement{
+      std::move(label), bufferRoom, std::string(), position, definition,
+      AgentStateSeed{}, std::vector<scenario::Objective>{}, character, true,
+      std::string(), std::string()});
   // Apply the seed at initial spawn too (SIM-075): a no-op today — the
   // default seed equals the fresh-spawn component values (calm/healthy),
   // so every delta is zero and nothing publishes — but it keeps the
@@ -559,6 +819,16 @@ void SimSession::onRoomRemoved(std::size_t removedRoomIndex) {
   std::vector<std::size_t> oldToNew(placements_.size(), kDropped);
   for (std::size_t i = 0; i < placements_.size(); ++i) {
     AgentPlacement &placement = placements_[i];
+    // Scenario placements (SIM-089) re-resolve their room by name at every
+    // apply — the index-based drop/decrement rule is the manual
+    // placement's discipline. A scenario placement whose room was removed
+    // flags ("unknown room") at the next apply instead of dropping: no
+    // piece of the scenario's cast vanishes silently.
+    if (!placement.roomName.empty()) {
+      oldToNew[i] = kept.size();
+      kept.push_back(std::move(placement));
+      continue;
+    }
     if (placement.bufferRoom == removedRoomIndex) {
       continue; // Dropped with its room.
     }

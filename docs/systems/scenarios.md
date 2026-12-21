@@ -4,10 +4,12 @@ SIM-038 adds a declarative way to describe a small, deterministic simulation run
 and assert what became of each objective a character was given. The format's
 rules live in the core (SIM-088: `include/barricade/scenario/`, `src/scenario/`)
 — the scenario format is a client-facing contract, so every client consumes one
-site. The runner is `barricade_scenario` (`tools/scenario_runner/`); like the
-blueprint editor it is gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**),
-so the default build is unaffected — but the format itself, and its loader and
-verdict tests, are always built (see [Code layout](#code-layout)).
+site. Two clients consume it: the headless runner `barricade_scenario`
+(`tools/scenario_runner/`) and the blueprint editor (SIM-089:
+`SimSession::loadScenario` — File > Open Scenario, or `--scenario FILE.json`).
+Both are gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**), so the default
+build is unaffected — but the format itself, and its loader and verdict tests,
+are always built (see [Code layout](#code-layout)).
 
 A scenario is a test of the **decision layer**. You author a cast of characters
 (attributes and personality), place them in a blueprint's rooms with an explicit
@@ -184,9 +186,9 @@ objective and is expected to carry it out:
 ## Code layout
 
 The format is a client-facing contract, so its rules live in the core (SIM-088)
-rather than behind a tooling library — the headless runner today, the editor's
-scenario integration next (SIM-089/090/091), and any future client all consume
-one site:
+rather than behind a tooling library — the headless runner and the blueprint
+editor (SIM-089 loads a scenario into the session; SIM-090 evaluates it) and
+any future client all consume one site:
 
 | Seam | Site | Role |
 |---|---|---|
@@ -194,6 +196,7 @@ one site:
 | Loader | `include/barricade/scenario/scenario_loader.hpp`, `src/scenario/scenario_loader.cpp` | The one door into the format: JSON text → validated document, fail-closed, blueprint-path resolution. The only JSON consumer, which is why `nlohmann_json` is a PUBLIC dependency of `barricade_core`. |
 | Evaluator | `include/barricade/scenario/scenario_evaluator.hpp`, `src/scenario/scenario_evaluator.cpp` | The four verdict rules and the per-turn primary tracking (`PrimaryTracker`), in one site. Pure with respect to the world-build: it consumes evidence a client collected while running (bindings, events, tracking) plus the world only for the `noPlan` scan. Verdict detail strings are pinned by tests — they are the runner's verdict output, so a reword is a behaviour change. |
 | Runner | `tools/scenario_runner/` | The CLI + the world-build recipe + the run loop. Deliberately per-consumer: the runner builds through `SimHarness`, the editor through `SimSession` — two world owners, so the build is not shared (lifting it would drag test support into the core). Gated behind `BARRICADE_BUILD_TOOLS` like the editor. |
+| Editor | `tools/blueprint_editor/` | The scenario client (SIM-089): `SimSession::loadScenario` reflects the cast into the session — definitions, seeded placements, scenario objectives — the world builds with the scenario's seed, and recompiles re-apply the whole cast. Room mapping is keep-and-flag (the editor's philosophy over the runner's fail-loud). |
 
 Tests: `tests/test_scenario_format.cpp` is the format's drift guard and runs in
 the ungated default build (the format is core, so no tools need be enabled) —

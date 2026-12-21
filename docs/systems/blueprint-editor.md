@@ -37,7 +37,7 @@ fresh default build producing the identical test suite minus the
 | --- | --- | --- |
 | dear imgui | Vendored, `docking` branch | Docking is a *branch*, not a master-branch flag. Pinned commit + `VERSION` + `MANIFEST.sha256` in `third_party/imgui/` (16 files, `imconfig.h` included). Verify with `sha256sum -c MANIFEST.sha256` from `third_party/`. |
 | nlohmann/json | Vendored, single header | v3.11.3 at `third_party/nlohmann/json.hpp` + `VERSION`. Exposed to consumers as the `nlohmann_json` interface target (include root `third_party/`). |
-| nativefiledialog-extended | Vendored | v1.4.1 at `third_party/nfd/` + `VERSION` + `MANIFEST.sha256`. Native open/save dialogs behind File > Open / Save; consumed via `add_subdirectory` with nfd's own tests and install targets off. |
+| nativefiledialog-extended | Vendored | v1.4.1 at `third_party/nfd/` + `VERSION` + `MANIFEST.sha256`. Native open/save dialogs behind File > Open Blueprint / Save Blueprint / Open Scenario; consumed via `add_subdirectory` with nfd's own tests and install targets off. |
 | GLFW | System dep, **not** vendored | Tooling-only. See below for Wayland-only boxes. |
 
 NFD's platform backends need system packages: on Linux, `gtk+-3.0`
@@ -816,17 +816,40 @@ The toolbar's **Step turn** and the Turn panel share one walk: Step turn is
 a second driver on the same world. The turn counter counts turns *started*,
 so completing a partially walked turn never double-counts it.
 
+### Scenario loading (SIM-089)
+
+**File > Open Scenario** (or `--scenario FILE.json` at startup) loads a
+character-differentiation scenario ([scenarios.md](scenarios.md)) into the
+session: its blueprint becomes the open document (the scenario and its
+blueprint are one self-contained test), and the cast reflects into the
+session's own state surfaces — each `characters[]` entry an authored
+definition, each `instances[]` a placement with seeded state and its
+objectives, re-issued at every recompile (the scenario is the document's
+authoring state, not a one-shot world). The world builds with the scenario's
+seed (recorded fidelity — today's runs are seed-independent). Room mapping is
+keep-and-flag: a scenario room that no longer resolves flags its placement
+(`unknown room "…"`) rather than dropping it — the editor's philosophy over
+the runner's fail-loud, because in the editor a partial world is inspectable.
+Objective failures flag the same way (the placement's `objectiveError`,
+shown in the Agents panel and counted in the load status): a failed
+objective never drops the placement, and the pass continues past it.
+The load itself is fail-closed and atomic: a malformed scenario leaves buffer
+and session untouched, the errors joining the status bar. Assertions and the
+turn limit ride as session state for the evaluator (SIM-090).
+
 ## Usage
 
 ```
-blueprint_editor                     # empty session
-blueprint_editor --load FILE.json    # open a file
-blueprint_editor --check FILE.json   # headless validation, exit 0/1
+blueprint_editor                          # empty session
+blueprint_editor --load FILE.json         # open a blueprint file
+blueprint_editor --scenario FILE.json     # open a scenario (and its blueprint)
+blueprint_editor --check FILE.json        # headless validation, exit 0/1
 ```
 
 `--check` never touches the windowing stack — safe on headless CI and
-under sanitizers. `--check` and `--load` are mutually exclusive; a missing
-filename is an error, not a silent fallthrough.
+under sanitizers. `--check`, `--load` and `--scenario` are mutually
+exclusive (a scenario brings its own blueprint); a missing filename is an
+error, not a silent fallthrough.
 
 ### Panels
 
@@ -849,12 +872,16 @@ last message).
 
 ### Menu bar
 
-**File** — **New** (confirm popup when there is unsaved work), **Open**
-and **Save**, which present the platform's native file dialog (NFD)
-filtered to `*.blueprint.json`. The dialog defaults to the current file's folder
-(and file name for Save); opening over unsaved work keeps the
-confirm-when-unsaved guard. The dialog runs outside the imgui frame —
-it blocks in the platform's own modal loop. **View** — three checkable
+**File** — **New** (confirm popup when there is unsaved work), **Open
+Blueprint** and **Save Blueprint**, which present the platform's native file
+dialog (NFD) filtered to `*.blueprint.json`. The dialog defaults to the
+current file's folder (and file name for Save); opening over unsaved work
+keeps the confirm-when-unsaved guard. **Open Scenario** loads a scenario file
+([Scenario loading](#scenario-loading-sim-089)): the dialog is filtered to
+`*.json`, which blueprints also match — picking one by mistake is the
+loader's refusal, in the status bar (the fail-closed posture makes the loose
+filter safe). The dialog runs outside the imgui frame — it blocks in the
+platform's own modal loop. **View** — three checkable
 items: **Grid** (draw the grid), **Snap to grid** (round dragged
 vertices to the nearest grid line), and **Runtime view** (switch between
 the two viewport views).
@@ -895,7 +922,8 @@ panel's selected definition, or the shared Observer when none is selected) ·
 canonical turn — the scheduler's full lifecycle, resolved; it *completes an
 in-progress Turn-panel walk* rather than starting a second driver on the
 same world). Both observation actions are gated on a clean compile
-(`compiled && !bufferDirty`). (New / Open / Save live in the File menu.)
+(`compiled && !bufferDirty`). (New / Open Blueprint / Save Blueprint / Open
+Scenario live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
 per-door edge/`t`/width plus Open/Close on the compiled environment

@@ -1,8 +1,8 @@
 // Issue #69: the editor app shell — imgui docking panels, toolbar,
 // blueprint tree, inspector, status bar, and the document operations
 // (New / Load / Save / Apply & compile). Thin shell: all logic lives in
-// editor_lib (proposal §4.1, §8). File > Open / Save use native file
-// dialogs (NFDe, vendored in third_party/nfd).
+// editor_lib (proposal §4.1, §8). File > Open Blueprint / Save Blueprint /
+// Open Scenario use native file dialogs (NFDe, vendored in third_party/nfd).
 
 #define GLFW_INCLUDE_NONE // No system GL headers: imgui's own loader is used.
 #include "barricade_editor/app.hpp"
@@ -11,6 +11,7 @@
 #include "barricade_editor/editor_geometry.hpp"
 
 #include "barricade/core/geometry.hpp"
+#include "barricade/scenario/scenario_loader.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/physical_condition.hpp"
@@ -416,7 +417,13 @@ nfdwindowhandle_t dialogParent(GLFWwindow *window) {
   return handle;
 }
 
-/// \brief Run the file dialog requested by File > Open / File > Save.
+/// \brief Load a scenario file into the session (SIM-089). Defined below
+/// the dialog section (it uses the dialog section's path helpers); the
+/// dialog branch raises it.
+void loadScenarioFile(AppState &state, const std::string &path);
+
+/// \brief Run the file dialog requested by File > Open Blueprint /
+/// File > Save Blueprint / File > Open Scenario.
 ///
 /// Called from the main loop *outside* the imgui frame: the platform
 /// dialog blocks in its own modal loop, which would strand the imgui
@@ -447,7 +454,7 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
     const nfdresult_t result = NFD::OpenDialog(
         raw, blueprintFilter, 1,
         defaultPath.empty() ? nullptr : defaultPath.c_str(), parent,
-        "Open blueprint");
+        "Open Blueprint");
     if (result != NFD_OKAY) {
       if (result == NFD_ERROR) {
         const char *error = NFD::GetError();
@@ -472,6 +479,43 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
     return;
   }
 
+  if (action == AppState::FileDialog::kScenario) {
+    const std::string defaultPath = directoryOf(state.scenarioPathInput);
+    // Scenario files carry the .json extension; blueprints carry
+    // .blueprint.json, so both match a "json" filter — picking a
+    // blueprint by mistake is the loader's refusal, in the status bar
+    // (the fail-closed posture makes the loose filter safe). No
+    // extension completion: a bare name that names no file fails closed
+    // in the loader, honestly.
+    const nfdfilteritem_t scenarioFilter[] = {
+        {"Scenario files", "json"}};
+    nfdnchar_t *raw = nullptr;
+    const nfdresult_t result = NFD::OpenDialog(
+        raw, scenarioFilter, 1,
+        defaultPath.empty() ? nullptr : defaultPath.c_str(), parent,
+        "Open Scenario");
+    if (result != NFD_OKAY) {
+      if (result == NFD_ERROR) {
+        const char *error = NFD::GetError();
+        state.statusMessage =
+            std::string("open dialog failed: ") + (error ? error : "unknown");
+      }
+      return;
+    }
+    const NFD::UniquePathN path(raw);
+    const std::string chosen = path.get();
+    if (state.fileDirty) {
+      // Loading a scenario over unsaved work is destructive: confirm
+      // first (the confirm modal runs in the imgui frame below).
+      state.pendingScenarioPath = chosen;
+      state.confirmAction = AppState::ConfirmAction::kLoadScenario;
+      state.openConfirmRequest = true;
+    } else {
+      loadScenarioFile(state, chosen);
+    }
+    return;
+  }
+
   const std::string defaultPath = directoryOf(state.pathInput);
   const std::string defaultName = baseNameOf(state.pathInput);
   nfdnchar_t *raw = nullptr;
@@ -479,7 +523,7 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
       raw, blueprintFilter, 1,
       defaultPath.empty() ? nullptr : defaultPath.c_str(),
       defaultName.empty() ? nullptr : defaultName.c_str(), parent,
-      "Save blueprint");
+      "Save Blueprint");
   if (result != NFD_OKAY) {
     if (result == NFD_ERROR) {
       const char *error = NFD::GetError();
@@ -490,6 +534,95 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
   }
   const NFD::UniquePathN path(raw);
   saveFile(state, path.get());
+}
+
+/// \brief Load a scenario file into the session (SIM-089).
+///
+/// The scenario's blueprint becomes the open document (File > Open
+/// Blueprint semantics — the scenario and its blueprint are one
+/// self-contained test), the cast reflects into the session, and the world
+/// builds with the scenario's seed. Fail-closed and atomic: every gate
+/// failure leaves buffer and session untouched, the errors joining into
+/// the status bar (the runner's posture).
+void loadScenarioFile(AppState &state, const std::string &path) {
+  // Gate 1: the scenario itself. The session re-parses inside
+  // loadScenario (the path is its API); this gate exists so the mutation
+  // phase below is failure-free — and to yield the blueprint path the
+  // second gate needs.
+  const scenario::LoadResult parsed = scenario::loadScenarioFile(path);
+  if (!parsed.ok()) {
+    state.statusMessage =
+        "scenario load failed: " + joinErrors(parsed.errors);
+    return;
+  }
+  // Gate 2: its blueprint — the path resolved relative to the scenario
+  // file (the format's D6 rule; the loader's work).
+  EditBuffer fresh;
+  const FileLoadResult blueprint =
+      loadBlueprintFile(parsed.document.blueprintPath, fresh);
+  if (!blueprint.ok) {
+    state.statusMessage = "scenario load failed: blueprint: " +
+                          joinErrors(blueprint.errors);
+    return;
+  }
+  // Mutate — the gates validated every failure point: the cast reflection
+  // re-runs the same validation and cannot reject, and the moves below
+  // cannot fail.
+  const scenario::LoadResult reflected = state.session.loadScenario(path);
+  if (!reflected.ok()) {
+    // Unreachable past the gates (the session re-runs the same checks);
+    // the honest answer if it ever fires: nothing swapped yet.
+    state.statusMessage =
+        "scenario load failed: " + joinErrors(reflected.errors);
+    return;
+  }
+  state.buffer = std::move(fresh);
+  state.fileDirty = false; // The scenario brought its own document.
+  state.selectedRoom = -1;
+  state.selectedDoor = -1;
+  state.selectedWall = -1;
+  state.selectedAgent = -1;
+  // The scenario replaced the definition list with a non-empty one: a
+  // stale selection would silently point at an unrelated scenario
+  // character the user could then edit (New resets it too; a plain load
+  // leaves the list empty, where the bounds-checked accessor fails safe).
+  state.selectedDefinition = -1;
+  state.seedDraftOwner = -1; // The seed draft follows the selection.
+  resetRelationshipDraft(state); // Nor the pair draft's picks.
+  state.placeAgentMode = false;
+  resetPathTool(state);
+  resetDecisionView(state); // The new document's picks and snapshots.
+  state.pathInput = parsed.document.blueprintPath; // The open document.
+  state.scenarioPathInput = path;
+  state.session.apply(state.buffer);
+  state.compiled = true;
+  state.bufferDirty = false;
+
+  // The status carries the cast summary and the flagged count — a partial
+  // world says so (the keep-and-flag honesty). Both flag kinds count: an
+  // unspawned placement (room flag) and a spawned one whose objective
+  // failed (the keep-and-flag rule's objective mirror). An unnamed
+  // scenario falls back to its file name (the name is optional metadata).
+  std::size_t flagged = 0;
+  for (const AgentPlacement &placement : state.session.placements()) {
+    if (!placement.spawned || !placement.objectiveError.empty()) {
+      ++flagged;
+    }
+  }
+  state.statusMessage =
+      "scenario \"" +
+          (parsed.document.name.empty() ? baseNameOf(path)
+                                        : parsed.document.name) +
+      "\" loaded: " + std::to_string(parsed.document.characters.size()) +
+      " character(s), " +
+      std::to_string(parsed.document.instances.size()) + " instance(s), " +
+      std::to_string(parsed.document.assertions.size()) +
+      " assertion(s) held" +
+      (flagged != 0
+           ? " - " + std::to_string(flagged) + " placement(s) flagged"
+           : std::string());
+  // Fit once the viewport panel reports its real size (as a load does).
+  state.cameraFitPending = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,9 +662,10 @@ void drawGridSizeCombo(AppState &state) {
 
 /// \brief The main menu bar: File (document operations) and View (toggles).
 ///
-/// File > Open / Save raise the one-shot native-dialog flag handled by
-/// runPendingFileDialog outside the imgui frame; File > New raises the
-/// confirm popup. View carries the grid toggles.
+/// File > Open Blueprint / Save Blueprint / Open Scenario raise the
+/// one-shot native-dialog flag handled by runPendingFileDialog outside the
+/// imgui frame; File > New raises the confirm popup. View carries the grid
+/// toggles.
 void drawMenuBar(AppState &state) {
   if (!ImGui::BeginMainMenuBar()) {
     return;
@@ -541,11 +675,17 @@ void drawMenuBar(AppState &state) {
       state.confirmAction = AppState::ConfirmAction::kNew;
       state.openConfirmRequest = true;
     }
-    if (ImGui::MenuItem("Open")) {
+    if (ImGui::MenuItem("Open Blueprint")) {
       state.pendingFileDialog = AppState::FileDialog::kOpen;
     }
-    if (ImGui::MenuItem("Save")) {
+    if (ImGui::MenuItem("Save Blueprint")) {
       state.pendingFileDialog = AppState::FileDialog::kSave;
+    }
+    // SIM-089: the scenario format's door into the editor — the scenario's
+    // blueprint becomes the open document, the cast reflects into the
+    // session, the world builds with the scenario's seed.
+    if (ImGui::MenuItem("Open Scenario")) {
+      state.pendingFileDialog = AppState::FileDialog::kScenario;
     }
     ImGui::EndMenu();
   }
@@ -1108,10 +1248,11 @@ void drawStatusBar(AppState &state) {
 }
 
 void drawModals(AppState &state) {
-  // Confirm modal: destructive New, or Load over unsaved work. Opened
-  // one-shot via openConfirmRequest so the popup is never asked to open
-  // from inside another popup's frame. (Load/Save no longer have imgui
-  // path modals — those are native dialogs, run outside the frame.)
+  // Confirm modal: destructive New, or Load / Open Scenario over unsaved
+  // work. Opened one-shot via openConfirmRequest so the popup is never
+  // asked to open from inside another popup's frame. (Load/Save no longer
+  // have imgui path modals — those are native dialogs, run outside the
+  // frame.)
   if (state.openConfirmRequest) {
     ImGui::OpenPopup("Confirm");
     state.openConfirmRequest = false;
@@ -1126,6 +1267,16 @@ void drawModals(AppState &state) {
         state.confirmAction = AppState::ConfirmAction::kNone;
         ImGui::CloseCurrentPopup();
         loadFile(state, path);
+      }
+    } else if (state.confirmAction ==
+               AppState::ConfirmAction::kLoadScenario) {
+      ImGui::Text("Discard unsaved changes and load scenario \"%s\"?",
+                  state.pendingScenarioPath.c_str());
+      if (ImGui::Button("Discard & load", ImVec2(140, 0))) {
+        const std::string path = state.pendingScenarioPath;
+        state.confirmAction = AppState::ConfirmAction::kNone;
+        ImGui::CloseCurrentPopup();
+        loadScenarioFile(state, path);
       }
     } else {
       ImGui::Text("Discard unsaved changes and start a new session?");
@@ -1856,6 +2007,13 @@ void drawPerceptionPanel(AppState &state) {
       if (!p.spawned && !p.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
         ImGui::TextWrapped("    %s", p.error.c_str());
+        ImGui::PopStyleColor();
+      }
+      // The spawned-but-objective-flagged mirror of keep-and-flag: the
+      // placement lives, its authored objective did not insert (SIM-089).
+      if (p.spawned && !p.objectiveError.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+        ImGui::TextWrapped("    %s", p.objectiveError.c_str());
         ImGui::PopStyleColor();
       }
     }
@@ -4278,7 +4436,7 @@ void drawStatePanel(AppState &state) {
 // Entry point
 // ---------------------------------------------------------------------------
 
-int runApp(const std::string &loadPath) {
+int runApp(const std::string &loadPath, const std::string &scenarioPath) {
   // --- GLFW -----------------------------------------------------------------
   if (!glfwInit()) {
     std::fprintf(stderr, "blueprint_editor: glfwInit failed\n");
@@ -4286,8 +4444,9 @@ int runApp(const std::string &loadPath) {
   }
 
   // --- NFDe (native file dialogs) ---------------------------------------------
-  // A failed init is not fatal: the editor still runs, File > Open / Save
-  // just report the dialog error in the status bar.
+  // A failed init is not fatal: the editor still runs, File > Open
+  // Blueprint / Save Blueprint / Open Scenario just report the dialog
+  // error in the status bar.
   if (NFD::Init() != NFD_OKAY) {
     const char *error = NFD::GetError();
     std::fprintf(stderr,
@@ -4326,19 +4485,24 @@ int runApp(const std::string &loadPath) {
   ImGui_ImplOpenGL3_Init("#version 130");
 
   AppState state;
-  if (!loadPath.empty()) {
+  if (!scenarioPath.empty()) {
+    // SIM-089: the scenario (and its blueprint) load at startup; a failed
+    // load shows its errors in the status bar like any load.
+    loadScenarioFile(state, scenarioPath);
+  } else if (!loadPath.empty()) {
     loadFile(state, loadPath);
   } else {
     state.statusMessage =
-        "empty session - Add room, or Load a blueprint file";
+        "empty session - Add room, or open a blueprint / scenario file";
   }
 
   bool layoutDone = false;
   while (!glfwWindowShouldClose(window)) {
     glfwPollEvents();
 
-    // Native file dialogs (File > Open / Save) run here, outside the imgui
-    // frame: they block in the platform's own modal loop.
+    // Native file dialogs (File > Open Blueprint / Save Blueprint / Open
+    // Scenario) run here, outside the imgui frame: they block in the
+    // platform's own modal loop.
     runPendingFileDialog(state, window);
 
     ImGui_ImplOpenGL3_NewFrame();

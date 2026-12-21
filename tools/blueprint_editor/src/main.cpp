@@ -1,7 +1,9 @@
 // Issue #69: entry point for the blueprint editor.
 //
 // Two modes:
-//   - GUI (default, or --load FILE): the imgui docking editor.
+//   - GUI (default, or --load FILE / --scenario FILE): the imgui docking
+//     editor. --scenario opens the editor with a scenario loaded (its
+//     blueprint becomes the open document, SIM-089).
 //   - --check FILE: headless load -> rebuild -> compile; exits 0 only if
 //     the file loaded AND every room/door rebuilt cleanly. CI runs this
 //     over every fixture (acceptance criterion 6).
@@ -18,9 +20,12 @@ namespace {
 
 void printUsage(const char *argv0) {
   std::fprintf(stderr,
-               "usage: %s [--load FILE.json] | --check FILE.json\n"
-               "  --load FILE.json   open the editor with FILE.json loaded\n"
-               "  --check FILE.json  headless validation (exit 0 = ok)\n",
+               "usage: %s [--load FILE.json | --scenario FILE.json]"
+               " | --check FILE.json\n"
+               "  --load FILE.json      open the editor with FILE.json loaded\n"
+               "  --scenario FILE.json  open the editor with the scenario (and"
+               " its blueprint) loaded\n"
+               "  --check FILE.json     headless validation (exit 0 = ok)\n",
                argv0);
 }
 
@@ -77,10 +82,12 @@ int headlessCheck(const std::string &path) {
 
 int main(int argc, char **argv) {
   std::string loadPath;
+  std::string scenarioPath;
   std::string checkPath;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if ((arg == "--check" || arg == "--load") && i + 1 >= argc) {
+    if ((arg == "--check" || arg == "--load" || arg == "--scenario") &&
+        i + 1 >= argc) {
       std::fprintf(stderr,
                    "blueprint_editor: %s needs a FILE.json argument\n",
                    arg.c_str());
@@ -91,6 +98,8 @@ int main(int argc, char **argv) {
       checkPath = argv[++i];
     } else if (arg == "--load") {
       loadPath = argv[++i];
+    } else if (arg == "--scenario") {
+      scenarioPath = argv[++i];
     } else if (arg == "--help" || arg == "-h") {
       printUsage(argv[0]);
       return 0;
@@ -102,9 +111,16 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (!checkPath.empty() && !loadPath.empty()) {
+  if (!checkPath.empty() && (!loadPath.empty() || !scenarioPath.empty())) {
     std::fprintf(stderr,
-                 "blueprint_editor: --check and --load are mutually exclusive\n");
+                 "blueprint_editor: --check and --load/--scenario are mutually exclusive\n");
+    printUsage(argv[0]);
+    return 2;
+  }
+  if (!loadPath.empty() && !scenarioPath.empty()) {
+    std::fprintf(stderr,
+                 "blueprint_editor: --load and --scenario are mutually exclusive"
+                 " (a scenario brings its own blueprint)\n");
     printUsage(argv[0]);
     return 2;
   }
@@ -113,5 +129,5 @@ int main(int argc, char **argv) {
     return headlessCheck(checkPath);
   }
 
-  return barricade::editor::runApp(loadPath);
+  return barricade::editor::runApp(loadPath, scenarioPath);
 }

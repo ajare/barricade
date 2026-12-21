@@ -1,7 +1,9 @@
 // Simulation session tests (the [editor] suite): headless coverage of the
 // editor's observation-view session — buffer -> fresh WorldState, transient
-// agent placements (spawn / re-apply / re-index / flag), and perception
-// stepping with observation collection. See sim_session.hpp. Everything links
+// agent placements (spawn / re-apply / re-index / flag), scenario loading
+// (SIM-089: the cast reflects, the world builds with the scenario's seed,
+// recompiles re-apply the whole cast), and perception stepping with
+// observation collection. See sim_session.hpp. Everything links
 // editor_lib only: no imgui, no GL.
 //
 // The perception cases re-use SIM-013's own geometry (the concave U-room and
@@ -11,13 +13,16 @@
 #include "barricade_editor/sim_session.hpp"
 
 #include "barricade_editor/editor_buffer.hpp"
+#include "barricade_editor/editor_file.hpp"
 #include "barricade_editor/rebuild.hpp"
 
 #include "barricade/core/vec2.hpp"
+#include "barricade/scenario/scenario_loader.hpp"
 #include "barricade/world/character.hpp"
 #include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
+#include "barricade/world/orders.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/psychology.hpp"
@@ -25,11 +30,15 @@
 #include "barricade/world/world_state.hpp"
 
 #include <catch.hpp>
+#include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <variant>
 #include <vector>
@@ -3980,4 +3989,640 @@ TEST_CASE("session: the effective-range helper pins the detection weights "
       session.agentEffectivePerceptionRange(1);
   REQUIRE(editedHawkRange.has_value());
   REQUIRE(*editedHawkRange == Approx(kPerceptionRange * 0.7f));
+}
+
+// ---------------------------------------------------------------------------
+// Scenario loading (SIM-089): the session holds a scenario — its cast,
+// seeded state, objectives and assertions — so the headless differentiation
+// setups become inspectable and steppable in the editor. The shipped
+// scenarios are the ground truth: their world state must match what the
+// runner's build produces (the same document through the same engine
+// calls — cast, seeded state, objectives).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// \brief Every shipped scenario file, sorted by name.
+std::vector<std::string> shippedScenarioPaths() {
+  std::vector<std::string> paths;
+  for (const auto &entry :
+       std::filesystem::directory_iterator(BARRICADE_SCENARIO_DIR)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".json") {
+      paths.push_back(entry.path().string());
+    }
+  }
+  std::sort(paths.begin(), paths.end());
+  return paths;
+}
+
+/// \brief A unique temp path for the scenario tests (removed by the test).
+std::filesystem::path scenarioTempPath(const std::string &tag) {
+  return std::filesystem::temp_directory_path() /
+         ("barricade_editor_scenario_test_" + tag + ".json");
+}
+
+/// \brief The shipped completed-move scenario as mutable JSON, with its
+/// blueprint repointed at the absolute fixture path — a mutated copy lives
+/// in the temp directory, and D6 resolves the blueprint relative to the
+/// scenario file's directory.
+nlohmann::json completedMoveJson() {
+  const std::filesystem::path source =
+      std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json";
+  std::ifstream file(source);
+  REQUIRE(file.good());
+  nlohmann::json document;
+  file >> document;
+  REQUIRE_NOTHROW(document.contains("instances"));
+  document["blueprint"]["file"] =
+      (std::filesystem::path(BARRICADE_FIXTURE_DIR) / "two_rooms_door.json")
+          .string();
+  return document;
+}
+
+/// \brief Write a scenario document to a temp file (the test removes it).
+void writeScenario(const nlohmann::json &document,
+                   const std::filesystem::path &path) {
+  std::ofstream file(path);
+  REQUIRE(file.good());
+  file << document.dump();
+  REQUIRE(file.good());
+}
+
+/// \brief The engine objective type the scenario kind maps onto — the test
+/// side of the mapping the session owns (a mirror that drifts fails here).
+ObjectiveType expectedEngineType(scenario::ObjectiveKind kind) {
+  switch (kind) {
+  case scenario::ObjectiveKind::kMoveToLocation:
+    return ObjectiveType::kMoveToLocation;
+  case scenario::ObjectiveKind::kFollow:
+    return ObjectiveType::kFollow;
+  case scenario::ObjectiveKind::kStay:
+    return ObjectiveType::kStay;
+  case scenario::ObjectiveKind::kInvestigate:
+    return ObjectiveType::kInvestigate;
+  }
+  return ObjectiveType::kMoveToLocation;
+}
+
+/// \brief The held entries (primary first, then secondaries in order).
+std::vector<const ObjectiveEntry *> heldEntries(const ObjectiveSet &set) {
+  std::vector<const ObjectiveEntry *> held;
+  if (set.primary.has_value()) {
+    held.push_back(&*set.primary);
+  }
+  for (const auto &secondary : set.secondaries) {
+    if (secondary.has_value()) {
+      held.push_back(&*secondary);
+    }
+  }
+  return held;
+}
+
+/// \brief The world room id of a buffer room name (the placements'
+/// bufferRoom discipline, resolved through the rebuild's mapping).
+RoomId roomByName(const EditBuffer &buffer, const SimSession &session,
+                  const std::string &name) {
+  for (std::size_t i = 0; i < buffer.rooms().size(); ++i) {
+    if (buffer.rooms()[i].name == name) {
+      REQUIRE(i < session.report().roomIds.size());
+      return session.report().roomIds[i];
+    }
+  }
+  return invalidId<RoomId>();
+}
+
+} // namespace
+
+TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
+          "seeded state and objectives",
+          "[editor]") {
+  const std::vector<std::string> paths = shippedScenarioPaths();
+  REQUIRE(paths.size() >= 3); // The shipped three (the drift guard's floor).
+
+  for (const std::string &path : paths) {
+    CAPTURE(path);
+    // The document the test verifies against (the loader is the one door).
+    const scenario::LoadResult parsed = scenario::loadScenarioFile(path);
+    REQUIRE(parsed.ok());
+    const scenario::ScenarioDocument &document = parsed.document;
+
+    EditBuffer buffer;
+    const FileLoadResult blueprint =
+        loadBlueprintFile(document.blueprintPath, buffer);
+    REQUIRE(blueprint.ok);
+
+    SimSession session;
+    const scenario::LoadResult loaded = session.loadScenario(path);
+    REQUIRE(loaded.ok());
+
+    // The held document: assertions, seed and turn limit ride for the
+    // evaluator (SIM-090).
+    REQUIRE(session.scenario() != nullptr);
+    REQUIRE(session.scenario()->seed == document.seed);
+    REQUIRE(session.scenario()->turnLimit == document.turnLimit);
+    REQUIRE(session.scenario()->assertions.size() ==
+            document.assertions.size());
+
+    // The cast reflects before any world exists (the world builds at
+    // apply — with the scenario's seed).
+    REQUIRE_FALSE(session.compiled());
+    REQUIRE(session.characterDefinitions().size() ==
+            document.characters.size());
+    REQUIRE(session.placements().size() == document.instances.size());
+    for (std::size_t i = 0; i < document.instances.size(); ++i) {
+      const scenario::Instance &instance = document.instances[i];
+      const AgentPlacement &placement = session.placements()[i];
+      REQUIRE(placement.label == instance.name);
+      REQUIRE(placement.roomName == instance.room);
+      REQUIRE_FALSE(placement.spawned);
+      REQUIRE(placement.objectiveError.empty());
+      REQUIRE(placement.definition < session.characterDefinitions().size());
+      REQUIRE(session.characterDefinitions()[placement.definition].name ==
+              instance.character);
+      REQUIRE(placement.seed.fear == instance.state.fear);
+      REQUIRE(placement.seed.health == instance.state.health);
+      REQUIRE(placement.seed.fatigue == instance.state.fatigue);
+      REQUIRE(placement.objectives.size() == instance.objectives.size());
+      for (std::size_t o = 0; o < instance.objectives.size(); ++o) {
+        REQUIRE(placement.objectives[o].label == instance.objectives[o].label);
+        REQUIRE(placement.objectives[o].type == instance.objectives[o].type);
+        REQUIRE(placement.objectives[o].target.kind ==
+                instance.objectives[o].target.kind);
+        REQUIRE(placement.objectives[o].target.room ==
+                instance.objectives[o].target.room);
+        REQUIRE(placement.objectives[o].target.instance ==
+                instance.objectives[o].target.instance);
+        REQUIRE(placement.objectives[o].target.x ==
+                Approx(instance.objectives[o].target.x));
+        REQUIRE(placement.objectives[o].target.y ==
+                Approx(instance.objectives[o].target.y));
+      }
+    }
+
+    // Apply builds the world with the scenario's seed (recorded fidelity —
+    // SIM-038 §8.2).
+    session.apply(buffer);
+    REQUIRE(session.compiled());
+    REQUIRE(session.world()->random().seed() == document.seed);
+
+    for (std::size_t i = 0; i < document.instances.size(); ++i) {
+      const scenario::Instance &instance = document.instances[i];
+      const AgentPlacement &placement = session.placements()[i];
+
+      // The placement spawned into the scenario's room.
+      REQUIRE(placement.spawned);
+      REQUIRE(placement.error.empty());
+      REQUIRE(placement.objectiveError.empty());
+      REQUIRE(placement.bufferRoom < session.report().roomIds.size());
+      REQUIRE(session.report().roomIds[placement.bufferRoom].valid());
+
+      // The live agent stands where the scenario places it.
+      const AgentState *state =
+          findAgent(*session.world(), placement.character);
+      REQUIRE(state != nullptr);
+      REQUIRE(state->room == session.report().roomIds[placement.bufferRoom]);
+      REQUIRE(state->position.x == Approx(instance.x));
+      REQUIRE(state->position.y == Approx(instance.y));
+
+      // The seeded state is live (SIM-075's surface).
+      const auto psychology = session.agentPsychology(i);
+      REQUIRE(psychology.has_value());
+      REQUIRE(psychology->fear == instance.state.fear);
+      const auto condition = session.agentCondition(i);
+      REQUIRE(condition.has_value());
+      REQUIRE(condition->health == instance.state.health);
+      REQUIRE(condition->fatigue == instance.state.fatigue);
+
+      // The authored properties resolved through the definition chain
+      // (kAllAttributes / kPersonalityTraitCount declaration order — the
+      // document's field order mirrors both).
+      const auto authored = session.agentAuthoredProperties(i);
+      REQUIRE(authored.has_value());
+      const scenario::CharacterType *type = nullptr;
+      for (const scenario::CharacterType &candidate : document.characters) {
+        if (candidate.name == instance.character) {
+          type = &candidate;
+          break;
+        }
+      }
+      REQUIRE(type != nullptr);
+      const std::array<AttributeValue, kAttributeCount> expectedAttributes = {
+          {static_cast<AttributeValue>(type->attributes.bravery),
+           static_cast<AttributeValue>(type->attributes.intelligence),
+           static_cast<AttributeValue>(type->attributes.awareness),
+           static_cast<AttributeValue>(type->attributes.strength),
+           static_cast<AttributeValue>(type->attributes.agility),
+           static_cast<AttributeValue>(type->attributes.stealth),
+           static_cast<AttributeValue>(type->attributes.leadership)}};
+      for (std::size_t a = 0; a < kAttributeCount; ++a) {
+        REQUIRE(authored->attributes[a] == expectedAttributes[a]);
+      }
+      const std::array<PersonalityTendency, kPersonalityTraitCount>
+          expectedTraits = {{
+              static_cast<PersonalityTendency>(type->personality.riskPreference),
+              static_cast<PersonalityTendency>(type->personality.sociability),
+              static_cast<PersonalityTendency>(type->personality.caution),
+              static_cast<PersonalityTendency>(
+                  type->personality.emotionalStability)}};
+      for (std::size_t t = 0; t < kPersonalityTraitCount; ++t) {
+        REQUIRE(authored->personality[t] == expectedTraits[t]);
+      }
+
+      // The objectives are held, with the format's target mapping, the
+      // player source and the runner's priority (the runner's issuance
+      // pattern, end to end).
+      const ObjectiveSet *set = session.holdings(i);
+      REQUIRE(set != nullptr);
+      REQUIRE(set->heldCount() == instance.objectives.size());
+      std::vector<const ObjectiveEntry *> held = heldEntries(*set);
+      std::vector<bool> consumed(held.size(), false);
+      for (const scenario::Objective &objective : instance.objectives) {
+        const ObjectiveType expected = expectedEngineType(objective.type);
+        const ObjectiveEntry *match = nullptr;
+        for (std::size_t h = 0; h < held.size(); ++h) {
+          if (consumed[h] || held[h]->instance.definition.type != expected) {
+            continue;
+          }
+          bool targetOk = false;
+          switch (objective.target.kind) {
+          case scenario::TargetKind::kRoom: {
+            const RoomId expectedRoom = roomByName(buffer, session,
+                                                   objective.target.room);
+            REQUIRE(expectedRoom.valid());
+            if (const auto *target =
+                    std::get_if<RoomTarget>(&held[h]->instance.target)) {
+              targetOk = target->room == expectedRoom;
+            }
+            break;
+          }
+          case scenario::TargetKind::kPoint: {
+            if (const auto *target =
+                    std::get_if<PointTarget>(&held[h]->instance.target)) {
+              targetOk = target->point.x == Approx(objective.target.x) &&
+                         target->point.y == Approx(objective.target.y);
+            }
+            break;
+          }
+          case scenario::TargetKind::kInstance: {
+            CharacterId followed = invalidId<CharacterId>();
+            for (const AgentPlacement &p : session.placements()) {
+              if (p.label == objective.target.instance && p.spawned) {
+                followed = p.character;
+                break; // First match — the house resolution rule.
+              }
+            }
+            REQUIRE(followed.valid());
+            if (const auto *target =
+                    std::get_if<EntityTarget>(&held[h]->instance.target)) {
+              targetOk = target->entity == static_cast<EntityId>(followed);
+            }
+            break;
+          }
+          case scenario::TargetKind::kNone:
+            targetOk =
+                std::holds_alternative<StayTarget>(held[h]->instance.target);
+            break;
+          }
+          if (targetOk) {
+            match = held[h];
+            consumed[h] = true;
+            break;
+          }
+        }
+        REQUIRE(match != nullptr);
+        REQUIRE(match->instance.source == ObjectiveSource::kPlayer);
+        REQUIRE(match->priority == kPlayerOrderPriority);
+      }
+    }
+  }
+}
+
+TEST_CASE("scenario: a malformed scenario fails closed and changes nothing",
+          "[editor]") {
+  // A live baseline: the shipped scenario, loaded and applied.
+  const std::string shipped =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  SimSession session;
+  REQUIRE(session.loadScenario(shipped).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  REQUIRE(session.compiled());
+  const CharacterId baselineCharacter = session.placements()[0].character;
+  const std::string baselineName = session.scenario()->name;
+
+  // The rejection needle helper: the error list must carry a message
+  // naming the refused construct (the runner's posture).
+  const auto carries = [](const std::vector<std::string> &errors,
+                          const std::string &needle) {
+    return std::any_of(errors.begin(), errors.end(),
+                       [&needle](const std::string &error) {
+                         return error.find(needle) != std::string::npos;
+                       });
+  };
+  const auto unchanged = [&]() {
+    REQUIRE(session.compiled());
+    REQUIRE(session.placements().size() == 1);
+    REQUIRE(session.placements()[0].character == baselineCharacter);
+    REQUIRE(session.scenario()->name == baselineName);
+  };
+
+  // (a) A format violation: an unknown expect.
+  {
+    nlohmann::json document = completedMoveJson();
+    document["assertions"][0]["expect"] = "bogus";
+    const std::filesystem::path temp = scenarioTempPath("bad-expect");
+    writeScenario(document, temp);
+    const scenario::LoadResult result = session.loadScenario(temp.string());
+    REQUIRE_FALSE(result.ok());
+    REQUIRE(carries(result.errors, "unknown expect"));
+    std::filesystem::remove(temp);
+  }
+  unchanged();
+
+  // (b) A dangling cast reference: an instance referencing a character
+  // type the document does not define. The loader's validateReferences
+  // catches it first (its message names the construct); the session's own
+  // guard is defense-in-depth.
+  {
+    nlohmann::json document = completedMoveJson();
+    document["instances"][0]["character"] = "ghost";
+    const std::filesystem::path temp = scenarioTempPath("unknown-character");
+    writeScenario(document, temp);
+    const scenario::LoadResult result = session.loadScenario(temp.string());
+    REQUIRE_FALSE(result.ok());
+    REQUIRE(carries(result.errors, "does not match any characters[].name"));
+    std::filesystem::remove(temp);
+  }
+  unchanged();
+
+  // (c) An empty character name: the loader accepts the empty string, the
+  // definition surface (SIM-074's validate-once posture) refuses it.
+  {
+    nlohmann::json document = completedMoveJson();
+    document["characters"][0]["name"] = "";
+    document["instances"][0]["character"] = "";
+    const std::filesystem::path temp = scenarioTempPath("empty-character");
+    writeScenario(document, temp);
+    const scenario::LoadResult result = session.loadScenario(temp.string());
+    REQUIRE_FALSE(result.ok());
+    REQUIRE(carries(result.errors, "empty character name"));
+    std::filesystem::remove(temp);
+  }
+  unchanged();
+}
+
+TEST_CASE("scenario: an unknown room keeps and flags its placement (and a "
+          "second load replaces the cast)",
+          "[editor]") {
+  // A live baseline first: the second load must replace the session's cast,
+  // not add to it (the scenario replaces the cast the way New would).
+  const std::string shipped =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  SimSession session;
+  REQUIRE(session.loadScenario(shipped).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  REQUIRE(session.placements().size() == 1);
+
+  // The mutated scenario: the instance's room does not exist in the
+  // blueprint.
+  nlohmann::json document = completedMoveJson();
+  document["instances"][0]["room"] = "nowhere";
+  const std::filesystem::path temp = scenarioTempPath("unknown-room");
+  writeScenario(document, temp);
+
+  // The room mapping is an apply-time concern: the load itself succeeds.
+  const scenario::LoadResult loaded = session.loadScenario(temp.string());
+  REQUIRE(loaded.ok());
+  REQUIRE(session.placements().size() == 1); // Replaced, not added.
+  session.apply(buffer);
+  std::filesystem::remove(temp);
+
+  // The placement is kept and flagged — never dropped silently (the
+  // editor's philosophy over the runner's fail-loud).
+  REQUIRE(session.compiled());
+  REQUIRE(session.placements().size() == 1);
+  const AgentPlacement &placement = session.placements()[0];
+  REQUIRE(placement.label == "scout-1");
+  REQUIRE_FALSE(placement.spawned);
+  REQUIRE(placement.error.find("unknown room") != std::string::npos);
+  REQUIRE(placement.error.find("nowhere") != std::string::npos);
+  // The objectives never attempted (the placement is unspawned).
+  REQUIRE(placement.objectiveError.empty());
+  REQUIRE(session.holdings(0) == nullptr);
+  // The world still exists — a partial world is inspectable.
+  REQUIRE(session.world()->blueprint().roomCount() == 2);
+}
+
+TEST_CASE("scenario: a recompile re-spawns the cast from the scenario spec "
+          "(the fresh-run model)",
+          "[editor]") {
+  // A non-default seed value and a custom seed make the re-seed and the
+  // recorded fidelity observable.
+  nlohmann::json document = completedMoveJson();
+  document["seed"] = 7;
+  document["instances"][0]["state"]["fear"] = 40;
+  // A second objective covers the point-target mapping (investigate) and
+  // multi-objective placement.
+  document["instances"][0]["objectives"].push_back({
+      {"label", "look"},
+      {"type", "investigate"},
+      {"target", {{"point", {15.0, 5.0}}}}});
+  const std::filesystem::path temp = scenarioTempPath("recompile");
+  writeScenario(document, temp);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(temp.string()).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  std::filesystem::remove(temp);
+
+  REQUIRE(session.world()->random().seed() == 7);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.agentPsychology(0)->fear == 40);
+  REQUIRE(session.holdings(0)->heldCount() == 2);
+
+  // Drift first: the recovery tick decays fear across turns (the existing
+  // seed-drift tests pin the mechanism), so a seed-and-immediately-recompile
+  // would pass even if re-seeding did nothing.
+  session.stepTurn();
+  session.stepTurn();
+  REQUIRE(session.agentPsychology(0)->fear < 40);
+
+  // The recompile is a fresh run: the cast RETURNS to the scenario spec —
+  // seeded state, position, objectives — and the world keeps the scenario's
+  // seed.
+  session.apply(buffer);
+  REQUIRE(session.compiled());
+  REQUIRE(session.world()->random().seed() == 7);
+  REQUIRE(session.turnCount() == 0);
+  const AgentPlacement &placement = session.placements()[0];
+  REQUIRE(placement.spawned);
+  REQUIRE(placement.label == "scout-1");
+  REQUIRE(placement.roomName == "west"); // The spec survived the apply.
+  REQUIRE(placement.objectives.size() == 2);
+  REQUIRE(placement.error.empty());
+  REQUIRE(placement.objectiveError.empty());
+  REQUIRE(session.agentPsychology(0)->fear == 40);
+  const AgentState *state =
+      findAgent(*session.world(), placement.character);
+  REQUIRE(state != nullptr);
+  REQUIRE(state->position.x == Approx(5.0f));
+  REQUIRE(state->position.y == Approx(5.0f));
+  const ObjectiveSet *set = session.holdings(0);
+  REQUIRE(set != nullptr);
+  REQUIRE(set->heldCount() == 2);
+  // The point-target mapping lands (the shipped-scenario test pins the
+  // room mapping; this pins investigate's point).
+  const ObjectiveEntry *investigate = nullptr;
+  for (const ObjectiveEntry *entry : heldEntries(*set)) {
+    if (entry->instance.definition.type == ObjectiveType::kInvestigate) {
+      investigate = entry;
+      break;
+    }
+  }
+  REQUIRE(investigate != nullptr);
+  const auto *point = std::get_if<PointTarget>(&investigate->instance.target);
+  REQUIRE(point != nullptr);
+  REQUIRE(point->point.x == Approx(15.0f));
+  REQUIRE(point->point.y == Approx(5.0f));
+}
+
+TEST_CASE("scenario: an unspawned follow target flags the objective, not "
+          "the placement",
+          "[editor]") {
+  // scout-1 becomes the followed "leader" — and the break: its room does
+  // not exist. A second instance follows it. The assertion rides along
+  // (the loader validates assertion references too; evaluation is
+  // SIM-090's job).
+  nlohmann::json document = completedMoveJson();
+  document["instances"][0]["name"] = "leader";
+  document["instances"][0]["room"] = "nowhere";
+  document["instances"][0]["objectives"] = nlohmann::json::array(
+      {nlohmann::json{{"label", "hold"}, {"type", "stay"}}});
+  document["assertions"][0]["instance"] = "follower";
+  document["assertions"][0]["objective"] = "chase";
+  document["instances"].push_back({
+      {"name", "follower"},
+      {"character", "scout"},
+      {"room", "east"},
+      {"position", {15.0, 5.0}},
+      {"state", {{"fear", 0}, {"health", 100}, {"fatigue", 0}}},
+      {"objectives",
+       nlohmann::json::array({
+           nlohmann::json{{"label", "chase"},
+                          {"type", "follow"},
+                          {"target", {{"instance", "leader"}}}},
+           nlohmann::json{{"label", "hold"}, {"type", "stay"}}})}});
+  const std::filesystem::path temp = scenarioTempPath("follow-target");
+  writeScenario(document, temp);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(temp.string()).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  std::filesystem::remove(temp);
+
+  // The leader: flagged, never dropped.
+  REQUIRE(session.placements().size() == 2);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[0].error.find("unknown room") !=
+          std::string::npos);
+
+  // The follower: spawned, the follow objective flagged (the follow
+  // target is a name that resolves to no live character).
+  REQUIRE(session.placements()[1].spawned);
+  REQUIRE(session.placements()[1].error.empty());
+  REQUIRE(session.placements()[1].objectiveError.find("unknown follow target") !=
+          std::string::npos);
+  REQUIRE(session.placements()[1].objectiveError.find("leader") !=
+          std::string::npos);
+  // Partial failure: the follow flagged, the stay still inserted — the
+  // pass continues past a failure (kNone -> StayTarget, the type that
+  // always inserts).
+  REQUIRE(session.holdings(1) != nullptr);
+  const std::vector<const ObjectiveEntry *> held =
+      heldEntries(*session.holdings(1));
+  REQUIRE(held.size() == 1);
+  REQUIRE(held[0]->instance.definition.type == ObjectiveType::kStay);
+  REQUIRE(std::holds_alternative<StayTarget>(held[0]->instance.target));
+}
+
+TEST_CASE("scenario: room removal keeps scenario placements (flagged next "
+          "apply) while manual placements drop with their room",
+          "[editor]") {
+  const std::string shipped =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  SimSession session;
+  REQUIRE(session.loadScenario(shipped).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+
+  // A manual placement in the scenario placement's room.
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "manual")));
+  REQUIRE(session.placements().size() == 2);
+
+  // Remove the room: the buffer and the session mirror each other.
+  buffer.removeRoom(0);
+  session.onRoomRemoved(0);
+  REQUIRE(session.placements().size() == 1); // The manual one dropped.
+  REQUIRE(session.placements()[0].label == "scout-1");
+
+  // The next apply flags the scenario placement — the room is gone from
+  // the buffer, and the name no longer resolves. Nothing vanished
+  // silently.
+  session.apply(buffer);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[0].error.find("unknown room") !=
+          std::string::npos);
+  REQUIRE(session.placements()[0].error.find("west") != std::string::npos);
+}
+
+TEST_CASE("scenario: a fourth objective fails insertion and flags the "
+          "placement",
+          "[editor]") {
+  // The set holds three (primary + two secondaries): the fourth insertion
+  // refuses rather than evicting, and the keep-and-flag rule flags it —
+  // the placement lives, the overflow objective is named.
+  nlohmann::json document = completedMoveJson();
+  document["instances"][0]["objectives"] = nlohmann::json::array({
+      nlohmann::json{{"label", "one"},
+                     {"type", "investigate"},
+                     {"target", {{"point", {15.0, 5.0}}}}},
+      nlohmann::json{{"label", "two"},
+                     {"type", "investigate"},
+                     {"target", {{"point", {15.0, 5.0}}}}},
+      nlohmann::json{{"label", "three"},
+                     {"type", "investigate"},
+                     {"target", {{"point", {15.0, 5.0}}}}},
+      nlohmann::json{{"label", "four"},
+                     {"type", "investigate"},
+                     {"target", {{"point", {15.0, 5.0}}}}}});
+  // The assertion rides along (the loader validates assertion references;
+  // evaluation is SIM-090's job).
+  document["assertions"][0]["objective"] = "one";
+  const std::filesystem::path temp = scenarioTempPath("insertion-full");
+  writeScenario(document, temp);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(temp.string()).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  std::filesystem::remove(temp);
+
+  const AgentPlacement &placement = session.placements()[0];
+  REQUIRE(placement.spawned); // Kept, never dropped.
+  REQUIRE(placement.objectiveError.find("insertion failed") !=
+          std::string::npos);
+  REQUIRE(placement.objectiveError.find("four") != std::string::npos);
+  REQUIRE(session.holdings(0)->heldCount() == 3);
 }
