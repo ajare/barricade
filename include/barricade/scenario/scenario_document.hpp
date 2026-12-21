@@ -2,16 +2,17 @@
 
 /// \file
 /// \brief The parsed, validated in-memory representation of a scenario
-/// (SIM-038). Design: docs/proposals/
+/// (SIM-038; lifted into the core in SIM-088). Design: docs/proposals/
 /// sim-038-character-differentiation-scenarios.md.
 ///
 /// A \c ScenarioDocument is pure data. The loader (scenario_loader.hpp) fills
-/// it from a \c .json file and validates it fail-closed; the runner consumes it
-/// to build a world, run it, and evaluate the assertions. It deliberately holds
-/// **no engine types** — attribute/trait/objective values are plain integers,
-/// strings and enums here and are converted at the runner's edges — so this
-/// header depends on nothing but the standard library and the format stays
-/// testable in isolation.
+/// it from a \c .json file and validates it fail-closed; clients (the scenario
+/// runner, the editor's session) consume it to build a world, run it, and
+/// evaluate the assertions. It deliberately holds **no engine types** —
+/// attribute/trait/objective values are plain integers, strings and enums here
+/// and are converted at each client's edges — so this header depends on nothing
+/// but the standard library: a client that only consumes the document types
+/// never pays for the JSON parser, and the format stays testable in isolation.
 
 #include <cstdint>
 #include <string>

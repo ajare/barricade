@@ -53,6 +53,13 @@ add_executable(barricade_tests
   test_perception.cpp
   test_knowledge.cpp
   test_simulation.cpp
+  test_scenario_format.cpp
+)
+
+# SIM-088: the scenario format's guards run in the ungated default build —
+# the format is core, so the loader/evaluator tests need no tools enabled.
+target_compile_definitions(barricade_tests PRIVATE
+  BARRICADE_SCENARIO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/scenarios"
 )
 
 target_link_libraries(barricade_tests PRIVATE

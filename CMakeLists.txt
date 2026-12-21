@@ -44,9 +44,17 @@ add_compile_options(-Wall -Wextra)
 # barricade_core: simulation core (platform-independent, no UI/rendering deps)
 #
 # Explicit source list; no globbing. Add new .cpp files here as they appear.
+#
+# SIM-088: the scenario format's shared seams (document, loader, verdict
+# evaluator) live here — the format is a client-facing contract, so every
+# client (the runner, the editor, future tools) consumes one site. The loader
+# is the only JSON consumer, so nlohmann_json is a PUBLIC dependency of the
+# core; the document header itself stays pure standard library.
 # ---------------------------------------------------------------------------
 add_library(barricade_core STATIC
   src/core/entity_registry.cpp
+  src/scenario/scenario_evaluator.cpp
+  src/scenario/scenario_loader.cpp
   src/world/action_executor.cpp
   src/world/blueprint.cpp
   src/world/character.cpp
@@ -78,7 +86,7 @@ add_library(barricade_core STATIC
   src/world/random_service.cpp
 )
 target_include_directories(barricade_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(barricade_core PUBLIC entt)
+target_link_libraries(barricade_core PUBLIC entt nlohmann_json)
 target_compile_features(barricade_core PUBLIC cxx_std_20)
 
 # ---------------------------------------------------------------------------
@@ -101,8 +109,8 @@ target_include_directories(catch2 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_pa
 # Vendored nlohmann/json v3.11.3 (single header). See third_party/nlohmann/
 # VERSION + the imgui MANIFEST.sha256 convention. Header-only consumption;
 # included as <nlohmann/json.hpp>, so the include root is third_party/. This
-# lives at the root (not under tools/) because both the blueprint editor and
-# the scenario runner consume it.
+# lives at the root (not under tools/) because the core's scenario loader and
+# the blueprint editor consume it.
 # ---------------------------------------------------------------------------
 add_library(nlohmann_json INTERFACE)
 target_include_directories(nlohmann_json INTERFACE

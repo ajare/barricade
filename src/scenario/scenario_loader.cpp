@@ -1,6 +1,7 @@
-// The scenario loader: the one door into the format (SIM-038, D1/D2/D6).
+// The scenario loader: the one door into the format (SIM-038, D1/D2/D6;
+// lifted into the core in SIM-088).
 
-#include "scenario_loader.hpp"
+#include "barricade/scenario/scenario_loader.hpp"
 
 #include <nlohmann/json.hpp>
 

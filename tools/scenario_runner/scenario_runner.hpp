@@ -1,23 +1,17 @@
 #pragma once
 /// \file
-/// \brief Runs a validated scenario against the engine and evaluates its
-///        assertions (SIM-038).
+/// \brief Runs a validated scenario against the engine (SIM-038). The format's
+///        document, loader and verdict evaluator are shared core seams
+///        (SIM-088: barricade/scenario/), so what remains here is the
+///        world-build recipe and the run loop — the one part that is
+///        deliberately per-consumer.
 
-#include "scenario_document.hpp"
+#include "barricade/scenario/scenario_evaluator.hpp"
 
 #include <string>
 #include <vector>
 
 namespace barricade::scenario {
-
-/// The verdict for a single assertion, plus what was actually observed.
-struct AssertionResult {
-  std::string instance;   ///< Instance name the assertion targets.
-  std::string objective;  ///< Objective label the assertion targets.
-  Outcome expect = Outcome::kCompleted;
-  bool passed = false;
-  std::string detail;  ///< Human-readable note on what was seen.
-};
 
 /// The outcome of running a whole scenario.
 struct RunResult {

@@ -1,8 +1,9 @@
 #pragma once
 
 /// \file
-/// \brief The one door into the scenario format (SIM-038, D1): JSON text →
-/// validated \c ScenarioDocument, or a list of reasons it was rejected.
+/// \brief The one door into the scenario format (SIM-038, D1; lifted into the
+/// core in SIM-088): JSON text → validated \c ScenarioDocument, or a list of
+/// reasons it was rejected.
 ///
 /// The loader is deliberately the only place that knows the JSON shape. It is
 /// **fail-closed** (D2): an unrecognised executable construct — an unknown
@@ -11,7 +12,7 @@
 /// error that names the construct and lists the supported vocabulary. Required
 /// fields are required (D8): nothing is defaulted in code.
 
-#include "scenario_document.hpp"
+#include "barricade/scenario/scenario_document.hpp"
 
 #include <string>
 #include <vector>

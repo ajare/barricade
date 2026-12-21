@@ -1,10 +1,13 @@
 # Character-differentiation scenarios
 
 SIM-038 adds a declarative way to describe a small, deterministic simulation run
-and assert what became of each objective a character was given. The runner is
-`barricade_scenario` (`tools/scenario_runner/`); like the blueprint editor it is
-gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**), so the default build is
-unaffected.
+and assert what became of each objective a character was given. The format's
+rules live in the core (SIM-088: `include/barricade/scenario/`, `src/scenario/`)
+— the scenario format is a client-facing contract, so every client consumes one
+site. The runner is `barricade_scenario` (`tools/scenario_runner/`); like the
+blueprint editor it is gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**),
+so the default build is unaffected — but the format itself, and its loader and
+verdict tests, are always built (see [Code layout](#code-layout)).
 
 A scenario is a test of the **decision layer**. You author a cast of characters
 (attributes and personality), place them in a blueprint's rooms with an explicit
@@ -125,7 +128,7 @@ with the given objective and `rejected` could never occur.
 that cannot plan never engages a plan, and `failPlan` records only against an
 engaged one, so a never-plannable objective publishes no event at all (SIM-026
 deliberate silence: the verdict is the finding, reported by the return value and
-the why-log). The runner therefore observes it in the decision diagnostics — a
+the why-log). The shared evaluator observes it in the decision diagnostics — a
 reconciliation record whose primary is the given objective and whose replan
 result is `kPlannerNoPlan`. As with `planFailed`, a later completion voids the
 expectation: `noPlan` asserts the planner never got off the ground, not that it
@@ -177,3 +180,24 @@ objective and is expected to carry it out:
   ]
 }
 ```
+
+## Code layout
+
+The format is a client-facing contract, so its rules live in the core (SIM-088)
+rather than behind a tooling library — the headless runner today, the editor's
+scenario integration next (SIM-089/090/091), and any future client all consume
+one site:
+
+| Seam | Site | Role |
+|---|---|---|
+| Document | `include/barricade/scenario/scenario_document.hpp` | The parsed, validated scenario as pure data. No engine types, no JSON — standard library only, so a client that only reads documents never pays for the parser. |
+| Loader | `include/barricade/scenario/scenario_loader.hpp`, `src/scenario/scenario_loader.cpp` | The one door into the format: JSON text → validated document, fail-closed, blueprint-path resolution. The only JSON consumer, which is why `nlohmann_json` is a PUBLIC dependency of `barricade_core`. |
+| Evaluator | `include/barricade/scenario/scenario_evaluator.hpp`, `src/scenario/scenario_evaluator.cpp` | The four verdict rules and the per-turn primary tracking (`PrimaryTracker`), in one site. Pure with respect to the world-build: it consumes evidence a client collected while running (bindings, events, tracking) plus the world only for the `noPlan` scan. Verdict detail strings are pinned by tests — they are the runner's verdict output, so a reword is a behaviour change. |
+| Runner | `tools/scenario_runner/` | The CLI + the world-build recipe + the run loop. Deliberately per-consumer: the runner builds through `SimHarness`, the editor through `SimSession` — two world owners, so the build is not shared (lifting it would drag test support into the core). Gated behind `BARRICADE_BUILD_TOOLS` like the editor. |
+
+Tests: `tests/test_scenario_format.cpp` is the format's drift guard and runs in
+the ungated default build (the format is core, so no tools need be enabled) —
+the shipped files' parse is pinned file by file, every fail-closed branch is
+pinned by name, and the evaluator's verdicts and detail strings are pinned
+branch by branch. The end-to-end parity guard remains the `scenario_*` CTest
+registrations, which run the runner binary over `tests/scenarios/`.

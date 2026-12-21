@@ -8,8 +8,8 @@
 //   1  at least one assertion failed
 //   2  the scenario could not be loaded or the world could not be built/run
 
-#include "scenario_document.hpp"
-#include "scenario_loader.hpp"
+#include "barricade/scenario/scenario_document.hpp"
+#include "barricade/scenario/scenario_loader.hpp"
 #include "scenario_runner.hpp"
 
 #include <iostream>

@@ -8,10 +8,8 @@
 #include "barricade/world/attribute.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
-#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/decision_loop.hpp"
 #include "barricade/world/events.hpp"
-#include "barricade/world/plan_manager.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/objective.hpp"
 #include "barricade/world/objective_manager.hpp"
@@ -30,7 +28,6 @@
 
 #include <array>
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -162,11 +159,9 @@ RunResult runScenario(const ScenarioDocument &document) {
   }
 
   // -- 6. Spawn every instance and seed its state. -------------------------
-  struct InstanceRuntime {
-    CharacterId character = invalidId<CharacterId>();
-    std::map<std::string, ObjectiveId> objectiveIds;  // label -> id
-  };
-  std::vector<InstanceRuntime> runtimes(document.instances.size());
+  // The bindings (spawned character + label→id per instance) are the
+  // evaluator's evidence; they run parallel to document.instances (SIM-088).
+  std::vector<InstanceBindings> bindings(document.instances.size());
   std::map<std::string, CharacterId> characterByInstance;
 
   for (std::size_t i = 0; i < document.instances.size(); ++i) {
@@ -189,7 +184,7 @@ RunResult runScenario(const ScenarioDocument &document) {
       result.errors.push_back("instance \"" + instance.name + "\": spawn failed");
       continue;
     }
-    runtimes[i].character = character;
+    bindings[i].character = character;
     characterByInstance[instance.name] = character;
 
     // Seed the initial state. The only write paths are the delta appliers, so
@@ -217,7 +212,7 @@ RunResult runScenario(const ScenarioDocument &document) {
   // already in the world, whatever the declaration order.
   for (std::size_t i = 0; i < document.instances.size(); ++i) {
     const Instance &instance = document.instances[i];
-    if (runtimes[i].character == invalidId<CharacterId>()) {
+    if (bindings[i].character == invalidId<CharacterId>()) {
       continue;  // Spawn failed; the error was already recorded.
     }
     for (const Objective &objective : instance.objectives) {
@@ -263,163 +258,38 @@ RunResult runScenario(const ScenarioDocument &document) {
       definition.type = engineType(objective.type);
       ObjectiveId objectiveId;
       const ObjectiveInsertResult inserted = world.objectives().insertObjective(
-          world, runtimes[i].character, definition, target, ObjectiveSource::kPlayer,
+          world, bindings[i].character, definition, target, ObjectiveSource::kPlayer,
           kPlayerOrderPriority, objectiveId);
       if (inserted != ObjectiveInsertResult::kInserted) {
         result.errors.push_back("objective \"" + objective.label + "\": insertion failed");
         continue;
       }
-      runtimes[i].objectiveIds[objective.label] = objectiveId;
+      bindings[i].objectives[objective.label] = objectiveId;
     }
   }
 
   // -- 8. Run, tracking which objective (if any) is committed each turn. ---
-  // A "rejected" outcome is only observable while it happens: a personal
-  // objective that is committed and later completed clears the primary slot.
-  // So we sample the committed set after every step rather than once at the
-  // end.
-  std::vector<std::set<ObjectiveId>> primarySeen(runtimes.size());
-  std::vector<bool> internalSeen(runtimes.size(), false);
+  // The per-turn sampling the "rejected" verdict needs is the shared
+  // PrimaryTracker (SIM-088): sample after every step rather than once at the
+  // end, because a committed objective that later completes clears the slot.
+  PrimaryTracker tracking(document.instances.size());
   for (int turn = 0; turn < document.turnLimit; ++turn) {
     if (!ok(harness.step())) {
       result.errors.push_back("simulation step failed at turn " + std::to_string(turn));
       break;
     }
-    for (std::size_t i = 0; i < runtimes.size(); ++i) {
-      if (runtimes[i].character == invalidId<CharacterId>()) {
-        continue;
-      }
-      const ObjectiveSet *set = world.objectives().findSet(world, runtimes[i].character);
-      if (set == nullptr || !set->primary.has_value()) {
-        continue;
-      }
-      const ObjectiveInstance &primary = set->primary->instance;
-      primarySeen[i].insert(primary.id);
-      if (primary.source == ObjectiveSource::kInternal) {
-        internalSeen[i] = true;
-      }
-    }
+    tracking.observe(world, bindings);
   }
 
   // -- 9. Evaluate the assertions. -----------------------------------------
+  // The verdict rules live in the shared evaluator (SIM-088), not here: the
+  // runner supplies the evidence it collected while running.
   const std::vector<ObjectiveCompleted> completedEvents =
       harness.recorder().ofType<ObjectiveCompleted>();
-  const std::vector<PlanFailed> planFailedEvents = harness.recorder().ofType<PlanFailed>();
-
-  for (const Assertion &assertion : document.assertions) {
-    AssertionResult verdict;
-    verdict.instance = assertion.instance;
-    verdict.objective = assertion.objective;
-    verdict.expect = assertion.expect;
-
-    std::size_t instanceIndex = document.instances.size();
-    for (std::size_t i = 0; i < document.instances.size(); ++i) {
-      if (document.instances[i].name == assertion.instance) {
-        instanceIndex = i;
-        break;
-      }
-    }
-    ObjectiveId objectiveId = invalidId<ObjectiveId>();
-    if (instanceIndex < runtimes.size()) {
-      const auto it = runtimes[instanceIndex].objectiveIds.find(assertion.objective);
-      if (it != runtimes[instanceIndex].objectiveIds.end()) {
-        objectiveId = it->second;
-      }
-    }
-    if (objectiveId == invalidId<ObjectiveId>()) {
-      verdict.passed = false;
-      verdict.detail = "objective not found";
-      result.assertions.push_back(verdict);
-      continue;
-    }
-
-    bool completed = false;
-    for (const ObjectiveCompleted &event : completedEvents) {
-      if (event.objective == objectiveId) {
-        completed = true;
-        break;
-      }
-    }
-    bool planFailed = false;
-    for (const PlanFailed &event : planFailedEvents) {
-      if (event.objective == objectiveId) {
-        planFailed = true;
-        break;
-      }
-    }
-
-    bool passed = false;
-    switch (assertion.expect) {
-      case Outcome::kCompleted:
-        passed = completed;
-        verdict.detail = completed ? "objective completed" : "objective was not completed";
-        break;
-      case Outcome::kPlanFailed:
-        // A failed plan is re-plannable, so a later completion would make this
-        // ambiguous; require a failure and no completion.
-        passed = planFailed && !completed;
-        verdict.detail = planFailed ? "plan failed" : "plan did not fail";
-        break;
-      case Outcome::kRejected: {
-        const bool givenWasPrimary =
-            instanceIndex < primarySeen.size() && primarySeen[instanceIndex].count(objectiveId) != 0;
-        const bool internalWasPrimary = instanceIndex < internalSeen.size() && internalSeen[instanceIndex];
-        passed = internalWasPrimary && !givenWasPrimary;
-        if (passed) {
-          verdict.detail = "a personal objective was committed instead";
-        } else if (givenWasPrimary) {
-          verdict.detail = "the given objective was committed";
-        } else {
-          verdict.detail = "no personal objective was ever committed";
-        }
-        break;
-      }
-      case Outcome::kNoPlan: {
-        // The planner's no-plan verdict is not an event: a never-plannable
-        // objective engages no plan, and failPlan records only against an
-        // engaged one, so nothing is published there (SIM-026's deliberate
-        // silence — the verdict is the finding, reported by the return value
-        // and the why-log). It rides the decision diagnostics instead: the
-        // reconciliation record carries the replan result. Scan the agent's
-        // history for a row about THIS objective whose replan answered
-        // kPlannerNoPlan. The ring is bounded, but the verdict repeats every
-        // turn while the objective stays unplannable, so the recent window
-        // carries it; a later completion voids the expectation, exactly as
-        // for planFailed.
-        bool noPlanSeen = false;
-        const auto charIt = characterByInstance.find(assertion.instance);
-        if (charIt != characterByInstance.end()) {
-          for (const auto &ref : world.diagnostics().history(charIt->second)) {
-            const DiagnosticRecord &rec = ref.get();
-            if (rec.kind != DiagnosticKind::kPlanReconciliation ||
-                !rec.plan.has_value()) {
-              continue;
-            }
-            const PlanReconciliationRecord &row = *rec.plan;
-            if (!row.primary.has_value() || *row.primary != objectiveId) {
-              continue;
-            }
-            if (row.replan.has_value() &&
-                *row.replan == PlanReplanResult::kPlannerNoPlan) {
-              noPlanSeen = true;
-              break;
-            }
-          }
-        }
-        passed = noPlanSeen && !completed;
-        if (passed) {
-          verdict.detail = "the planner's no-plan verdict was recorded";
-        } else if (noPlanSeen) {
-          verdict.detail = "a no-plan verdict occurred, but the objective completed";
-        } else {
-          verdict.detail = "no no-plan verdict was recorded";
-        }
-        break;
-      }
-    }
-    verdict.passed = passed;
-    result.assertions.push_back(verdict);
-  }
+  const std::vector<PlanFailed> planFailedEvents =
+      harness.recorder().ofType<PlanFailed>();
+  result.assertions = evaluateVerdicts(world, document, bindings,
+                                       completedEvents, planFailedEvents, tracking);
 
   return result;
 }
