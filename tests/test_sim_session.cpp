@@ -15,6 +15,7 @@
 
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/perception.hpp"
@@ -71,6 +72,79 @@ bool bitsEqual(float a, float b) {
   std::memcpy(&ua, &a, sizeof(ua));
   std::memcpy(&ub, &b, sizeof(ub));
   return ua == ub;
+}
+
+/// Bit-exact equality of two utility scores (the house memcmp shape,
+/// extended to the per-factor accounting): total and every factor's raw,
+/// weight and weighted.
+bool scoresBitEqual(const UtilityScore &a, const UtilityScore &b) {
+  if (!bitsEqual(a.total, b.total)) {
+    return false;
+  }
+  for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+    if (!bitsEqual(a.factors[f].raw, b.factors[f].raw) ||
+        !bitsEqual(a.factors[f].weight, b.factors[f].weight) ||
+        !bitsEqual(a.factors[f].weighted, b.factors[f].weighted)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Bit-exact equality of two scored sets — the mirror contract included
+/// (same sizes, held-then-generated, index-aligned).
+bool scoreSetsBitEqual(const ObjectiveScoreSet &a,
+                       const ObjectiveScoreSet &b) {
+  if (a.held.size() != b.held.size() ||
+      a.generated.size() != b.generated.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.held.size(); ++i) {
+    if (!scoresBitEqual(a.held[i], b.held[i])) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < a.generated.size(); ++i) {
+    if (!scoresBitEqual(a.generated[i], b.generated[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// True when two scores agree bit-for-bit on every factor except \c skip
+/// (the "one domain moved, the rest did not" pin).
+bool factorsAgreeExcept(const UtilityScore &a, const UtilityScore &b,
+                        std::size_t skip) {
+  for (std::size_t f = 0; f < kUtilityFactorCount; ++f) {
+    if (f == skip) {
+      continue;
+    }
+    if (!bitsEqual(a.factors[f].raw, b.factors[f].raw) ||
+        !bitsEqual(a.factors[f].weighted, b.factors[f].weighted)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// A hand-built one-entry set (the fail-safe battery needs a set that
+/// exists without a world): one kInvestigate at \c priority, primary
+/// slot. The scorer reads only the definition, target, priority and slot
+/// — ids, status and timestamps are never consulted, so placeholder
+/// values are honest here.
+ObjectiveCandidateSet handSet(float priority) {
+  const ObjectiveDefinition definition{ObjectiveType::kInvestigate, 0.0f,
+                                       0.5f,
+                                       ObjectivePersistence::kPersistent};
+  const ObjectiveInstance instance{ObjectiveId{1}, CharacterId{2}, definition,
+                                   PointTarget{{1.0f, 1.0f}},
+                                   ObjectiveStatus::kActive, 0.0f,
+                                   ObjectiveSource::kPlayer, SimTimePoint{}};
+  ObjectiveCandidateSet set;
+  set.held.push_back(
+      ObjectiveEntry{instance, priority, ObjectiveSlot::kPrimary});
+  return set;
 }
 
 } // namespace
@@ -1065,8 +1139,10 @@ TEST_CASE("session: the decision chain runs end to end", "[editor]") {
     REQUIRE(set.generated.empty());
 
     // Score: index-aligned, the secondary's higher priority outweighing
-    // the incumbent's commitment standing.
-    const ObjectiveScoreSet scored = session.scoreCandidates(set);
+    // the incumbent's commitment standing. (SIM-084: through agent 0's
+    // real context - an unauthored Observer with no relationships, so the
+    // numbers are the same neutral ones the pure signature answered.)
+    const ObjectiveScoreSet scored = session.scoreCandidates(0, set);
     REQUIRE(scored.held.size() == 2);
     REQUIRE(scored.held[1].total > scored.held[0].total);
 
@@ -1127,8 +1203,16 @@ TEST_CASE("session: the decision surface fails safe without world or agent",
   REQUIRE(session.commitDecision(0, SelectionDecision{}) ==
           SelectionCommitResult::kFailed);
   REQUIRE(session.runDecisionChain(0).reason == SelectionReason::kNoCandidates);
+  // The staged Score's fail-safe step (SIM-084): without a world the
+  // context cannot resolve, and the answer is the fail-closed neutral
+  // context itself - bit-identical to the pure score, never a crash and
+  // never a dressed-up guess.
+  const ObjectiveCandidateSet probeSet = handSet(0.5f);
+  REQUIRE(scoreSetsBitEqual(session.scoreCandidates(0, probeSet),
+                            scoreObjectiveSet(probeSet)));
 
-  // Compiled, but out-of-range and unspawned indices answer the same way.
+  // Compiled, but an out-of-range index answers the same way (the
+  // unspawned placement's step lives in the neutral-context case below).
   EditBuffer buffer;
   buffer.addRoom("a", square(0, 0, 10, 10));
   session.apply(buffer);
@@ -1146,6 +1230,521 @@ TEST_CASE("session: the decision surface fails safe without world or agent",
           ObjectiveInsertResult::kInvalidOwner);
   REQUIRE(session.commitDecision(99, SelectionDecision{}) ==
           SelectionCommitResult::kFailed);
+  REQUIRE(scoreSetsBitEqual(session.scoreCandidates(99, probeSet),
+                            scoreObjectiveSet(probeSet)));
+}
+
+// ---------------------------------------------------------------------------
+// The staged Score's decision context (SIM-084).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: the staged Score scores through the agent's real state",
+          "[editor]") {
+  // SIM-084: the staged probe resolves the agent's decision context exactly
+  // as the chain tier does, so the factor table shows what the turn's real
+  // decision sees. The pins are the acceptance criteria's: fear damps risk
+  // against a neutral twin (kFearRiskDamping), authored bravery/
+  // leadership/personality modulate their domains, condition strain
+  // modulates effort - and every neutral input is x 1.0f exactly, so the
+  // factors no domain touches stay bit-identical (the M3 house rule).
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 20, 10));
+
+  // The authored definitions (SIM-074's catalog path), one domain off
+  // neutral at a time: bold (bravery 100), timid (bravery 0), leader
+  // (leadership 100), dare (risk preference +100), wary (caution +100).
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  traits.fill(kNeutralPersonalityTendency);
+
+  std::array<AttributeValue, kAttributeCount> boldAttributes = attributes;
+  boldAttributes[static_cast<std::size_t>(AttributeKind::kBravery)] = 100;
+  const std::optional<std::size_t> boldDef =
+      session.addCharacterDefinition("Bold", boldAttributes, traits);
+  REQUIRE(boldDef.has_value());
+  std::array<AttributeValue, kAttributeCount> timidAttributes = attributes;
+  timidAttributes[static_cast<std::size_t>(AttributeKind::kBravery)] = 0;
+  const std::optional<std::size_t> timidDef =
+      session.addCharacterDefinition("Timid", timidAttributes, traits);
+  REQUIRE(timidDef.has_value());
+  std::array<AttributeValue, kAttributeCount> leaderAttributes = attributes;
+  leaderAttributes[static_cast<std::size_t>(AttributeKind::kLeadership)] =
+      100;
+  const std::optional<std::size_t> leaderDef =
+      session.addCharacterDefinition("Leader", leaderAttributes, traits);
+  REQUIRE(leaderDef.has_value());
+  std::array<PersonalityTendency, kPersonalityTraitCount> dareTraits = traits;
+  dareTraits[static_cast<std::size_t>(
+      PersonalityTraitKind::kRiskPreference)] = 100;
+  const std::optional<std::size_t> dareDef =
+      session.addCharacterDefinition("Dare", attributes, dareTraits);
+  REQUIRE(dareDef.has_value());
+  std::array<PersonalityTendency, kPersonalityTraitCount> waryTraits = traits;
+  waryTraits[static_cast<std::size_t>(
+      PersonalityTraitKind::kCaution)] = 100;
+  const std::optional<std::size_t> waryDef =
+      session.addCharacterDefinition("Wary", attributes, waryTraits);
+  REQUIRE(waryDef.has_value());
+
+  session.apply(buffer);
+  // scared (seeded fear 100), calm (the neutral twin), bold, timid, leader,
+  // followed (the follow target), dare, wary, tired (seeded fatigue 100),
+  // healthy (the condition twin), ltwin (the leadership twin).
+  REQUIRE(ok(session.placeAgent(0, {2, 4}, "scared")));
+  REQUIRE(ok(session.placeAgent(0, {5, 4}, "calm")));
+  REQUIRE(ok(session.placeAgent(0, {8, 4}, "bold", *boldDef)));
+  REQUIRE(ok(session.placeAgent(0, {11, 4}, "timid", *timidDef)));
+  REQUIRE(ok(session.placeAgent(0, {14, 4}, "leader", *leaderDef)));
+  REQUIRE(ok(session.placeAgent(0, {17, 4}, "followed")));
+  REQUIRE(ok(session.placeAgent(0, {2, 8}, "dare", *dareDef)));
+  REQUIRE(ok(session.placeAgent(0, {5, 8}, "wary", *waryDef)));
+  REQUIRE(ok(session.placeAgent(0, {8, 8}, "tired")));
+  REQUIRE(ok(session.placeAgent(0, {11, 8}, "healthy")));
+  REQUIRE(ok(session.placeAgent(0, {14, 8}, "ltwin")));
+
+  // The seeds (SIM-075's path): scared's fear 100 is fraction 1.0 exactly;
+  // tired's fatigue 100 (health 100) is strain 1.0 exactly.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{100, 100, 0})));
+  REQUIRE(ok(session.seedState(8, AgentStateSeed{0, 100, 100})));
+
+  // The risk-positive objective the fear/bravery/personality agents share
+  // (kInvestigate: risk prior 0.6), the social type the leadership pair
+  // shares (kFollow on the same agent), and the condition pair's exerting
+  // + non-exerting holdings.
+  const ObjectiveDefinition investigateDef{
+      ObjectiveType::kInvestigate, 0.0f, 0.5f, ObjectivePersistence::kPersistent};
+  const PointTarget somewhere{{1.0f, 1.0f}};
+  for (const std::size_t i : {0, 1, 2, 3, 6, 7}) {
+    ObjectiveId id{};
+    REQUIRE(session.issueObjective(i, investigateDef, somewhere, 0.5f, id) ==
+            ObjectiveInsertResult::kInserted);
+  }
+  const ObjectiveDefinition followDef{ObjectiveType::kFollow, 0.0f, 0.5f,
+                                      ObjectivePersistence::kPersistent};
+  const EntityTarget followedTarget{
+      static_cast<EntityId>(session.placements()[5].character)};
+  for (const std::size_t i : {4, 10}) {
+    ObjectiveId id{};
+    REQUIRE(session.issueObjective(i, followDef, followedTarget, 0.5f, id) ==
+            ObjectiveInsertResult::kInserted);
+  }
+  const ObjectiveDefinition stayDef{ObjectiveType::kStay, 0.0f, 0.5f,
+                                    ObjectivePersistence::kPersistent};
+  for (const std::size_t i : {8, 9}) {
+    ObjectiveId id{};
+    REQUIRE(session.issueObjective(i, investigateDef, somewhere, 0.5f, id) ==
+            ObjectiveInsertResult::kInserted);
+    REQUIRE(session.issueObjective(i, stayDef, StayTarget{}, 0.5f, id) ==
+            ObjectiveInsertResult::kInserted);
+  }
+
+  const std::size_t riskFactor =
+      static_cast<std::size_t>(UtilityFactor::kRisk);
+  const std::size_t benefitFactor =
+      static_cast<std::size_t>(UtilityFactor::kExpectedBenefit);
+  const std::size_t effortFactor =
+      static_cast<std::size_t>(UtilityFactor::kTimeEffort);
+
+  const ObjectiveScoreSet scaredScores =
+      session.scoreCandidates(0, session.collectCandidates(0));
+  const ObjectiveScoreSet calmScores =
+      session.scoreCandidates(1, session.collectCandidates(1));
+
+  // (a) Fear damps risk against the neutral twin - pinned exactly: fear 100
+  // is fraction 1.0, the damping factor (1 - 1.0 x kFearRiskDamping) is
+  // 0.25 exactly, and a multiply by a power of two is exact - the scared
+  // agent's risk raw is the calm twin's quarter, bit for bit. Fear touches
+  // risk alone: every other factor is bit-identical (both agents are
+  // otherwise neutral - Observer definitions, healthy, point target, no
+  // relationships).
+  REQUIRE(scaredScores.held.size() == 1);
+  REQUIRE(calmScores.held.size() == 1);
+  REQUIRE(bitsEqual(scaredScores.held[0].factors[riskFactor].raw,
+                    calmScores.held[0].factors[riskFactor].raw *
+                        (1.0f - 1.0f * kFearRiskDamping)));
+  REQUIRE(factorsAgreeExcept(scaredScores.held[0], calmScores.held[0],
+                             riskFactor));
+  REQUIRE(scaredScores.held[0].total < calmScores.held[0].total);
+
+  // (b) Authored bravery modulates the risk domain (the centred mapping):
+  // bravery 100 -> x (1 + kBraveryRiskWeight), bravery 0 -> x (1 -
+  // kBraveryRiskWeight), against the same neutral twin. "Bravery damps,
+  // never makes immune" (SIM-036): both stay positive.
+  const ObjectiveScoreSet boldScores =
+      session.scoreCandidates(2, session.collectCandidates(2));
+  const ObjectiveScoreSet timidScores =
+      session.scoreCandidates(3, session.collectCandidates(3));
+  const float braveMod =
+      1.0f + (attributeFraction(static_cast<AttributeValue>(100)) - 0.5f) *
+                 2.0f * kBraveryRiskWeight;
+  const float timidMod =
+      1.0f + (attributeFraction(static_cast<AttributeValue>(0)) - 0.5f) *
+                 2.0f * kBraveryRiskWeight;
+  REQUIRE(bitsEqual(boldScores.held[0].factors[riskFactor].raw,
+                    calmScores.held[0].factors[riskFactor].raw * braveMod));
+  REQUIRE(bitsEqual(timidScores.held[0].factors[riskFactor].raw,
+                    calmScores.held[0].factors[riskFactor].raw * timidMod));
+  REQUIRE(boldScores.held[0].factors[riskFactor].raw > 0.0f);
+  REQUIRE(timidScores.held[0].factors[riskFactor].raw > 0.0f);
+  REQUIRE(factorsAgreeExcept(boldScores.held[0], calmScores.held[0],
+                             riskFactor));
+  REQUIRE(factorsAgreeExcept(timidScores.held[0], calmScores.held[0],
+                             riskFactor));
+
+  // (c) Authored leadership modulates the social benefit domain: the
+  // leader and a neutral twin both follow the same agent; only the
+  // leader's benefit moves (kLeadershipSocialBenefitWeight, centred).
+  const ObjectiveScoreSet leaderScores =
+      session.scoreCandidates(4, session.collectCandidates(4));
+  const ObjectiveScoreSet ltwinScores =
+      session.scoreCandidates(10, session.collectCandidates(10));
+  const float leaderMod =
+      1.0f + (attributeFraction(static_cast<AttributeValue>(100)) - 0.5f) *
+                 2.0f * kLeadershipSocialBenefitWeight;
+  REQUIRE(bitsEqual(leaderScores.held[0].factors[benefitFactor].raw,
+                    ltwinScores.held[0].factors[benefitFactor].raw *
+                        leaderMod));
+  REQUIRE(factorsAgreeExcept(leaderScores.held[0], ltwinScores.held[0],
+                             benefitFactor));
+
+  // (d) Authored personality modulates the risk domain: a risk-preference
+  // +100 character raises it (kRiskPreferenceRiskWeight), a caution +100
+  // character lowers it (kCautionRiskWeight) - same twin, same pins.
+  const ObjectiveScoreSet dareScores =
+      session.scoreCandidates(6, session.collectCandidates(6));
+  const ObjectiveScoreSet waryScores =
+      session.scoreCandidates(7, session.collectCandidates(7));
+  const float dareMod =
+      1.0f + tendencyFraction(static_cast<PersonalityTendency>(100)) *
+                 kRiskPreferenceRiskWeight;
+  const float waryMod =
+      1.0f - tendencyFraction(static_cast<PersonalityTendency>(100)) *
+                 kCautionRiskWeight;
+  REQUIRE(bitsEqual(dareScores.held[0].factors[riskFactor].raw,
+                    calmScores.held[0].factors[riskFactor].raw * dareMod));
+  REQUIRE(bitsEqual(waryScores.held[0].factors[riskFactor].raw,
+                    calmScores.held[0].factors[riskFactor].raw * waryMod));
+  REQUIRE(factorsAgreeExcept(dareScores.held[0], calmScores.held[0],
+                             riskFactor));
+  REQUIRE(factorsAgreeExcept(waryScores.held[0], calmScores.held[0],
+                             riskFactor));
+
+  // (e) Condition strain modulates effort - the exerting type only:
+  // fatigue 100 (health 100) is strain 1.0, the modulation (1 - 1.0 x
+  // kConditionEffortWeight) is 0.25 exactly; the non-exerting type is
+  // untouched (bit-identical effort). Slot order: investigate (primary)
+  // first, stay (secondary) second.
+  const ObjectiveCandidateSet tiredSet = session.collectCandidates(8);
+  REQUIRE(tiredSet.held.size() == 2);
+  REQUIRE(tiredSet.held[0].instance.definition.type ==
+          ObjectiveType::kInvestigate);
+  REQUIRE(tiredSet.held[1].instance.definition.type == ObjectiveType::kStay);
+  const ObjectiveScoreSet tiredScores = session.scoreCandidates(8, tiredSet);
+  const ObjectiveScoreSet healthyScores =
+      session.scoreCandidates(9, session.collectCandidates(9));
+  REQUIRE(bitsEqual(tiredScores.held[0].factors[effortFactor].raw,
+                    healthyScores.held[0].factors[effortFactor].raw *
+                        (1.0f - 1.0f * kConditionEffortWeight)));
+  REQUIRE(bitsEqual(tiredScores.held[1].factors[effortFactor].raw,
+                    healthyScores.held[1].factors[effortFactor].raw));
+  REQUIRE(factorsAgreeExcept(tiredScores.held[0], healthyScores.held[0],
+                             effortFactor));
+  REQUIRE(factorsAgreeExcept(tiredScores.held[1], healthyScores.held[1],
+                             effortFactor));
+}
+
+TEST_CASE("session: the staged Score's affinity pull moves entity targets "
+          "only",
+          "[editor]") {
+  // SIM-084's per-candidate rule: the relationship toward an EntityTarget's
+  // agent modulates that candidate's benefit (the scorer's own public
+  // arithmetic), per candidate - not per agent, and not for room/point
+  // targets (neutral towardTarget, x 1.0f exactly, bit-identical to the
+  // pure score).
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 14, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "holder")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "buddy")));
+  REQUIRE(ok(session.placeAgent(0, {11, 5}, "stranger")));
+
+  // The holder's friendship toward buddy: 100 -> the pull is
+  // kRelationshipFriendshipWeight exactly (the other four dimensions are
+  // neutral: 0 x w is exact, and adding zero terms is exact).
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     100)));
+
+  // The holder holds three: follow->buddy (entity), investigate->point,
+  // move->room - a full set, in issue order (primary first).
+  const ObjectiveDefinition followDef{ObjectiveType::kFollow, 0.0f, 0.5f,
+                                      ObjectivePersistence::kPersistent};
+  const ObjectiveDefinition investigateDef{
+      ObjectiveType::kInvestigate, 0.0f, 0.5f,
+      ObjectivePersistence::kPersistent};
+  const ObjectiveDefinition moveDef{ObjectiveType::kMoveToLocation, 0.0f, 0.5f,
+                                    ObjectivePersistence::kPersistent};
+  ObjectiveId id{};
+  REQUIRE(session.issueObjective(
+              0, followDef,
+              EntityTarget{static_cast<EntityId>(
+                  session.placements()[1].character)},
+              0.5f, id) == ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(0, investigateDef, PointTarget{{1.0f, 1.0f}},
+                                 0.5f, id) == ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(
+              0, moveDef, RoomTarget{session.report().roomIds[0]}, 0.5f, id) ==
+          ObjectiveInsertResult::kInserted);
+
+  const ObjectiveCandidateSet set = session.collectCandidates(0);
+  REQUIRE(set.held.size() == 3);
+  const ObjectiveScoreSet scores = session.scoreCandidates(0, set);
+  const ObjectiveScoreSet pure = scoreObjectiveSet(set);
+
+  // The entity-targeted candidate: the benefit raised by the affinity pull
+  // - the scorer's own public arithmetic, bit for bit (friendship 100 is
+  // fraction 1.0; the other dimensions contribute exact zeros).
+  const std::size_t benefitFactor =
+      static_cast<std::size_t>(UtilityFactor::kExpectedBenefit);
+  const float expectedPull =
+      relationshipDimensionFraction(static_cast<RelationshipValue>(100)) *
+      kRelationshipFriendshipWeight;
+  REQUIRE(bitsEqual(scores.held[0].factors[benefitFactor].raw,
+                    pure.held[0].factors[benefitFactor].raw *
+                        (1.0f + expectedPull)));
+
+  // The room- and point-targeted candidates: bit-identical to the pure
+  // score - no relationship to consult, neutral towardTarget, x 1.0f
+  // exactly. And the entity candidate's other factors: bit-identical too -
+  // the pull touches benefit alone.
+  REQUIRE(scoresBitEqual(scores.held[1], pure.held[1]));
+  REQUIRE(scoresBitEqual(scores.held[2], pure.held[2]));
+  REQUIRE(factorsAgreeExcept(scores.held[0], pure.held[0], benefitFactor));
+
+  // Per-candidate, not per-agent: a second holder with no relationship
+  // toward the stranger scores the same follow candidate unmodulated -
+  // bit-identical to its own pure score.
+  REQUIRE(ok(session.placeAgent(0, {3, 2}, "holder2")));
+  ObjectiveId id2{};
+  REQUIRE(session.issueObjective(
+              3, followDef,
+              EntityTarget{static_cast<EntityId>(
+                  session.placements()[2].character)},
+              0.5f, id2) == ObjectiveInsertResult::kInserted);
+  const ObjectiveCandidateSet set2 = session.collectCandidates(3);
+  REQUIRE(set2.held.size() == 1);
+  REQUIRE(scoreSetsBitEqual(session.scoreCandidates(3, set2),
+                            scoreObjectiveSet(set2)));
+}
+
+TEST_CASE("session: the staged Score is bit-identical to the pure score "
+          "under a neutral context",
+          "[editor]") {
+  // SIM-084's neutral-preservation rule (the M3 house rule): an agent with
+  // neutral attributes, fear 0 and a healthy condition scores bit-
+  // identically to the pre-fix pure values - every neutral input is
+  // x 1.0f exactly at every modulation site, so the fix only bites where
+  // authored or injected state exists. The set is a real-path mix (three
+  // holdings plus a pooled candidate), so the mirror's order and index
+  // alignment are pinned too: held slots first, then generated production
+  // order.
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 14, 10));
+  buffer.addRoom("b", square(20, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "neutral")));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "followed")));
+  // The mutual belief is the generation rule's fuel (SIM-020's path).
+  session.stepPerception();
+
+  // Three holdings with distinct priorities - the alignment is observable:
+  // a swapped order would swap the totals.
+  ObjectiveId id{};
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kStay, 0.0f, 0.5f,
+                                  ObjectivePersistence::kPersistent},
+              StayTarget{}, 0.9f, id) == ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kInvestigate, 0.0f, 0.5f,
+                                  ObjectivePersistence::kPersistent},
+              PointTarget{{1.0f, 1.0f}}, 0.1f, id) ==
+          ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kMoveToLocation, 0.0f, 0.5f,
+                                  ObjectivePersistence::kPersistent},
+              RoomTarget{session.report().roomIds[0]}, 0.5f, id) ==
+          ObjectiveInsertResult::kInserted);
+  // Generation overflows into the pool: the set is full (kSlotsFull), the
+  // follow candidate lands in the pool instead of committing (the overflow
+  // path the end-to-end case's Part 1 only pinned from the other side).
+  session.runGeneration(0);
+  const ObjectiveCandidateSet set = session.collectCandidates(0);
+  REQUIRE(set.held.size() == 3);
+  REQUIRE(set.generated.size() == 1);
+
+  const ObjectiveScoreSet scored = session.scoreCandidates(0, set);
+  REQUIRE(scoreSetsBitEqual(scored, scoreObjectiveSet(set)));
+
+  // The fail-safe steps answer the same neutral context: an unspawned
+  // placement (the broken-room flag) and a registry-dead character (the
+  // stale spawned flag - only an external producer can reach it). The set's
+  // stale entity references answer neutral through the fail-closed
+  // resolutions - a set collected against an older compile scores safely,
+  // never crashes.
+  buffer.setRoomVertices(0, bowtie());
+  session.apply(buffer);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE(scoreSetsBitEqual(session.scoreCandidates(0, set),
+                            scoreObjectiveSet(set)));
+
+  buffer.setRoomVertices(0, square(0, 0, 14, 10));
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  const CharacterId neutral = session.placements()[0].character;
+  REQUIRE(ok(session.world()->entities().destroy(neutral)));
+  REQUIRE(session.placements()[0].spawned); // The flag is stale by design.
+  REQUIRE(scoreSetsBitEqual(session.scoreCandidates(0, set),
+                            scoreObjectiveSet(set)));
+}
+
+TEST_CASE("session: the staged Score's mirror agrees with the traced chain "
+          "bit-for-bit",
+          "[editor]") {
+  // SIM-084's drift pin (the mirror's key design risk): editor_lib mirrors
+  // the chain tier's context resolution over the public API because the
+  // chain's resolver is .cpp-local — this test pins the mirror against the
+  // chain itself. A richly non-neutral world (seeded fear/health/fatigue,
+  // authored attributes + personality, a two-dimension authored
+  // relationship, a full held set — stay, point and room targets — plus a
+  // pooled generated follow, the set's entity target): the traced chain's
+  // own scores and the session's mirror scores must be bit-identical, per
+  // candidate, in the mirror's order. If core ever changes the chain's
+  // context resolution and the mirror does not follow, this fails — the
+  // panel can never silently contradict the world's decision again.
+  SimSession session;
+  // The authored definition: distinctive attributes + personality. Added
+  // before Apply — a definition added after a compile is not in the world
+  // yet (placeAgent's contract: Apply & compile first).
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  attributes[static_cast<std::size_t>(AttributeKind::kBravery)] = 90;
+  attributes[static_cast<std::size_t>(AttributeKind::kLeadership)] = 70;
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  traits.fill(kNeutralPersonalityTendency);
+  traits[static_cast<std::size_t>(
+      PersonalityTraitKind::kRiskPreference)] = 40;
+  traits[static_cast<std::size_t>(PersonalityTraitKind::kCaution)] = -30;
+  const std::optional<std::size_t> tracedDef =
+      session.addCharacterDefinition("Traced", attributes, traits);
+  REQUIRE(tracedDef.has_value());
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 14, 10));
+  buffer.addRoom("b", square(20, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "holder", *tracedDef)));
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "buddy")));
+  // Non-neutral on every axis the context resolves: fear 80, health 60
+  // (the hurt side of the strain max), fatigue 20.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{80, 60, 20})));
+  // A two-dimension relationship: the pull is friendship 0.6 x 0.15 minus
+  // hostility 0.1 x 0.4 — neither dimension alone.
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                     60)));
+  REQUIRE(ok(
+      session.setRelationship(0, 1, RelationshipDimension::kHostility, 10)));
+  // The belief the generation rule feeds on.
+  session.stepPerception();
+
+  // Three holdings with distinct priorities - stay, investigate (point) and
+  // move (another room) - so the generation overflows into the pool (the
+  // set is full: kSlotsFull). No follow is held, so the remain-with-group
+  // rule's candidate is novel (the neutral case's proven overflow shape):
+  // the pool carries the set's only entity target, which the per-candidate
+  // resolution keys on.
+  ObjectiveId id{};
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kStay, 0.0f, 0.5f,
+                                  ObjectivePersistence::kPersistent},
+              StayTarget{}, 0.9f, id) == ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kInvestigate, 0.0f, 0.4f,
+                                  ObjectivePersistence::kPersistent},
+              PointTarget{{1.0f, 1.0f}}, 0.4f, id) ==
+          ObjectiveInsertResult::kInserted);
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kMoveToLocation, 0.0f, 0.6f,
+                                  ObjectivePersistence::kPersistent},
+              RoomTarget{session.report().roomIds[1]}, 0.6f, id) ==
+          ObjectiveInsertResult::kInserted);
+  session.runGeneration(0);
+  const ObjectiveCandidateSet set = session.collectCandidates(0);
+  REQUIRE(set.held.size() == 3);
+  REQUIRE(set.generated.size() == 1);
+
+  // The staged probe, through the mirror — captured before the traced run
+  // (the chain commits internally; the diagnostics assemble pre-commit).
+  const ObjectiveScoreSet mirrored = session.scoreCandidates(0, set);
+
+  // The chain's own traced run over the same world: the sweep ends nothing
+  // here (every target valid), so it evaluates the same set.
+  const SelectionDiagnostics traced = runDecisionSelectionTraced(
+      *session.world(), session.placements()[0].character);
+  REQUIRE(traced.collection.sweptInvalid.empty());
+  REQUIRE(traced.collection.evaluated.size() ==
+          set.held.size() + set.generated.size());
+  REQUIRE(traced.scores.size() == traced.collection.evaluated.size());
+
+  // The chain evaluated the staged set, in the mirror's order ...
+  std::size_t held = 0;
+  std::size_t generated = 0;
+  for (const EvaluatedEntry &entry : traced.collection.evaluated) {
+    if (!entry.generated) {
+      REQUIRE(held < set.held.size());
+      REQUIRE(entry.heldId == set.held[held].instance.id);
+      REQUIRE(entry.slot == set.held[held].slot);
+      ++held;
+    } else {
+      REQUIRE(generated < set.generated.size());
+      REQUIRE(entry.candidate.has_value());
+      // The generated candidate is the remain-with-group rule's follow on
+      // the believed same-room agent — the entity target the per-candidate
+      // resolution keys on.
+      const EntityTarget *staged =
+          std::get_if<EntityTarget>(&set.generated[generated].target);
+      const EntityTarget *chained =
+          std::get_if<EntityTarget>(&entry.candidate->target);
+      REQUIRE(staged != nullptr);
+      REQUIRE(chained != nullptr);
+      REQUIRE(staged->entity == chained->entity);
+      REQUIRE(entry.candidate->definition.type ==
+              set.generated[generated].definition.type);
+      ++generated;
+    }
+  }
+  REQUIRE(held == set.held.size());
+  REQUIRE(generated == set.generated.size());
+
+  // ... and scored it bit-identically to the mirror: held first, then
+  // generated, index-aligned (the SIM-022 mirror contract on both sides).
+  std::size_t i = 0;
+  for (const UtilityScore &score : mirrored.held) {
+    REQUIRE(scoresBitEqual(traced.scores[i], score));
+    ++i;
+  }
+  for (const UtilityScore &score : mirrored.generated) {
+    REQUIRE(scoresBitEqual(traced.scores[i], score));
+    ++i;
+  }
+  REQUIRE(i == traced.scores.size());
 }
 
 // ---------------------------------------------------------------------------

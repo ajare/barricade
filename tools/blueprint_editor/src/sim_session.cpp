@@ -51,6 +51,28 @@ CharacterId liveCharacter(const std::vector<AgentPlacement> &placements,
   return character;
 }
 
+/// \brief The relationship toward a candidate's target (SIM-084's mirror).
+///
+/// The chain tier's resolver (objective_selection.cpp) is \c .cpp-local, so
+/// \c editor_lib mirrors it over the same public query: an \c EntityTarget's
+/// agent resolves through \c findRelationship — the holder's live map entry,
+/// fail-safe to null on a dead or absent target — and every other target
+/// payload (and every miss) answers \c Relationship::neutral(). The
+/// invariant being mirrored — "absence *is* neutral" (the lazy-entry rule) —
+/// is documented core contract (\c EvaluationContext::towardTarget), not an
+/// implementation detail, so the mirror is honest by construction.
+Relationship relationshipTowardTarget(const WorldState &world,
+                                      CharacterId agent,
+                                      const ObjectiveTarget &target) {
+  if (const EntityTarget *entity = std::get_if<EntityTarget>(&target)) {
+    if (const Relationship *rel =
+            findRelationship(world, agent, entity->entity)) {
+      return *rel;
+    }
+  }
+  return Relationship::neutral();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1127,9 +1149,87 @@ ObjectiveCandidateSet SimSession::collectCandidates(
 }
 
 ObjectiveScoreSet SimSession::scoreCandidates(
-    const ObjectiveCandidateSet &set) const {
-  // Pure over the value (SIM-022): no world, no session state.
-  return scoreObjectiveSet(set);
+    std::size_t placementIndex, const ObjectiveCandidateSet &set) const {
+  if (world_ == nullptr) {
+    // Fail-safe: no world, no context to resolve. The fail-closed neutral
+    // context is the answer itself (the chain's own miss doctrine — every
+    // component miss answers neutral/healthy), and the output stays
+    // index-aligned with the input set (the scorer's mirror contract):
+    // bit-identical to the pure score, never a crash and never a
+    // dressed-up guess.
+    return scoreObjectiveSet(set);
+  }
+  // liveCharacter, not placementCharacter: the SIM-077 read contract — a
+  // read never answers from a dead entity's ghosts. The fail-safe answer is
+  // the same either way (every context query is fail-closed over a dead
+  // token), but the guard is explicit, not query-by-query luck.
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return scoreObjectiveSet(set); // Same fail-safe step: see above.
+  }
+  // The chain tier's context resolution (objective_selection.cpp), mirrored
+  // over the public API only — no barricade_core change. Agent-level inputs
+  // resolve fail-closed (fear 0.0f, neutral attributes/personality, healthy
+  // condition where a component or definition cannot be resolved — the
+  // chain's doctrine). A neutral context is x 1.0f exactly at every
+  // modulation site, so a neutral agent's scores are bit-identical to the
+  // pre-SIM-084 pure values (the M3 house rule: the fix only bites where
+  // authored or injected state exists).
+  EvaluationContext context{fearFraction(*world_, character)};
+  if (const AttributeSet *attributes = findAttributeSet(*world_, character)) {
+    context.attributes = *attributes;
+  }
+  if (const PersonalityDefinition *personality =
+          findPersonalityDefinition(*world_, character)) {
+    context.personality = *personality;
+  }
+  if (const PhysicalCondition *condition =
+          findPhysicalCondition(*world_, character)) {
+    context.condition = *condition;
+  }
+  // Per-candidate: the relationship toward each candidate's target (the
+  // mirror above), scored through the public overloads in the mirror's own
+  // order — held slots first, then generated production order, index-aligned
+  // (the SIM-022 mirror contract, and the shape the chain tier's loop
+  // produces; determinism facts intact).
+  ObjectiveScoreSet scored;
+  scored.held.reserve(set.held.size());
+  scored.generated.reserve(set.generated.size());
+  for (const ObjectiveEntry &entry : set.held) {
+    EvaluationContext candidate = context;
+    candidate.towardTarget =
+        relationshipTowardTarget(*world_, character, entry.instance.target);
+    scored.held.push_back(
+        scoreObjective(entry, kDefaultEvaluationTerms, candidate));
+  }
+  for (const ObjectiveCandidate &candidate : set.generated) {
+    EvaluationContext perCandidate = context;
+    perCandidate.towardTarget = relationshipTowardTarget(
+        *world_, character, candidate.target);
+    scored.generated.push_back(
+        scoreObjective(candidate, kDefaultEvaluationTerms, perCandidate));
+  }
+  return scored;
+}
+
+std::optional<float> SimSession::affinityPull(
+    std::size_t placementIndex, const ObjectiveTarget &target) const {
+  const EntityTarget *entity = std::get_if<EntityTarget>(&target);
+  if (entity == nullptr || world_ == nullptr) {
+    return std::nullopt; // No relationship to consult.
+  }
+  // liveCharacter: the same read contract scoreCandidates keeps — the
+  // registry-dead character included (nullopt, never a ghost's answer).
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return std::nullopt;
+  }
+  // The mirror the scoring uses, then the scorer's own public arithmetic —
+  // an absent pair is neutral (pull 0.0f), never nullopt.
+  return relationshipAffinityPull(
+      relationshipTowardTarget(*world_, character, target));
 }
 
 SelectionDecision SimSession::selectCandidates(

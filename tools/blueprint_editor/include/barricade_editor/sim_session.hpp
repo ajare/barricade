@@ -915,12 +915,58 @@ class SimSession {
   /// itself is fail-safe); holdings and pool are untouched.
   ObjectiveCandidateSet collectCandidates(std::size_t placementIndex) const;
 
-  /// \brief Utility scores for a collected set (SIM-022; default terms).
+  /// \brief Utility scores for a collected set, through the placement's
+  /// real decision context (SIM-084; default terms).
   ///
-  /// Pure over the value — no world involved, so it works with any set,
-  /// including one collected against an older compile (the panel gates
-  /// staleness; the scorer never needs to).
-  ObjectiveScoreSet scoreCandidates(const ObjectiveCandidateSet &set) const;
+  /// The staged probe scores through \c placementIndex's agent state exactly
+  /// as the chain tier does (\c runDecisionSelection): the context resolves
+  /// fear (\c fearFraction), the authored attribute set, personality and
+  /// physical condition — each fail-closed to neutral/healthy on a miss, the
+  /// chain's own doctrine — and the relationship toward each candidate's
+  /// target **per candidate** (\c findRelationship over an \c EntityTarget's
+  /// agent; neutral for every other target and every absent pair). The
+  /// chain's resolver is \c .cpp-local, so \c editor_lib mirrors it over the
+  /// same public query — the invariant being mirrored, "absence *is*
+  /// neutral" (the lazy-entry rule), is documented core contract
+  /// (\c EvaluationContext::towardTarget), not an implementation detail.
+  /// Scoring loops the public \c scoreObjective overloads in the mirror's
+  /// own order — held slots first, then generated production order,
+  /// index-aligned (the SIM-022 mirror contract preserved).
+  ///
+  /// The placement-keyed signature replaces the pure-value one on purpose:
+  /// a pure signature invited the lying probe — the panel's Score stage
+  /// contradicting the decision the same world actually makes, because the
+  /// turn's real chain resolves the context and the probe did not. The
+  /// staleness case the pure signature existed for is the panel's
+  /// clean-compile gate's; and a set collected against an older compile
+  /// scores safely anyway — every context resolution is fail-closed, so
+  /// stale entity references answer neutral rather than crash.
+  ///
+  /// \return the scored set, index-aligned with \c set. Without a world, or
+  /// for an out-of-range or unspawned placement, the context cannot resolve
+  /// and the answer is the fail-closed neutral context itself —
+  /// bit-identical to \c scoreObjectiveSet(set), the chain's own miss
+  /// behaviour; never a crash and never a dressed-up guess.
+  ObjectiveScoreSet scoreCandidates(std::size_t placementIndex,
+                                    const ObjectiveCandidateSet &set) const;
+
+  /// \brief The per-candidate affinity pull the staged Score resolves
+  /// (SIM-084's display side).
+  ///
+  /// The relationship toward \c target's agent through the same mirror the
+  /// scoring uses (\c relationshipTowardTarget over \c findRelationship),
+  /// then the scorer's public \c relationshipAffinityPull — the shell
+  /// displays it, never re-derives it (the thin-shell rule; a shell-side
+  /// copy of the resolution would drift silently if the mirror's policy
+  /// ever changed).
+  ///
+  /// \return \c nullopt when there is no relationship to consult — a
+  ///   non-entity target, or a placement/world that cannot resolve (the
+  ///   registry-dead character included: the read never answers from a dead
+  ///   entity's ghosts). An **absent pair is neutral** — pull \c 0.0f, the
+  ///   documented rule (the lazy-entry invariant) — never \c nullopt.
+  std::optional<float> affinityPull(std::size_t placementIndex,
+                                    const ObjectiveTarget &target) const;
 
   /// \brief A selection decision over a scored set (SIM-023; default
   /// terms). Pure over the values — no world involved.

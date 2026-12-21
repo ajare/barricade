@@ -566,16 +566,21 @@ until that walk reaches Objectives in turn.
   generates world-wide for everyone; always
   available) · **Collect** (assembles the evaluation set; unlocks once an
   objective exists — held or pooled) ·
-  **Score** (unlocks once Collect has run) · **Select** (unlocks once Score
+  **Score** (unlocks once Collect has run; scores through the agent's live
+  decision context — SIM-084, see below) · **Select** (unlocks once Score
   has run) · **Commit** (unlocks once Select has run) · **Run full chain**
   (Collect→Commit in one call; always available). Each stage stores its
   snapshot and invalidates every snapshot downstream of it, so a readout can
   never mix stages from different runs — Issue invalidates too, since a new
-  objective makes the evaluation set stale. The readouts: pooled candidates
-  with rule provenance, the evaluation set (held · pooled), the score table
-  (one column per factor — priority, urgency, expected benefit, risk,
-  time/effort, commitment — plus the total; each cell is the scorer's own
-  raw × weight accounting, the six summing to the total), the
+  objective makes the evaluation set stale, and so does a selection change
+  (the probe belongs to the agent that was selected when the stages ran —
+  SIM-084). The readouts: pooled candidates
+  with rule provenance, the evaluation set (held · pooled), the context
+  line (the agent's fear fraction, health and fatigue — the strain inputs
+  the Score resolved, read raw), the score table (one column per factor —
+  priority, urgency, expected benefit, risk, time/effort, commitment —
+  plus the total and the per-candidate affinity pull; each cell is the
+  scorer's own raw × weight accounting, the six summing to the total), the
   selection decision (reason, incumbent/challenger totals, the applied
   margin), and the commit outcome. Note the shipped generation semantics:
   candidates **commit directly** when a set has room — the pool is the
@@ -589,8 +594,53 @@ retains included) — formatted from the typed payloads the collector stores.
 `ObjectiveSelected` carries no owner (SIM-023's payload), so its line names
 the objective and the reason only. The plan result and the probe snapshots
 are compile-bound (dropped by the next Apply & compile, the path result's
-discipline); room/agent picks reset wherever indices shift (load, new, room
-removal). Actions gate on a clean compile like everything else.
+discipline); the probe snapshots are also selection-bound (dropped on a
+selection change — SIM-084); room/agent picks reset wherever indices shift
+(load, new, room removal). Actions gate on a clean compile like everything
+else.
+
+### Staged Score context (SIM-084)
+
+The staged **Score** scores through the selected agent's real decision
+context, exactly as the turn's real decision (`runDecisionSelection`)
+resolves it — the factor table shows what the world actually weighs, not a
+context-free idealisation. The chain tier's resolver is `.cpp`-local, so
+`editor_lib` mirrors it over the public API only (no `barricade_core`
+change): the session's `scoreCandidates(placementIndex, set)` resolves
+fear (`fearFraction`), the authored attribute set, personality and physical
+condition — each fail-closed to neutral/healthy on a miss, the chain's own
+doctrine — and the relationship toward each candidate's target **per
+candidate** (an `EntityTarget`'s agent through `findRelationship`; neutral
+for every other target and every absent pair — the mirrored invariant,
+"absence *is* neutral", is documented core contract). Scoring loops the
+public `scoreObjective` overloads in the mirror's own order: held slots
+first, then generated production order, index-aligned (the SIM-022 mirror
+contract).
+
+The placement-keyed signature replaces the pure-value one on purpose: a
+pure signature invited the lying probe — the panel's Score stage
+contradicting the decision the same world actually makes. The staleness
+case it existed for is the panel's clean-compile gate's, and a set
+collected against an older compile scores safely anyway — every context
+resolution is fail-closed, so stale entity references answer neutral
+rather than crash. Without a world, or for an out-of-range or unspawned
+placement, the answer is the fail-closed neutral context itself —
+bit-identical to the pure score (every neutral input is × 1.0f exactly at
+every modulation site, the M3 house rule: the fix only bites where authored
+or injected state exists).
+
+The readouts beside the score table answer "why was risk damped?", and are
+**Score-press snapshots**, not live reads: the context line shows the strain
+inputs the Score resolved (fear fraction, health, fatigue — raw, no
+editor-side re-derivation), and the table's pull column shows the
+per-candidate affinity pull the scoring resolved. Capturing both at press
+time keeps them consistent with the factor table they explain across a
+slider drag or a Step turn (the panel's snapshot discipline); the pulls come
+from the session's `affinityPull` — the same mirror the scoring uses, over
+the public `relationshipAffinityPull` — never re-derived shell-side (the
+thin-shell rule), so the readout and the factor table can never diverge.
+Non-entity targets have no relationship to consult ("-"); an absent pair is
+neutral (pull 0).
 
 ### Turn view (phase-by-phase turn mechanics)
 
@@ -790,9 +840,17 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   events (SIM-077 — the four read helpers' fail-safe and live contracts,
   seeded-fear recovery announced in the log, group-fear spread between
   same-room agents, delta writes with exact before/after, and the
-  walked-vs-stepped log identity pin), and perception stepping against
-  SIM-013's own geometry (same-room detection, the room and range gates,
-  concave occlusion, determinism). Links `editor_lib` only — no imgui, no GL.
+  walked-vs-stepped log identity pin), the effective-perception-range
+  helper (SIM-080), and the staged Score's decision context (SIM-084 — the
+  chain tier's context mirrored over the public API: fear damping against a
+  neutral twin, authored bravery/leadership/personality modulation,
+  condition strain on effort, the per-candidate affinity pull over entity
+  targets only, neutral bit-identity and mirror order, the fail-safe
+  steps, and the drift pin — the mirror's scores bit-identical to the
+  traced chain's own over a richly non-neutral world), and perception
+  stepping against SIM-013's own geometry
+  (same-room detection, the room and range gates, concave occlusion,
+  determinism). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's
   library logic (proposal
   `blueprint-editor-turns-and-orders.md` §7): canonical turns advancing

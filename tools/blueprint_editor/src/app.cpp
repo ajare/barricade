@@ -219,6 +219,7 @@ void resetDecisionView(AppState &state) {
   state.probeSet = ObjectiveCandidateSet{};
   state.hasProbeScores = false;
   state.probeScores = ObjectiveScoreSet{};
+  state.probeContext.reset();
   state.hasProbeDecision = false;
   state.probeDecision = SelectionDecision{};
   state.hasProbeCommit = false;
@@ -301,6 +302,7 @@ void applyAndCompile(AppState &state) {
   state.probeSet = ObjectiveCandidateSet{};
   state.hasProbeScores = false;
   state.probeScores = ObjectiveScoreSet{};
+  state.probeContext.reset();
   state.hasProbeDecision = false;
   state.probeDecision = SelectionDecision{};
   state.hasProbeCommit = false;
@@ -1666,6 +1668,24 @@ void drawPerceptionPanel(AppState &state) {
         // are reused by remove/place cycles, and a stale draft would write
         // the old agent's seed onto the new one.
         state.seedDraftOwner = -1;
+        // Nor the decision probe's snapshots (SIM-084): they describe the
+        // agent that was selected when the pipeline ran — the staged Score
+        // resolves that agent's decision context, so a probe surviving a
+        // selection change would score one agent's set under another's
+        // context, and the context readout's snapshot with it. The
+        // type/point/priority preferences survive (document-independent
+        // configuration); the plan result rides the compile-bound resets.
+        state.hasProbeGenerated = false;
+        state.probeGenerated.clear();
+        state.hasProbeSet = false;
+        state.probeSet = ObjectiveCandidateSet{};
+        state.hasProbeScores = false;
+        state.probeScores = ObjectiveScoreSet{};
+        state.probeContext.reset();
+        state.hasProbeDecision = false;
+        state.probeDecision = SelectionDecision{};
+        state.hasProbeCommit = false;
+        state.probeCommit = SelectionCommitResult::kFailed;
       }
       if (!p.spawned && !p.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
@@ -3004,6 +3024,7 @@ void drawDecisionPanel(AppState &state) {
               state.probeSet = ObjectiveCandidateSet{};
               state.hasProbeScores = false;
               state.probeScores = ObjectiveScoreSet{};
+              state.probeContext.reset();
               state.hasProbeDecision = false;
               state.probeDecision = SelectionDecision{};
               state.hasProbeCommit = false;
@@ -3034,6 +3055,7 @@ void drawDecisionPanel(AppState &state) {
           state.probeSet = ObjectiveCandidateSet{};
           state.hasProbeScores = false;
           state.probeScores = ObjectiveScoreSet{};
+          state.probeContext.reset();
           state.hasProbeDecision = false;
           state.probeDecision = SelectionDecision{};
           state.hasProbeCommit = false;
@@ -3058,6 +3080,7 @@ void drawDecisionPanel(AppState &state) {
           state.hasProbeSet = true;
           state.hasProbeScores = false;
           state.probeScores = ObjectiveScoreSet{};
+          state.probeContext.reset();
           state.hasProbeDecision = false;
           state.probeDecision = SelectionDecision{};
           state.hasProbeCommit = false;
@@ -3078,7 +3101,29 @@ void drawDecisionPanel(AppState &state) {
           ImGui::BeginDisabled();
         }
         if (ImGui::Button("Score")) {
-          state.probeScores = state.session.scoreCandidates(state.probeSet);
+          // SIM-084: through the selected agent's real decision context -
+          // the staged probe answers what the turn's real decision sees.
+          state.probeScores =
+              state.session.scoreCandidates(selIndex, state.probeSet);
+          // The context snapshot (SIM-084): the inputs and per-candidate
+          // pulls the Score just resolved, captured at press time so the
+          // readout matches the factor table it explains (the panel's
+          // snapshot discipline — live reads would drift across a slider
+          // drag or a Step turn). The pulls ride the session's accessor —
+          // the same mirror the scoring uses — never re-derived here.
+          ProbeContextSnapshot context;
+          context.psychology = state.session.agentPsychology(selIndex);
+          context.condition = state.session.agentCondition(selIndex);
+          for (const ObjectiveEntry &entry : state.probeSet.held) {
+            context.pulls.push_back(
+                state.session.affinityPull(selIndex, entry.instance.target));
+          }
+          for (const ObjectiveCandidate &candidate :
+               state.probeSet.generated) {
+            context.pulls.push_back(
+                state.session.affinityPull(selIndex, candidate.target));
+          }
+          state.probeContext = context;
           state.hasProbeScores = true;
           state.hasProbeDecision = false;
           state.probeDecision = SelectionDecision{};
@@ -3089,7 +3134,8 @@ void drawDecisionPanel(AppState &state) {
           ImGui::EndDisabled();
         }
         ImGui::TableSetColumnIndex(2);
-        ImGui::TextDisabled("Collect has run");
+        ImGui::TextDisabled(
+            "Collect has run - scored through the agent's live state");
 
         // Select.
         ImGui::TableNextRow();
@@ -3153,6 +3199,7 @@ void drawDecisionPanel(AppState &state) {
           state.probeSet = ObjectiveCandidateSet{};
           state.hasProbeScores = false;
           state.probeScores = ObjectiveScoreSet{};
+          state.probeContext.reset();
           state.hasProbeCommit = false;
           state.probeCommit = SelectionCommitResult::kFailed;
           state.statusMessage =
@@ -3190,13 +3237,46 @@ void drawDecisionPanel(AppState &state) {
                             state.probeSet.generated.size());
       }
       if (state.hasProbeScores && state.hasProbeSet) {
+        // Context readout (SIM-084): the agent-state inputs the staged
+        // Score resolved - the "why was risk damped?" answers. From the
+        // Score-press snapshot, so it matches the factor table it explains
+        // (the panel's snapshot discipline - a live read would drift from
+        // the snapshot across a slider drag or a Step turn). The strain
+        // inputs (health/fatigue) show raw; the factor table below shows
+        // what they did to the score (no editor-side re-derivation).
+        ImGui::Separator();
+        if (state.probeContext.has_value() &&
+            state.probeContext->psychology.has_value() &&
+            state.probeContext->condition.has_value()) {
+          ImGui::TextDisabled(
+              "context: fear fraction %.2f · health %d · fatigue %d",
+              static_cast<double>(
+                  state.probeContext->psychology->fearFraction),
+              static_cast<int>(state.probeContext->condition->health),
+              static_cast<int>(state.probeContext->condition->fatigue));
+        } else {
+          // The session helpers' fail-safe contract: unreachable for a
+          // placed, spawned agent, answered honestly if it ever happens.
+          ImGui::TextDisabled("context: (fail-safe read)");
+        }
         // Index-aligned with the set (the scorer's contract); the zipping
         // is defensive — the stage gating keeps the pair consistent. One
         // table: the candidate, then each factor's weighted contribution
         // (the score's own accounting, raw × weight — the six sum to the
-        // total), then the total.
-        ImGui::Separator();
-        if (ImGui::BeginTable("score_table", kUtilityFactorCount + 2,
+        // total), then the total, then the per-candidate affinity pull the
+        // Score resolved (SIM-084: from the Score-press snapshot, resolved
+        // by the session's affinityPull - the same mirror the scoring
+        // uses - so the readout and the factor table can never diverge.
+        // nullopt ("-"): no relationship to consult, a non-entity target;
+        // an absent pair is neutral - pull 0, the documented rule).
+        auto pullAt = [&state](std::size_t index) -> std::optional<float> {
+          if (state.probeContext.has_value() &&
+              index < state.probeContext->pulls.size()) {
+            return state.probeContext->pulls[index];
+          }
+          return std::nullopt;
+        };
+        if (ImGui::BeginTable("score_table", kUtilityFactorCount + 3,
                               ImGuiTableFlags_Borders |
                                   ImGuiTableFlags_Resizable |
                                   ImGuiTableFlags_SizingStretchProp)) {
@@ -3208,10 +3288,13 @@ void drawDecisionPanel(AppState &state) {
           }
           ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_WidthFixed,
                                   64.0f);
+          ImGui::TableSetupColumn("Pull", ImGuiTableColumnFlags_WidthFixed,
+                                  56.0f);
           ImGui::TableHeadersRow();
 
           auto scoreRow = [](const char *origin, const char *typeName,
-                             const UtilityScore &score) {
+                             const UtilityScore &score,
+                             std::optional<float> pull) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::Text("%s %s", origin, typeName);
@@ -3227,6 +3310,15 @@ void drawDecisionPanel(AppState &state) {
             std::snprintf(buf, sizeof(buf), "%.3f",
                           static_cast<double>(score.total));
             ImGui::Text("%s", buf);
+            ImGui::TableSetColumnIndex(static_cast<int>(kUtilityFactorCount) +
+                                       2);
+            if (pull.has_value()) {
+              std::snprintf(buf, sizeof(buf), "%+.2f",
+                            static_cast<double>(*pull));
+              ImGui::Text("%s", buf);
+            } else {
+              ImGui::TextDisabled("-");
+            }
           };
 
           for (std::size_t i = 0;
@@ -3235,7 +3327,7 @@ void drawDecisionPanel(AppState &state) {
             scoreRow("held",
                      objectiveTypeName(
                          state.probeSet.held[i].instance.definition.type),
-                     state.probeScores.held[i]);
+                     state.probeScores.held[i], pullAt(i));
           }
           for (std::size_t i = 0;
                i < state.probeSet.generated.size() &&
@@ -3243,7 +3335,8 @@ void drawDecisionPanel(AppState &state) {
             scoreRow("pooled",
                      objectiveTypeName(
                          state.probeSet.generated[i].definition.type),
-                     state.probeScores.generated[i]);
+                     state.probeScores.generated[i],
+                     pullAt(state.probeSet.held.size() + i));
           }
           ImGui::EndTable();
         }

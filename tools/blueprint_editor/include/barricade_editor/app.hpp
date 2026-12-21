@@ -18,7 +18,9 @@
 #include "imgui.h"
 
 #include <array>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace barricade {
 namespace editor {
@@ -45,6 +47,24 @@ struct ViewportInteraction {
   float lastX = 0.0f;    ///< Screen position at the previous frame.
   float lastY = 0.0f;
   bool moved = false;    ///< Past the drag threshold since the press.
+};
+
+/// \brief The staged Score's context snapshot (SIM-084): the agent-state
+/// inputs and per-candidate affinity pulls the Score resolved, captured at
+/// Score-press time so the readout matches the factor table it explains
+/// (the panel's snapshot discipline — live reads would drift from the
+/// snapshot across a slider drag or a Step turn).
+struct ProbeContextSnapshot {
+  /// The psychology/condition readouts the scoring's context resolved
+  /// (\c nullopt where a placement cannot resolve — the readout then
+  /// answers "(fail-safe read)").
+  std::optional<AgentPsychologyReadout> psychology;
+  std::optional<AgentConditionReadout> condition;
+  /// The per-candidate pulls, index-aligned with the probe set (held, then
+  /// generated); \c nullopt = no relationship to consult (a non-entity
+  /// target). Resolved by \c SimSession::affinityPull — the same mirror the
+  /// scoring uses — never re-derived shell-side.
+  std::vector<std::optional<float>> pulls;
 };
 
 /// \brief All editor state: the buffer, the simulation session (compiled
@@ -245,6 +265,11 @@ struct AppState {
   ObjectiveCandidateSet probeSet{};
   bool hasProbeScores = false;
   ObjectiveScoreSet probeScores{};
+  /// The Score stage's context snapshot (SIM-084): set exactly when
+  /// \c hasProbeScores is (the Score button writes both), dropped wherever
+  /// the scores drop — the selection change included (the probe belongs to
+  /// the agent that was selected when the stages ran).
+  std::optional<ProbeContextSnapshot> probeContext;
   bool hasProbeDecision = false;
   SelectionDecision probeDecision{};
   bool hasProbeCommit = false;
