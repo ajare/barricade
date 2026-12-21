@@ -15,8 +15,11 @@
 
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/physical_condition.hpp"
+#include "barricade/world/psychology.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <catch.hpp>
@@ -1355,4 +1358,343 @@ TEST_CASE("definitions: reset drops the authored definitions (New / Load)",
               .addCharacterDefinition("Scout", testAttributes(), testTraits())
               .has_value());
   REQUIRE(session.characterDefinitions()[0].name == "Scout");
+}
+// ---------------------------------------------------------------------------
+// Authored starting runtime state (SIM-075): fear/health/fatigue seeds on
+// placements — spec state, applied through the controlled write paths only.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: seedState stores the seed and applies it live",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+
+  // A fresh agent carries the fresh-spawn defaults: untroubled fear,
+  // uninjured/fresh condition (PsychologyState::calm / PhysicalCondition::
+  // healthy, attached at spawn).
+  const CharacterId alpha = session.placements()[0].character;
+  const PsychologyState *freshPsych =
+      findPsychologyState(*session.world(), alpha);
+  const PhysicalCondition *freshCondition =
+      findPhysicalCondition(*session.world(), alpha);
+  REQUIRE(freshPsych != nullptr);
+  REQUIRE(freshCondition != nullptr);
+  REQUIRE(freshPsych->get(PsychologyDimension::kFear) == 0);
+  REQUIRE(freshCondition->get(PhysicalDimension::kHealth) == 100);
+  REQUIRE(freshCondition->get(PhysicalDimension::kFatigue) == 0);
+
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+  REQUIRE(session.placements()[0].seed.fear == 25);
+  REQUIRE(session.placements()[0].seed.health == 75);
+  REQUIRE(session.placements()[0].seed.fatigue == 15);
+  // Applied live, through the controlled paths: readable immediately.
+  const PsychologyState *psychology =
+      findPsychologyState(*session.world(), alpha);
+  const PhysicalCondition *condition =
+      findPhysicalCondition(*session.world(), alpha);
+  REQUIRE(psychology != nullptr);
+  REQUIRE(condition != nullptr);
+  REQUIRE(psychology->get(PsychologyDimension::kFear) == 25);
+  REQUIRE(condition->get(PhysicalDimension::kHealth) == 75);
+  REQUIRE(condition->get(PhysicalDimension::kFatigue) == 15);
+
+  // A seed equal to the live values is an honest no-op: kOk, nothing moves.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+  REQUIRE(psychology->get(PsychologyDimension::kFear) == 25);
+  REQUIRE(condition->get(PhysicalDimension::kHealth) == 75);
+}
+
+TEST_CASE("session: seeded state survives a recompile (the fresh-run model)",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+
+  // A recompile is a fresh run: the world (and with it the agent entity) is
+  // rebuilt, and the spec re-seeds — agents return to their seed values
+  // like they return to their spec positions.
+  session.apply(buffer);
+  REQUIRE(session.placements().size() == 1);
+  const AgentPlacement &placement = session.placements()[0];
+  REQUIRE(placement.spawned);
+  const PsychologyState *psychology =
+      findPsychologyState(*session.world(), placement.character);
+  const PhysicalCondition *condition =
+      findPhysicalCondition(*session.world(), placement.character);
+  REQUIRE(psychology != nullptr);
+  REQUIRE(condition != nullptr);
+  REQUIRE(psychology->get(PsychologyDimension::kFear) == 25);
+  REQUIRE(condition->get(PhysicalDimension::kHealth) == 75);
+  REQUIRE(condition->get(PhysicalDimension::kFatigue) == 15);
+}
+
+TEST_CASE("session: seeding publishes delta events with correct before/after",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  const CharacterId alpha = session.placements()[0].character;
+
+  std::vector<PsychologyChanged> psychologyEvents;
+  std::vector<PhysicalConditionChanged> conditionEvents;
+  session.world()->events().subscribe<PsychologyChanged>(
+      [&](const PsychologyChanged &event, WorldState &) {
+        psychologyEvents.push_back(event);
+      });
+  session.world()->events().subscribe<PhysicalConditionChanged>(
+      [&](const PhysicalConditionChanged &event, WorldState &) {
+        conditionEvents.push_back(event);
+      });
+
+  // fear 0 -> 40; health 100 -> 90; fatigue 0 -> 5.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{40, 90, 5})));
+  session.stepPerception(); // Resolve the bus: the deltas ride it as designed.
+
+  REQUIRE(psychologyEvents.size() == 1);
+  REQUIRE(psychologyEvents[0].agent == alpha);
+  REQUIRE(psychologyEvents[0].dimension == PsychologyDimension::kFear);
+  REQUIRE(psychologyEvents[0].before == 0);
+  REQUIRE(psychologyEvents[0].after == 40);
+  REQUIRE(conditionEvents.size() == 2);
+  // One event per axis, in the applier's order: health then fatigue.
+  REQUIRE(conditionEvents[0].dimension == PhysicalDimension::kHealth);
+  REQUIRE(conditionEvents[0].before == 100);
+  REQUIRE(conditionEvents[0].after == 90);
+  REQUIRE(conditionEvents[1].dimension == PhysicalDimension::kFatigue);
+  REQUIRE(conditionEvents[1].before == 0);
+  REQUIRE(conditionEvents[1].after == 5);
+
+  // A re-seed to the same values publishes nothing: a zero delta writes
+  // nothing at all (a clamped no-op is silent by the same rule).
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{40, 90, 5})));
+  session.stepPerception();
+  REQUIRE(psychologyEvents.size() == 1);
+  REQUIRE(conditionEvents.size() == 2);
+}
+
+TEST_CASE("session: seedState rejects invalid indices and values, changing nothing",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+
+  // Out-of-range values reject the whole seed, never clamped: the spec and
+  // the live state keep the old values.
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{101, 75, 15})));
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{-1, 75, 15})));
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{25, 101, 15})));
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{25, 75, -1})));
+  REQUIRE(session.placements()[0].seed.fear == 25);
+  REQUIRE(session.placements()[0].seed.health == 75);
+  REQUIRE(session.placements()[0].seed.fatigue == 15);
+  const PsychologyState *psychology =
+      findPsychologyState(*session.world(), session.placements()[0].character);
+  REQUIRE(psychology != nullptr);
+  REQUIRE(psychology->get(PsychologyDimension::kFear) == 25);
+
+  // Out-of-range index: nothing changes.
+  REQUIRE_FALSE(ok(session.seedState(1, AgentStateSeed{0, 0, 0})));
+  REQUIRE(session.placements().size() == 1);
+
+  // Endpoints are valid (0 and 100 inclusive).
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{0, 100, 0})));
+  REQUIRE(session.placements()[0].seed.fear == 0);
+  REQUIRE(session.placements()[0].seed.health == 100);
+  REQUIRE(session.placements()[0].seed.fatigue == 0);
+}
+
+TEST_CASE("session: an unspawned placement refuses a seed without world contact",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+
+  // Break the room: the rebuild skips it, so the placement can no longer
+  // spawn — kept and flagged, like every other broken spec.
+  buffer.setRoomVertices(0, bowtie());
+  session.apply(buffer);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+
+  std::size_t psychologyEvents = 0;
+  std::size_t conditionEvents = 0;
+  session.world()->events().subscribe<PsychologyChanged>(
+      [&](const PsychologyChanged &, WorldState &) { ++psychologyEvents; });
+  session.world()->events().subscribe<PhysicalConditionChanged>(
+      [&](const PhysicalConditionChanged &, WorldState &) {
+        ++conditionEvents;
+      });
+
+  // The seed refuses: there is no live character to seed, so nothing is
+  // stored and nothing touches the world (the fail-safe convention —
+  // rejection leaves the instance exactly as it was).
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+  REQUIRE(session.placements()[0].seed.fear == 0);
+  REQUIRE(session.placements()[0].seed.health == 100);
+  REQUIRE(session.placements()[0].seed.fatigue == 0);
+  session.stepPerception(); // Resolve: nothing publishes — the refusal.
+  REQUIRE(psychologyEvents == 0);
+  REQUIRE(conditionEvents == 0);
+
+  // Fix the room: the recompile respawns the agent — fresh and unseeded
+  // (the refused seed was never stored).
+  buffer.setRoomVertices(0, square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  const PsychologyState *psychology = findPsychologyState(
+      *session.world(), session.placements()[0].character);
+  const PhysicalCondition *condition = findPhysicalCondition(
+      *session.world(), session.placements()[0].character);
+  REQUIRE(psychology != nullptr);
+  REQUIRE(condition != nullptr);
+  REQUIRE(psychology->get(PsychologyDimension::kFear) == 0);
+  REQUIRE(condition->get(PhysicalDimension::kHealth) == 100);
+  REQUIRE(condition->get(PhysicalDimension::kFatigue) == 0);
+
+  // Now spawned: the seed applies — live, immediately.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+  REQUIRE(psychology->get(PsychologyDimension::kFear) == 25);
+  REQUIRE(condition->get(PhysicalDimension::kHealth) == 75);
+  REQUIRE(condition->get(PhysicalDimension::kFatigue) == 15);
+}
+
+TEST_CASE("session: same seeds give identical state after N turns",
+          "[editor]") {
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+
+  // Two fresh sessions, the same buffer, the same seed, the same turns:
+  // identical state at the end. The recovery tick (updateFear) runs inside
+  // stepTurn, so the seeded fear decays identically in both runs —
+  // determinism is the point, not the exact values.
+  SimSession first;
+  first.apply(buffer);
+  REQUIRE(ok(first.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(first.seedState(0, AgentStateSeed{30, 80, 10})));
+
+  SimSession second;
+  second.apply(buffer);
+  REQUIRE(ok(second.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(second.seedState(0, AgentStateSeed{30, 80, 10})));
+
+  for (int turn = 0; turn < 3; ++turn) {
+    first.stepTurn();
+    second.stepTurn();
+  }
+
+  const PsychologyState *firstPsych =
+      findPsychologyState(*first.world(), first.placements()[0].character);
+  const PsychologyState *secondPsych =
+      findPsychologyState(*second.world(), second.placements()[0].character);
+  const PhysicalCondition *firstCondition =
+      findPhysicalCondition(*first.world(), first.placements()[0].character);
+  const PhysicalCondition *secondCondition =
+      findPhysicalCondition(*second.world(), second.placements()[0].character);
+  REQUIRE(firstPsych != nullptr);
+  REQUIRE(secondPsych != nullptr);
+  REQUIRE(firstCondition != nullptr);
+  REQUIRE(secondCondition != nullptr);
+  REQUIRE(firstPsych->get(PsychologyDimension::kFear) ==
+          secondPsych->get(PsychologyDimension::kFear));
+  REQUIRE(firstCondition->get(PhysicalDimension::kHealth) ==
+          secondCondition->get(PhysicalDimension::kHealth));
+  REQUIRE(firstCondition->get(PhysicalDimension::kFatigue) ==
+          secondCondition->get(PhysicalDimension::kFatigue));
+  // The seed survived the turns: fear decayed from 30 (the recovery tick),
+  // health/fatigue held (no actions ran — nothing else writes condition).
+  REQUIRE(firstPsych->get(PsychologyDimension::kFear) < 30);
+  REQUIRE(firstCondition->get(PhysicalDimension::kHealth) == 80);
+  REQUIRE(firstCondition->get(PhysicalDimension::kFatigue) == 10);
+}
+
+TEST_CASE("session: a seeded agent returns to its seed after drifting turns",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+
+  // Drift first: the recovery tick decays fear across turns; health and
+  // fatigue hold (no actions run — nothing else writes condition).
+  session.stepTurn();
+  session.stepTurn();
+  const PsychologyState *drifted = findPsychologyState(
+      *session.world(), session.placements()[0].character);
+  REQUIRE(drifted != nullptr);
+  REQUIRE(drifted->get(PsychologyDimension::kFear) < 25);
+
+  // The recompile is a fresh run: the agent RETURNS to its seed values —
+  // the fresh-run model's actual claim, pinned with drift in between (a
+  // seed-and-immediately-recompile would pass even if re-seeding did
+  // nothing).
+  session.apply(buffer);
+  const PsychologyState *reseeded = findPsychologyState(
+      *session.world(), session.placements()[0].character);
+  const PhysicalCondition *condition = findPhysicalCondition(
+      *session.world(), session.placements()[0].character);
+  REQUIRE(reseeded != nullptr);
+  REQUIRE(condition != nullptr);
+  REQUIRE(reseeded->get(PsychologyDimension::kFear) == 25);
+  REQUIRE(condition->get(PhysicalDimension::kHealth) == 75);
+  REQUIRE(condition->get(PhysicalDimension::kFatigue) == 15);
+}
+
+TEST_CASE("session: the re-seed publishes its deltas on the fresh world's bus",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{25, 75, 15})));
+
+  // Recompile: the re-seed publishes during apply — on the fresh world's
+  // bus (the old bus and its subscribers died with the old world; the
+  // session's own collectors re-subscribe in apply, but they do not watch
+  // psychology/condition — that arrives with the M3 inspection work).
+  session.apply(buffer);
+
+  // Subscribing before the next resolve still receives the queued events:
+  // resolve drains the whole queue to whoever is subscribed at drain time
+  // (event-major delivery; the subscriber list is snapshotted at drain
+  // start).
+  std::vector<PsychologyChanged> psychologyEvents;
+  std::vector<PhysicalConditionChanged> conditionEvents;
+  session.world()->events().subscribe<PsychologyChanged>(
+      [&](const PsychologyChanged &event, WorldState &) {
+        psychologyEvents.push_back(event);
+      });
+  session.world()->events().subscribe<PhysicalConditionChanged>(
+      [&](const PhysicalConditionChanged &event, WorldState &) {
+        conditionEvents.push_back(event);
+      });
+  session.stepPerception(); // Resolve: delivers the queued re-seed deltas.
+
+  // The fresh agent spawns calm/healthy, then re-seeds: fear 0 -> 25,
+  // health 100 -> 75, fatigue 0 -> 15.
+  REQUIRE(psychologyEvents.size() == 1);
+  REQUIRE(psychologyEvents[0].dimension == PsychologyDimension::kFear);
+  REQUIRE(psychologyEvents[0].before == 0);
+  REQUIRE(psychologyEvents[0].after == 25);
+  REQUIRE(conditionEvents.size() == 2);
+  REQUIRE(conditionEvents[0].dimension == PhysicalDimension::kHealth);
+  REQUIRE(conditionEvents[0].before == 100);
+  REQUIRE(conditionEvents[0].after == 75);
+  REQUIRE(conditionEvents[1].dimension == PhysicalDimension::kFatigue);
+  REQUIRE(conditionEvents[1].before == 0);
+  REQUIRE(conditionEvents[1].after == 15);
 }

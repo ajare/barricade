@@ -13,6 +13,8 @@
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
+#include "barricade/world/physical_condition.hpp"
+#include "barricade/world/psychology.hpp"
 
 #include "imgui.h"
 #include "imgui_internal.h" // DockBuilder* live here on the docking branch.
@@ -261,6 +263,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.selectedDoor = -1;
   state.selectedWall = -1;
   state.selectedAgent = -1;
+  state.seedDraftOwner = -1; // The seed draft follows the selection.
   state.placeAgentMode = false;
   state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
@@ -576,6 +579,7 @@ void drawBlueprintTree(AppState &state) {
           state.selectedRoom = -1;
           state.selectedDoor = -1;
           state.selectedAgent = -1; // Placement indices shifted or dropped.
+          state.seedDraftOwner = -1; // Nor the seed draft's owner.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
                                 // silently point at different rooms.
           resetDecisionView(state); // And for the decision view's picks.
@@ -867,6 +871,7 @@ void drawInspector(AppState &state) {
         state.selectedRoom = -1;
         state.selectedDoor = -1;
         state.selectedAgent = -1; // Placement indices shifted or dropped.
+        state.seedDraftOwner = -1; // Nor the seed draft's owner.
         resetPathTool(state); // See the tree's Remove room: indices shift.
         resetDecisionView(state); // And for the decision view's picks.
         state.bufferDirty = true;
@@ -1050,6 +1055,7 @@ void drawModals(AppState &state) {
         state.selectedWall = -1;
         state.selectedAgent = -1;
         state.selectedDefinition = -1;
+        state.seedDraftOwner = -1;
         state.placeAgentMode = false;
         state.session.reset(); // Agents and authored definitions are
                                // transient; New drops them with the world.
@@ -1558,6 +1564,11 @@ void drawPerceptionPanel(AppState &state) {
                     p.spawned ? "" : "  [not placed]");
       if (ImGui::Selectable(label, selected)) {
         state.selectedAgent = selected ? -1 : static_cast<int>(i);
+        // Any selection change forces a draft resync: the seed draft must
+        // never outlive the placement it was synced to — placement indices
+        // are reused by remove/place cycles, and a stale draft would write
+        // the old agent's seed onto the new one.
+        state.seedDraftOwner = -1;
       }
       if (!p.spawned && !p.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
@@ -1598,9 +1609,82 @@ void drawPerceptionPanel(AppState &state) {
                             sel.position.y,
                             specRoom.valid() ? roomNameOf(specRoom) : "<room>");
       }
+      // --- Starting runtime state (SIM-075) ----------------------------------
+      // Seed vs. live: the spec-vs-live pattern the positions established,
+      // extended to fear/health/fatigue. Seeds need a placed agent —
+      // unspawned placements refuse them (the library's contract). Edited
+      // here, written through via SimSession::seedState (the controlled
+      // write paths only, applied live), and re-applied at every recompile:
+      // agents return to their seed values like they return to their spec
+      // positions.
+      {
+        // Draft sync: the sliders own the draft ints; synced from the spec
+        // when the selection changes.
+        if (state.seedDraftOwner != state.selectedAgent) {
+          state.seedDraftOwner = state.selectedAgent;
+          state.seedDraftFear = static_cast<int>(sel.seed.fear);
+          state.seedDraftHealth = static_cast<int>(sel.seed.health);
+          state.seedDraftFatigue = static_cast<int>(sel.seed.fatigue);
+        }
+        ImGui::TextDisabled("    seed: fear %d · health %d · fatigue %d",
+                            static_cast<int>(sel.seed.fear),
+                            static_cast<int>(sel.seed.health),
+                            static_cast<int>(sel.seed.fatigue));
+        if (sel.spawned && sel.character.valid() &&
+            state.session.world() != nullptr) {
+          const PsychologyState *psy =
+              findPsychologyState(*state.session.world(), sel.character);
+          const PhysicalCondition *cond =
+              findPhysicalCondition(*state.session.world(), sel.character);
+          if (psy != nullptr && cond != nullptr) {
+            ImGui::TextDisabled(
+                "    live: fear %d · health %d · fatigue %d",
+                static_cast<int>(psy->get(PsychologyDimension::kFear)),
+                static_cast<int>(cond->get(PhysicalDimension::kHealth)),
+                static_cast<int>(cond->get(PhysicalDimension::kFatigue)));
+          }
+        }
+        if (sel.spawned) {
+          ImGui::SetNextItemWidth(160.0f);
+          ImGui::SliderInt("Fear", &state.seedDraftFear, 0, 100);
+          ImGui::SetNextItemWidth(160.0f);
+          ImGui::SliderInt("Health", &state.seedDraftHealth, 0, 100);
+          ImGui::SetNextItemWidth(160.0f);
+          ImGui::SliderInt("Fatigue", &state.seedDraftFatigue, 0, 100);
+          const AgentStateSeed draftSeed{
+              static_cast<PsychologyValue>(state.seedDraftFear),
+              static_cast<ConditionValue>(state.seedDraftHealth),
+              static_cast<ConditionValue>(state.seedDraftFatigue)};
+          if (!(draftSeed.fear == sel.seed.fear &&
+                draftSeed.health == sel.seed.health &&
+                draftSeed.fatigue == sel.seed.fatigue)) {
+            if (ok(state.session.seedState(
+                    static_cast<std::size_t>(state.selectedAgent),
+                    draftSeed))) {
+              // The live readout above shows the new values from the next
+              // frame; fear decays from the next turn (the recovery tick).
+              state.statusMessage = "seed applied — re-seeds at every compile";
+            } else {
+              // Unreachable with bounded sliders; snap back honestly anyway.
+              // The message stays cause-neutral: seedState fails on an
+              // invalid index too, not just on out-of-range values.
+              state.seedDraftFear = static_cast<int>(sel.seed.fear);
+              state.seedDraftHealth = static_cast<int>(sel.seed.health);
+              state.seedDraftFatigue = static_cast<int>(sel.seed.fatigue);
+              state.statusMessage = "seed not applied — invalid index or value";
+            }
+          }
+        } else {
+          // The library's contract: seeds need a placed agent — unspawned
+          // placements refuse them (the spec stays untouched).
+          ImGui::TextDisabled(
+              "    (not placed — fix the room, recompile, then seed)");
+        }
+      }
       if (ImGui::Button("Delete selected agent")) {
         state.session.removeAgent(static_cast<std::size_t>(state.selectedAgent));
         state.selectedAgent = -1;
+        state.seedDraftOwner = -1; // The freed index is reusable; drop the draft.
         // The destroy event is queued, not delivered: other agents' beliefs
         // about it clear at the next resolve (the next turn) — D1's
         // eventual-consistency semantics, visible right here.

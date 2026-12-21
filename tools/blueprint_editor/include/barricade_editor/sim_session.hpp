@@ -88,6 +88,8 @@
 #include "barricade/world/objective_scoring.hpp"
 #include "barricade/world/objective_selection.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/physical_condition.hpp"
+#include "barricade/world/psychology.hpp"
 #include "barricade/world/relationship.hpp"
 #include "barricade/world/scheduler.hpp"
 #include "barricade/world/simulation.hpp"
@@ -108,6 +110,22 @@ namespace editor {
 inline constexpr std::size_t kNoCharacterDefinition =
     static_cast<std::size_t>(-1);
 
+/// \brief A placement's authored starting runtime state (SIM-075).
+///
+/// Per-instance — condition is deliberately not definition-side content
+/// (docs/systems/physical-condition.md) — the same fear/health/fatigue
+/// triple the scenario format carries (\c state: {fear, health, fatigue}).
+/// The defaults are the fresh-spawn values (untroubled fear; uninjured,
+/// fresh condition), so a seed equal to them applies no delta — an honest
+/// no-op that publishes nothing. Session state: survives recompiles, and
+/// every recompile re-seeds — agents return to their seed values like they
+/// return to their spec positions (the fresh-run model, kept honest).
+struct AgentStateSeed {
+  PsychologyValue fear = 0;    ///< Starting fear (0–100).
+  ConditionValue health = 100; ///< Starting health (0–100, 100 = unhurt).
+  ConditionValue fatigue = 0;  ///< Starting fatigue (0–100, 0 = fresh).
+};
+
 /// \brief One transient agent placement (session state, not document state).
 ///
 /// The durable half is the spec — \c label, \c bufferRoom, \c position,
@@ -125,6 +143,11 @@ struct AgentPlacement {
   /// world's \c AgentDefinitionId (a fresh world mints fresh ids). \c
   /// kNoCharacterDefinition spawns from the shared Observer definition.
   std::size_t definition = kNoCharacterDefinition;
+
+  /// The authored starting runtime state (SIM-075): re-seeded at every
+  /// spawn/recompile through the controlled write paths only (see \c
+  /// SimSession::seedState).
+  AgentStateSeed seed;
 
   CharacterId character = invalidId<CharacterId>(); ///< Live entity, current world.
   bool spawned = false;     ///< True iff the spec spawned into the current world.
@@ -330,6 +353,25 @@ class SimSession {
   Status placeAgent(std::size_t bufferRoom, const Vec2 &position,
                     std::string label,
                     std::size_t definition = kNoCharacterDefinition);
+
+  /// \brief Author a placement's starting runtime state (SIM-075).
+  ///
+  /// Requires a spawned placement: the seed is stored on the placement
+  /// (surviving recompiles — every recompile re-seeds) and applied to the
+  /// live character immediately — through the controlled write paths only
+  /// ((target − current) deltas via \c applyPsychologyDelta / \c
+  /// applyConditionDelta; \c PsychologyChanged / \c PhysicalConditionChanged
+  /// ride the bus as designed). An unspawned placement (a broken room or
+  /// position — kept and flagged) refuses without world contact, spec
+  /// untouched: fix the room, recompile, then seed (the fail-safe
+  /// convention — rejection leaves the instance exactly as it was). Values
+  /// outside 0–100 reject the whole seed, never clamped (validate-once, the
+  /// definition-side posture); an out-of-range index changes nothing.
+  ///
+  /// \return \c Status::kOk when the seed is stored and applied; \c
+  ///   Status::kFailure when the placement is missing, unspawned, or a
+  ///   value is invalid.
+  Status seedState(std::size_t placementIndex, const AgentStateSeed &seed);
 
   /// \brief Remove a placement: destroy its entity (if live) and drop the spec.
   ///
@@ -674,6 +716,15 @@ class SimSession {
  private:
   /// \brief Re-spawn every placement spec into the current world (after apply).
   void reapplyPlacements();
+
+  /// \brief Write a seed into a live character through the controlled paths
+  /// only (the scenario runner's seeding pattern): (target − current)
+  /// deltas via \c applyPsychologyDelta / \c applyConditionDelta — clamped,
+  /// announced, never a direct component write. A zero delta writes nothing
+  /// (and publishes nothing): a seed equal to the live value is an honest
+  /// no-op.
+  void applySeed(WorldState &world, CharacterId character,
+                 const AgentStateSeed &seed);
 
   /// \brief Start a new turn's walk when none is active (idle or complete):
   /// clear the collectors, begin a \c Scheduler::StepCursor, bump the turn

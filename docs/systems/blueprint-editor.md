@@ -276,11 +276,12 @@ read the environment through it (`state.env()`), replacing the old standalone
 
 ### Transient placements
 
-A placement is a spec — `{ label, bufferRoom, position, definition }` plus
-its spawned character and a flag/error — stored as **session state, not
+A placement is a spec — `{ label, bufferRoom, position, definition, seed }`
+plus its spawned character and a flag/error — stored as **session state, not
 document state**, and re-applied after every rebuild. `definition` is the
 index of an **authored character definition** (below) or the sentinel for the
-shared Observer; each spawns via `spawnCharacter`, which validates
+shared Observer; `seed` is the placement's **starting runtime state** (also
+below); each spawns via `spawnCharacter`, which validates
 strictly-interior placement for free; a spec whose position no longer lands
 inside its room (edited, or skipped as invalid) is **kept and flagged**,
 never silently dropped, matching the editor's keep-and-flag rule. The spec is
@@ -313,6 +314,34 @@ the fallback — a placement without an authored definition (the pre-SIM-074
 call shape, and the Place-agent tool's choice when nothing is selected)
 spawns from it, bit-identically. The Perception panel's agent list shows
 each agent's definition name beside its label.
+
+### Starting runtime state (SIM-075)
+
+Each placement carries an authored **starting runtime state** — fear,
+health, fatigue (0–100 each) — per instance, exactly as the scenario format
+carries it (`state: {fear, health, fatigue}`): condition is deliberately
+*not* definition-side content, so the seed lives on the placement spec
+(`AgentPlacement::seed`), not on the character definition. The defaults are
+the fresh-spawn values (untroubled fear 0; uninjured, fresh condition —
+health 100, fatigue 0), so a seed equal to them applies no delta. Seeding
+goes through the **controlled write paths only** — (target − current)
+deltas via `applyPsychologyDelta` / `applyConditionDelta`, the scenario
+runner's pattern — never a direct component write; `PsychologyChanged` /
+`PhysicalConditionChanged` ride the bus as designed (they become visible in
+the turn log with the M3 inspection work). `SimSession::seedState(index,
+seed)` requires a spawned placement: it stores the seed on the spec and
+applies it live. An unspawned placement (a broken room or position — kept
+and flagged) refuses the seed without world contact, spec untouched: fix
+the room, recompile, then seed (the fail-safe convention — rejection leaves
+the instance exactly as it was). Values outside 0–100 reject the whole
+seed, never clamped (validate-once, the definition-side posture).
+**Every recompile re-seeds**: agents return to their seed values like they
+return to their spec positions — the fresh-run model, kept honest. The
+Agents section of the Perception panel shows **seed vs. live** for the
+selected agent (the spec-vs-live pattern the positions established,
+extended) and edits the seed through three bounded sliders (disabled for
+`[not placed]` agents — a seed needs a placed agent); fear decays from the
+next turn (the recovery tick runs inside `stepTurn`).
 
 ### Placement, turns and orders
 

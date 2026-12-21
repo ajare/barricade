@@ -157,6 +157,19 @@ struct AppState {
     return static_cast<std::size_t>(selectedDefinition);
   }
 
+  // --- Starting-state draft (SIM-075) ----------------------------------------
+  // The selected placement's seed draft: fear/health/fatigue (0–100). The
+  // widgets own these (imgui needs stable addresses across frames); synced
+  // from the session's spec when \c seedDraftOwner differs from
+  // \c selectedAgent, and written through via \c SimSession::seedState when
+  // they differ from the spec — applied live when the placement is spawned,
+  // and re-applied at every recompile (the fresh-run model).
+
+  int seedDraftFear = 0;
+  int seedDraftHealth = 100;
+  int seedDraftFatigue = 0;
+  int seedDraftOwner = -1;
+
   // --- Decision view (SIM-018–025) ------------------------------------------
   // The panel's own transient state: what the issue/planner controls are
   // configured for, the last plan result, and the decision probe's stage

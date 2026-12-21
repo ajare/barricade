@@ -255,6 +255,10 @@ void SimSession::reapplyPlacements() {
     if (ok(s)) {
       placement.character = character;
       placement.spawned = true;
+      // Re-seed (SIM-075): the spec's seed is part of the fresh-run model —
+      // agents return to their seed values like they return to their spec
+      // positions. Controlled write paths only (the runner's pattern).
+      applySeed(*world_, character, placement.seed);
     } else {
       // spawnCharacter's only runtime failure here is validation: the
       // position is no longer strictly inside the (possibly edited) room.
@@ -297,9 +301,76 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
     return s; // Validation failure: nothing appended.
   }
   placements_.push_back(AgentPlacement{std::move(label), bufferRoom, position,
-                                       definition, character, true,
-                                       std::string()});
+                                       definition, AgentStateSeed{},
+                                       character, true, std::string()});
+  // Apply the seed at initial spawn too (SIM-075): a no-op today — the
+  // default seed equals the fresh-spawn component values (calm/healthy),
+  // so every delta is zero and nothing publishes — but it keeps the
+  // invariant unconditional: after placeAgent returns, the live state
+  // matches the spec's seed, exactly as reapplyPlacements guarantees after
+  // every recompile. If the seed defaults ever diverge from
+  // PsychologyState::calm()/PhysicalCondition::healthy(), this is what
+  // keeps spec and live honest without a recompile.
+  applySeed(*world_, character, placements_.back().seed);
   return Status::kOk;
+}
+
+Status SimSession::seedState(std::size_t placementIndex,
+                             const AgentStateSeed &seed) {
+  if (placementIndex >= placements_.size()) {
+    return Status::kFailure;
+  }
+  const AgentPlacement &placement = placements_[placementIndex];
+  // The seed applies to a live character: an unspawned placement (a broken
+  // room or position — kept and flagged) refuses without world contact,
+  // spec untouched (the fail-safe convention: rejection leaves the
+  // instance exactly as it was). Fix the room, recompile, then seed.
+  if (!placement.spawned || !placement.character.valid() || world_ == nullptr) {
+    return Status::kFailure;
+  }
+  // Validate-once, the definition-side posture: one out-of-range value
+  // rejects the whole seed, never clamped, nothing changes.
+  if (seed.fear < kMinPsychologyValue || seed.fear > kMaxPsychologyValue ||
+      seed.health < kMinConditionValue || seed.health > kMaxConditionValue ||
+      seed.fatigue < kMinConditionValue || seed.fatigue > kMaxConditionValue) {
+    return Status::kFailure;
+  }
+  placements_[placementIndex].seed = seed;
+  applySeed(*world_, placement.character, seed);
+  return Status::kOk;
+}
+
+void SimSession::applySeed(WorldState &world, CharacterId character,
+                           const AgentStateSeed &seed) {
+  // The scenario runner's seeding pattern (scenario_runner.cpp): (target −
+  // current) deltas through the controlled write paths — clamped,
+  // announced, never a direct component write. A zero delta writes nothing
+  // (and publishes nothing): a seed equal to the live value is an honest
+  // no-op.
+  if (const PsychologyState *psychology =
+          findPsychologyState(world, character)) {
+    const PsychologyValue delta =
+        seed.fear - psychology->get(PsychologyDimension::kFear);
+    if (delta != 0) {
+      applyPsychologyDelta(world, character, PsychologyDimension::kFear,
+                           delta);
+    }
+  }
+  if (const PhysicalCondition *condition =
+          findPhysicalCondition(world, character)) {
+    const ConditionValue healthDelta =
+        seed.health - condition->get(PhysicalDimension::kHealth);
+    const ConditionValue fatigueDelta =
+        seed.fatigue - condition->get(PhysicalDimension::kFatigue);
+    if (healthDelta != 0) {
+      applyConditionDelta(world, character, PhysicalDimension::kHealth,
+                          healthDelta);
+    }
+    if (fatigueDelta != 0) {
+      applyConditionDelta(world, character, PhysicalDimension::kFatigue,
+                          fatigueDelta);
+    }
+  }
 }
 
 Status SimSession::removeAgent(std::size_t placementIndex) {
