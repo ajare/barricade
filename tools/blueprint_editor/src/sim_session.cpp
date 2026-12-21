@@ -33,6 +33,24 @@ CharacterId placementCharacter(const std::vector<AgentPlacement> &placements,
   return placement.character;
 }
 
+/// \brief The placement's character when it is live in \c world, else the
+/// invalid token (SIM-077's read battery).
+///
+/// \c placementCharacter's token-sentinel answer plus the **registry's**
+/// liveness check (the SIM-076 audit's contract): a stale \c spawned flag
+/// with a destroyed entity — reachable only by an external producer, the
+/// session's own removal path drops the spec in the same call — refuses
+/// world contact here too, so a read never answers from a dead entity's
+/// ghosts.
+CharacterId liveCharacter(const std::vector<AgentPlacement> &placements,
+                          std::size_t index, const WorldState &world) {
+  const CharacterId character = placementCharacter(placements, index);
+  if (!character.valid() || !world.entities().valid(character)) {
+    return invalidId<CharacterId>();
+  }
+  return character;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -76,6 +94,15 @@ void TurnEventCollector::subscribe(EventBus &bus) {
   subscribeTo<ObjectiveCompleted>(bus);
   subscribeTo<ObjectiveAbandoned>(bus);
   subscribeTo<ObjectiveSelected>(bus);
+  // The M3 state family (SIM-077): the dynamics the turn now makes visible
+  // — fear recovery and group spread (PsychologyChanged), condition deltas
+  // (PhysicalConditionChanged) and relationship movement
+  // (RelationshipChanged). The payloads store by value like the rest of
+  // the catalogue; the shell formats them with its name tables (the core
+  // keeps no name tables).
+  subscribeTo<PsychologyChanged>(bus);
+  subscribeTo<PhysicalConditionChanged>(bus);
+  subscribeTo<RelationshipChanged>(bus);
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +732,139 @@ std::optional<RelationshipValue> SimSession::relationshipValue(
     return std::nullopt;
   }
   return relationship->get(dimension);
+}
+
+// --- M3 state reads (SIM-077) -----------------------------------------------
+
+std::optional<AgentPsychologyReadout> SimSession::agentPsychology(
+    std::size_t placementIndex) const {
+  if (world_ == nullptr) {
+    return std::nullopt;
+  }
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return std::nullopt;
+  }
+  const PsychologyState *state = findPsychologyState(*world_, character);
+  if (state == nullptr) {
+    // Unreachable for a spawned character (the component is attached at
+    // spawn) — the honest fail-safe, never a dressed-up zero.
+    return std::nullopt;
+  }
+  AgentPsychologyReadout readout;
+  readout.fear = state->get(PsychologyDimension::kFear);
+  readout.fearFraction = fearFraction(*world_, character);
+  return readout;
+}
+
+std::optional<AgentConditionReadout> SimSession::agentCondition(
+    std::size_t placementIndex) const {
+  if (world_ == nullptr) {
+    return std::nullopt;
+  }
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return std::nullopt;
+  }
+  const PhysicalCondition *condition = findPhysicalCondition(*world_, character);
+  if (condition == nullptr) {
+    return std::nullopt; // Unreachable for a spawned character; see above.
+  }
+  AgentConditionReadout readout;
+  readout.health = condition->get(PhysicalDimension::kHealth);
+  readout.fatigue = condition->get(PhysicalDimension::kFatigue);
+  return readout;
+}
+
+std::vector<AgentRelationshipReadout> SimSession::agentRelationships(
+    std::size_t placementIndex) const {
+  std::vector<AgentRelationshipReadout> result;
+  if (world_ == nullptr) {
+    return result;
+  }
+  const CharacterId holder =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!holder.valid()) {
+    return result;
+  }
+  // The holder's live map: null only where the component is missing
+  // (unreachable for a spawned character) — an honest empty then, rather
+  // than a full neutral vector dressed up as data.
+  if (findRelationshipMap(*world_, holder) == nullptr) {
+    return result;
+  }
+  // One entry per **other spawned placement**, in placement-index order
+  // (the editor's canonical agent order — deterministic; the map itself is
+  // token-ordered, so a materialised pair's values are the world's own
+  // answer either way).
+  for (std::size_t other = 0; other < placements_.size(); ++other) {
+    if (other == placementIndex) {
+      continue;
+    }
+    const CharacterId target = liveCharacter(placements_, other, *world_);
+    if (!target.valid()) {
+      continue; // Unspawned or dead: not an agent of the current world.
+    }
+    AgentRelationshipReadout entry;
+    entry.targetPlacement = other;
+    entry.target = target;
+    // findRelationship answers null for an absent pair — absence *is*
+    // neutral (the lazy-entry rule), so the neutral fill is the honest
+    // answer for the pair, not a placeholder. The target-liveness re-check
+    // keeps it honest even where the cleanup subscriber never ran.
+    if (const Relationship *relationship =
+            findRelationship(*world_, holder, target)) {
+      for (std::size_t dimension = 0; dimension < kRelationshipDimensionCount;
+           ++dimension) {
+        entry.values[dimension] =
+            relationship->get(kAllRelationshipDimensions[dimension]);
+      }
+    } else {
+      entry.values.fill(kMinRelationshipValue);
+    }
+    result.push_back(entry);
+  }
+  return result;
+}
+
+std::optional<AgentAuthoredReadout> SimSession::agentAuthoredProperties(
+    std::size_t placementIndex) const {
+  if (world_ == nullptr) {
+    return std::nullopt;
+  }
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return std::nullopt;
+  }
+  // The public definition chain (SIM-077's ticket wording): the agent's
+  // CharacterState::definition reference through the current world's
+  // catalog — one resolution for both property sets (the definition is
+  // immutable per world). An Observer agent resolves to the Observer
+  // definition's neutral properties; an authored definition answers its
+  // own content.
+  const CharacterState *state = findCharacter(*world_, character);
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  const CharacterDefinition *definition =
+      world_->catalog().get<CharacterDefinition>(state->definition);
+  if (definition == nullptr) {
+    return std::nullopt; // Unreachable for a spawned character (spawn
+                         // validates the definition exists); see above.
+  }
+  AgentAuthoredReadout readout;
+  for (std::size_t index = 0; index < kAttributeCount; ++index) {
+    readout.attributes[index] =
+        definition->properties.attributes.get(kAllAttributes[index]);
+  }
+  for (std::size_t index = 0; index < kPersonalityTraitCount; ++index) {
+    readout.personality[index] = definition->properties.personality.get(
+        kAllPersonalityTraits[index]);
+  }
+  return readout;
 }
 
 void SimSession::stepPerception() {

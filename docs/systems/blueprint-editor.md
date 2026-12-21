@@ -327,8 +327,8 @@ health 100, fatigue 0), so a seed equal to them applies no delta. Seeding
 goes through the **controlled write paths only** — (target − current)
 deltas via `applyPsychologyDelta` / `applyConditionDelta`, the scenario
 runner's pattern — never a direct component write; `PsychologyChanged` /
-`PhysicalConditionChanged` ride the bus as designed (they become visible in
-the turn log with the M3 inspection work). `SimSession::seedState(index,
+`PhysicalConditionChanged` ride the bus as designed (the turn log shows
+them — SIM-077). `SimSession::seedState(index,
 seed)` requires a spawned **and live** placement: it stores the seed on the
 spec and applies it live. An unspawned placement (a broken room or position
 — kept and flagged) refuses the seed without world contact, spec untouched
@@ -342,8 +342,13 @@ return to their spec positions — the fresh-run model, kept honest. The
 Agents section of the Perception panel shows **seed vs. live** for the
 selected agent (the spec-vs-live pattern the positions established,
 extended) and edits the seed through three bounded sliders (disabled for
-`[not placed]` agents — a seed needs a placed agent); fear decays from the
-next turn (the recovery tick runs inside `stepTurn`).
+`[not placed]` agents — a seed needs a placed agent). Sliders **commit on
+release**: the drag moves the draft alone, and `seedState` fires once when
+the drag ends — one gesture, one seed write, one `PsychologyChanged` /
+`PhysicalConditionChanged` per axis that moved (the turn log shows exactly
+that, not the drag's intermediate values; SIM-077's events made the
+difference visible). Fear decays from the next turn (the recovery tick runs
+inside `stepTurn`).
 
 ### Authored relationships (SIM-076)
 
@@ -387,6 +392,40 @@ honestly on any rejection. Relationships ship with no producers yet
 (SIM-049/050's billing), so seeding is the only way they move — and the
 SIM-036/037 `relationshipAffinityPull` consumes them from here.
 
+### M3 state reads and turn-log events (SIM-077)
+
+The M3 dynamics already ran in the editor — the turn walk executes
+`updateFear` and `updateGroupFear` every turn — but nothing read the
+results. SIM-077 builds the read surface and wires the events in, as the
+foundation the State panel (SIM-078), the viewport rendering (SIM-079) and
+the range fix (SIM-080) read through. `SimSession` gains four **copy-value
+read helpers** keyed by placement index (the `generatedCandidates` copy
+pattern — the shell may hold results across frames safely), all fail-safe
+(no world, out-of-range index, unspawned placement or registry-dead
+character answers `nullopt` / the empty vector — never a crash, never a
+dressed-up guess): `agentPsychology` (the fear value + its `[0, 1]`
+fraction, over `findPsychologyState` / `fearFraction`), `agentCondition`
+(health + fatigue, over `findPhysicalCondition`), `agentRelationships`
+(one entry per **other spawned placement**, in placement order — a
+materialised pair answers its stored values, an absent pair answers
+neutral, the all-zero fill of the lazy-entry rule, so the vector never
+misses a placed target; unspawned targets answer no entry) and
+`agentAuthoredProperties` (attributes + personality resolved through the
+public definition chain — `CharacterState::definition` →
+`AgentCatalog::get<CharacterDefinition>`; an Observer agent answers the
+neutral properties until SIM-074 authors a definition and the agent
+re-spawns from it). The editor stays a **pure consumer** of the public core
+API: every surface above is already public, and no `barricade_core`
+surface changes. `TurnEventCollector::subscribe` adds the three M3 event
+types (`PsychologyChanged`, `PhysicalConditionChanged`,
+`RelationshipChanged`), payloads stored by value like the rest of the
+catalogue, and the shell formats the log entries with its own name tables
+(dimension names, `before -> after` deltas — fail-closed switches with
+explicit sentinel cases; the core keeps no name tables). The turn log now
+tells what moved: fear recovery and group spread, condition deltas and
+relationship movement — cause-agnostic by design (the payload says what
+moved, not why; the producer knows, and the diagnostics read the stream).
+
 ### Placement, turns and orders
 
 The toolbar's **Place agent** toggle arms a click-to-place tool; **Step
@@ -413,10 +452,17 @@ observation of the latest turn draws a sight-line from observer to observed.
 A dockable **Perception** panel lists the agents (select/delete, with a
 spec-vs-live and movement-status readout), its knowledge, the latest turn's
 observations, and the latest turn's **turn log** — arrivals, interruptions,
-room entries, order rejections and the objective lifecycle (starts,
-suspends, resumes, completions, abandons, decision records), formatted from
-the typed payloads the `TurnEventCollector` stores by value (capped at
-sixteen entries for readability). Only detections that *were* generated draw
+room entries, the objective lifecycle (starts,
+suspends, resumes, completions, abandons, decision records) and the M3
+state deltas (psychology, condition, relationship — `before -> after`,
+SIM-077), formatted from
+the typed payloads the `TurnEventCollector` stores by value; the panel
+shows the sixteen most recent entries for readability — honest tail
+truncation with an "… N earlier event(s)" counter when a turn held more.
+The log carries its own reference — a grey legend stating the line grammar
+(what produces a fear line and in what turn order): the events are
+cause-agnostic by design, so the reasons live *with the log*, never
+guessed into the payloads. Only detections that *were* generated draw
 a line — a blocked or out-of-range pair draws nothing, which is the point.
 
 ### Knowledge (selected agent)
@@ -694,7 +740,11 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   (SIM-074), starting-state seeds (SIM-075), authored directed
   relationships (SIM-076 — asymmetric read-back, neutral absence,
   `RelationshipChanged` deltas, the strict unspawned contract, survivor-map
-  cleanliness on removal, spec re-indexing), and perception stepping against
+  cleanliness on removal, spec re-indexing), M3 state reads and turn-log
+  events (SIM-077 — the four read helpers' fail-safe and live contracts,
+  seeded-fear recovery announced in the log, group-fear spread between
+  same-room agents, delta writes with exact before/after, and the
+  walked-vs-stepped log identity pin), and perception stepping against
   SIM-013's own geometry (same-room detection, the room and range gates,
   concave occlusion, determinism). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's

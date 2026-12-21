@@ -1127,6 +1127,39 @@ const char *observationKindName(ObservationKind kind) {
   return "unknown";
 }
 
+// --- M3 state name tables (SIM-077) -------------------------------------------
+// The turn log's delta readouts (PsychologyChanged / PhysicalConditionChanged
+// / RelationshipChanged) name their axis from these tables — the
+// relationshipDimensionName pattern: closed switches, explicit sentinel
+// cases, fail-closed to "unknown" for future dimensions (the core keeps no
+// name tables; presentation lives here).
+
+/// \brief Human-readable psychology dimension name — the single
+/// dimension→label mapping for the editor.
+const char *psychologyDimensionName(PsychologyDimension dimension) {
+  switch (dimension) {
+  case PsychologyDimension::kFear:
+    return "fear";
+  case PsychologyDimension::kCount:
+    break; // Sentinel: never a real dimension.
+  }
+  return "unknown"; // Fail-closed.
+}
+
+/// \brief Human-readable physical-condition dimension name — the single
+/// dimension→label mapping for the editor.
+const char *physicalDimensionName(PhysicalDimension dimension) {
+  switch (dimension) {
+  case PhysicalDimension::kHealth:
+    return "health";
+  case PhysicalDimension::kFatigue:
+    return "fatigue";
+  case PhysicalDimension::kCount:
+    break; // Sentinel: never a real dimension.
+  }
+  return "unknown"; // Fail-closed.
+}
+
 // ---------------------------------------------------------------------------
 // Perception panel: the simulation view's readout — the placed agents
 // (select / delete), the latest turn's log, and the selected
@@ -1651,8 +1684,11 @@ void drawPerceptionPanel(AppState &state) {
       // Seed vs. live: the spec-vs-live pattern the positions established,
       // extended to fear/health/fatigue. Seeds need a placed agent —
       // unspawned placements refuse them (the library's contract). Edited
-      // here, written through via SimSession::seedState (the controlled
-      // write paths only, applied live), and re-applied at every recompile:
+      // here and committed via SimSession::seedState (the controlled write
+      // paths only, applied live) **on slider release** — one authoring
+      // gesture, one seed write, one event (SIM-077 made the events
+      // visible, and the write-through this replaced logged every drag
+      // frame's intermediate value). Re-applied at every recompile:
       // agents return to their seed values like they return to their spec
       // positions.
       {
@@ -1685,15 +1721,25 @@ void drawPerceptionPanel(AppState &state) {
         if (sel.spawned) {
           ImGui::SetNextItemWidth(160.0f);
           ImGui::SliderInt("Fear", &state.seedDraftFear, 0, 100);
+          const bool fearActive = ImGui::IsItemActive();
           ImGui::SetNextItemWidth(160.0f);
           ImGui::SliderInt("Health", &state.seedDraftHealth, 0, 100);
+          const bool healthActive = ImGui::IsItemActive();
           ImGui::SetNextItemWidth(160.0f);
           ImGui::SliderInt("Fatigue", &state.seedDraftFatigue, 0, 100);
+          const bool fatigueActive = ImGui::IsItemActive();
           const AgentStateSeed draftSeed{
               static_cast<PsychologyValue>(state.seedDraftFear),
               static_cast<ConditionValue>(state.seedDraftHealth),
               static_cast<ConditionValue>(state.seedDraftFatigue)};
-          if (!(draftSeed.fear == sel.seed.fear &&
+          // Commit-on-release: while a slider is being dragged (active),
+          // the draft moves alone — no world contact, no event. When the
+          // drag ends the seed fires once with the final value: one
+          // gesture, one delta, one event per axis that moved. Keyboard
+          // edits never make the item active, so they still commit per
+          // key press — one event per key, as before.
+          if (!(fearActive || healthActive || fatigueActive) &&
+              !(draftSeed.fear == sel.seed.fear &&
                 draftSeed.health == sel.seed.health &&
                 draftSeed.fatigue == sel.seed.fatigue)) {
             if (ok(state.session.seedState(
@@ -2065,11 +2111,13 @@ void drawPerceptionPanel(AppState &state) {
 
   // --- Turn log (last turn) --------------------------------------------------
   // The events that make a turn readable (SIM-015/016 integration): arrivals,
-  // interruptions, room entries and order rejections — plus the objective
+  // interruptions and room entries — plus the objective
   // lifecycle (SIM-018–025 integration): starts, suspends, resumes,
-  // completions, abandons and the decision record. Formatted here from the
-  // typed payloads (the library stores them by value; presentation lives in
-  // the shell). Capped for readability — the editor is not a replay recorder.
+  // completions, abandons and the decision record — plus the M3 state
+  // dynamics (SIM-077): psychology, condition and relationship deltas.
+  // Formatted here from the typed payloads (the library stores them by
+  // value; presentation lives in the shell). Capped for readability — the
+  // editor is not a replay recorder.
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Turn log (last turn)",
                         ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2077,6 +2125,25 @@ void drawPerceptionPanel(AppState &state) {
     if (log.empty()) {
       ImGui::TextDisabled("(none — Step turn)");
     } else {
+      // The M3 legend (SIM-077): the events record what moved, not why
+      // (the payloads are cause-agnostic by design — the producer knows,
+      // and the diagnostics read the stream), so the log carries its own
+      // reference: what produces a line, in what order, and why several
+      // per agent are normal. The reasons stay out of the payloads on
+      // purpose; guessing them here would be a dressed-up guess (a
+      // recovery and a group reassurance are both negative fear deltas).
+      // Grey + wrapped — chrome, not data. ASCII-only (the default font
+      // carries no glyph beyond it).
+      ImGui::PushStyleColor(ImGuiCol_Text,
+                            ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped(
+          "Each line records one movement (the events are cause-agnostic). "
+          "Fear, in turn order: an authored seed, the recovery tick "
+          "(-3..-11/turn), group influence (same room, within 5 m - fear "
+          "spreads, bravery reassures). Several fear lines per agent per "
+          "turn are normal. Condition and relationship lines come from "
+          "authored seeds.");
+      ImGui::PopStyleColor();
       auto labelOf = [&labelById](EntityId id) -> const char * {
         const auto it = labelById.find(id);
         return it != labelById.end() ? it->second.c_str() : "<agent>";
@@ -2131,6 +2198,29 @@ void drawPerceptionPanel(AppState &state) {
           // names the objective and the reason only.
           text = "selected objective " + objectiveIdText(e->objective) +
                  " — " + selectionReasonName(e->reason);
+        } else if (const PsychologyChanged *e =
+                       std::get_if<PsychologyChanged>(&entry.event)) {
+          // The M3 state family (SIM-077): cause-agnostic delta readouts —
+          // the payload says what moved, not why (the producer knows, and
+          // the diagnostics read the stream). Dimension names from the
+          // shell's table; ASCII arrow (the default font carries no glyph
+          // beyond ASCII).
+          text = std::string(labelOf(e->agent)) + ": " +
+                 psychologyDimensionName(e->dimension) + " " +
+                 std::to_string(e->before) + " -> " + std::to_string(e->after);
+        } else if (const PhysicalConditionChanged *e =
+                       std::get_if<PhysicalConditionChanged>(&entry.event)) {
+          text = std::string(labelOf(e->agent)) + ": " +
+                 physicalDimensionName(e->dimension) + " " +
+                 std::to_string(e->before) + " -> " + std::to_string(e->after);
+        } else if (const RelationshipChanged *e =
+                       std::get_if<RelationshipChanged>(&entry.event)) {
+          // The holder is the agent feeling, the target the one felt
+          // toward — directed by construction, like the pair specs.
+          text = std::string(labelOf(e->holder)) + " -> " +
+                 labelOf(e->target) + ": " +
+                 relationshipDimensionName(e->dimension) + " " +
+                 std::to_string(e->before) + " -> " + std::to_string(e->after);
         } else {
           text = "<event>";
         }

@@ -49,6 +49,17 @@
 /// path only. Placement indices re-index exactly like the placements
 /// themselves; pairs touching a removed placement drop.
 ///
+/// \par M3 state reads (SIM-077)
+/// The M3 dynamics — fear recovery and spread, condition changes,
+/// relationship movement — run in the turn but were invisible: nothing read
+/// the results. The session now answers them as copy-value read helpers
+/// keyed by placement index (\c agentPsychology, \c agentCondition, \c
+/// agentRelationships, \c agentAuthoredProperties — the generatedCandidates
+/// copy pattern, all fail-safe), and the turn collector subscribes the
+/// three M3 events (\c PsychologyChanged, \c PhysicalConditionChanged, \c
+/// RelationshipChanged) so the turn log tells what moved. The editor stays
+/// a pure consumer of the public core API: no new core surface.
+///
 /// \par Perception stepping
 /// \c stepPerception runs the **real** system, not a re-implementation:
 /// \c updatePerception publishes \c ObservationMade onto the world's bus and
@@ -214,6 +225,57 @@ struct CharacterDefinitionSpec {
                         ///< reference it (deletion refuses while in use).
 };
 
+/// \brief One placed agent's live psychology readout (SIM-077).
+///
+/// Copy-value state (the \c generatedCandidates copy pattern): the shell
+/// may hold results across frames safely. \c fear is the live component's
+/// value; \c fearFraction is the same fear over the scale's cap, in [0, 1]
+/// (\c fearFraction's own arithmetic — the decision seam's resolver).
+struct AgentPsychologyReadout {
+  PsychologyValue fear = 0;  ///< The live fear value (0–100).
+  float fearFraction = 0.0f; ///< \c fear / 100, in [0, 1].
+};
+
+/// \brief One placed agent's live physical-condition readout (SIM-077).
+///
+/// Copy-value state (the \c generatedCandidates copy pattern), read
+/// through \c findPhysicalCondition.
+struct AgentConditionReadout {
+  ConditionValue health = 0;  ///< The live health (0–100; 100 = unhurt).
+  ConditionValue fatigue = 0; ///< The live fatigue (0–100; 0 = fresh).
+};
+
+/// \brief One placed agent's relationships toward one other placed agent
+/// (SIM-077).
+///
+/// \c agentRelationships answers one entry per **other spawned
+/// placement** — the complete picture a state panel reads: an absent pair
+/// answers neutral (the all-zero fill; the lazy-entry rule — absence *is*
+/// neutral), so the vector never misses a placed target. Entries are in
+/// placement-index order (the editor's canonical agent order —
+/// deterministic).
+struct AgentRelationshipReadout {
+  std::size_t targetPlacement = 0; ///< The target's placement index.
+  CharacterId target{};            ///< The target's live character token.
+  /// One value per dimension, \c kAllRelationshipDimensions order.
+  std::array<RelationshipValue, kRelationshipDimensionCount> values{};
+};
+
+/// \brief One placed agent's authored-properties readout (SIM-077).
+///
+/// Attributes + personality resolved through the public definition chain
+/// (\c CharacterState::definition → \c AgentCatalog::get<CharacterDefinition>):
+/// the definition the agent spawned from, as the **current** world's
+/// catalog holds it. An Observer agent (no authored definition — SIM-074's
+/// fallback) answers the neutral properties the Observer definition
+/// carries, until a definition is authored and the agent re-spawns from it.
+struct AgentAuthoredReadout {
+  /// One value per attribute, \c kAllAttributes order.
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  /// One value per trait, \c kAllPersonalityTraits order.
+  std::array<PersonalityTendency, kPersonalityTraitCount> personality{};
+};
+
 /// \brief Collects \c ObservationMade events from a world's bus.
 ///
 /// Subscribes a handler that appends each delivered observation; the session
@@ -248,14 +310,16 @@ class ObservationCollector {
 };
 
 /// \brief Per-turn event sink: collects the events that make a turn
-/// readable (SIM-015/016 integration) and the decision log readable
-/// (SIM-018–025 integration).
+/// readable (SIM-015/016 integration), the decision log readable
+/// (SIM-018–025 integration) and the M3 dynamics visible (SIM-077).
 ///
 /// Subscribes handlers for the turn-relevant catalogue types —
 /// \c MovementCompleted, \c MovementInterrupted, \c CharacterEnteredRoom,
-/// and the objective lifecycle family (\c ObjectiveStarted,
+/// the objective lifecycle family (\c ObjectiveStarted,
 /// \c ObjectiveSuspended, \c ObjectiveResumed, \c ObjectiveCompleted,
-/// \c ObjectiveAbandoned, \c ObjectiveSelected) — appending each delivered
+/// \c ObjectiveAbandoned, \c ObjectiveSelected) and the M3 state family
+/// (\c PsychologyChanged, \c PhysicalConditionChanged,
+/// \c RelationshipChanged) — appending each delivered
 /// payload by value (the \c EventRecorder pattern). The session clears it per
 /// turn and reads it for display; the shell formats the entries with its
 /// label maps, so the library never formats UI text. Like
@@ -280,9 +344,11 @@ class TurnEventCollector {
   ///
   /// Call once per world, before the first resolve: from now on, every
   /// delivered \c MovementCompleted, \c MovementInterrupted,
-  /// \c CharacterEnteredRoom or objective lifecycle event
-  /// (\c ObjectiveStarted / \c Suspended / \c Resumed / \c Completed /
-  /// \c Abandoned / \c Selected) is appended to \c entries(). Subscribing
+  /// \c CharacterEnteredRoom, objective lifecycle event (\c ObjectiveStarted
+  /// / \c Suspended / \c Resumed / \c Completed / \c Abandoned /
+  /// \c Selected) or M3 state event (\c PsychologyChanged /
+  /// \c PhysicalConditionChanged / \c RelationshipChanged) is appended to
+  /// \c entries(). Subscribing
   /// twice appends twice (the bus does not deduplicate), so the session
   /// subscribes exactly once per world.
   void subscribe(EventBus &bus);
@@ -561,6 +627,69 @@ class SimSession {
   /// Counts specs whose \c definition is \c index, spawned or not. An
   /// out-of-range index answers 0.
   std::size_t characterDefinitionUseCount(std::size_t index) const noexcept;
+
+  // --- M3 state reads (SIM-077) ----------------------------------------------
+  //
+  // Copy-value read helpers over the M3 runtime state (psychology,
+  // condition, relationships) and the authored properties, keyed by
+  // placement index — the generatedCandidates copy pattern (the shell may
+  // hold results across frames safely). All fail safe: an uncompiled
+  // session, an out-of-range index, an unspawned placement or a
+  // registry-dead character answers nullopt (or the empty vector) — never
+  // a crash, never a dressed-up guess. The editor stays a pure consumer of
+  // the public core API (\c findPsychologyState / \c fearFraction, \c
+  // findPhysicalCondition, \c findRelationshipMap, the \c
+  // CharacterState::definition → \c AgentCatalog chain); these are the read
+  // surface the State panel (SIM-078), the viewport rendering (SIM-079)
+  // and the range fix (SIM-080) read through.
+
+  /// \brief \c placementIndex's live psychology: the fear value and its
+  /// [0, 1] fraction (SIM-077).
+  ///
+  /// Resolved through \c findPsychologyState / \c fearFraction. \c
+  /// nullopt at every fail-safe step (no world, out-of-range index,
+  /// unspawned placement, registry-dead character, missing component —
+  /// unreachable for a spawned character, answered honestly).
+  std::optional<AgentPsychologyReadout>
+  agentPsychology(std::size_t placementIndex) const;
+
+  /// \brief \c placementIndex's live physical condition: health and
+  /// fatigue (SIM-077).
+  ///
+  /// Resolved through \c findPhysicalCondition; the same fail-safe
+  /// contract as \c agentPsychology.
+  std::optional<AgentConditionReadout>
+  agentCondition(std::size_t placementIndex) const;
+
+  /// \brief \c placementIndex's agent's relationships toward every other
+  /// spawned placement (SIM-077).
+  ///
+  /// One entry per other spawned placement, in placement-index order: a
+  /// materialised pair answers its stored values, an absent pair answers
+  /// neutral (the all-zero fill — the lazy-entry rule; absence *is*
+  /// neutral). Unspawned targets are not agents of the current world and
+  /// answer no entry. The empty vector at every fail-safe step (no world,
+  /// out-of-range index, unspawned holder, registry-dead holder, missing
+  /// component) — and whenever the holder has no other spawned placement.
+  ///
+  /// Like \c generatedCandidates, treat the result as a per-frame query:
+  /// a \c removeAgent re-indexing between frames can make a held copy's
+  /// \c targetPlacement stale (memory-safe — the copy pattern's promise;
+  /// only the index's meaning degrades), so the shell re-queries per frame.
+  std::vector<AgentRelationshipReadout>
+  agentRelationships(std::size_t placementIndex) const;
+
+  /// \brief \c placementIndex's agent's authored properties (SIM-077).
+  ///
+  /// Attributes + personality resolved through the public definition
+  /// chain: the agent's \c CharacterState::definition reference through
+  /// the current world's \c AgentCatalog. An Observer agent answers the
+  /// neutral properties (the Observer definition's own content) until
+  /// SIM-074 authors a definition and the agent re-spawns from it.
+  /// \c nullopt at every fail-safe step (no world, out-of-range index,
+  /// unspawned placement, registry-dead character, unresolved definition).
+  std::optional<AgentAuthoredReadout>
+  agentAuthoredProperties(std::size_t placementIndex) const;
 
   // --- Perception (time-less probe) ------------------------------------------
 

@@ -739,6 +739,41 @@ struct DecisionFixture {
   }
 };
 
+/// \brief A deterministic dump of a turn log's M3 entries (SIM-077): type
+/// tag, the raw token(s) involved, dimension, before, after — enough to pin
+/// walked-vs-stepped bit identity exactly for the
+/// psychology/condition/relationship family (token assignment is
+/// deterministic given identical spawn sequences, so the raw values are a
+/// safe identity field; they never cross module boundaries beyond the dump).
+std::string m3LogDump(const SimSession &session) {
+  std::string dump;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    std::visit(
+        [&dump](const auto &event) {
+          using T = std::decay_t<decltype(event)>;
+          if constexpr (std::is_same_v<T, PsychologyChanged>) {
+            dump += "P:" + std::to_string(event.agent.raw()) + ":" +
+                    std::to_string(static_cast<int>(event.dimension)) + ":" +
+                    std::to_string(event.before) + ":" +
+                    std::to_string(event.after) + "\n";
+          } else if constexpr (std::is_same_v<T, PhysicalConditionChanged>) {
+            dump += "C:" + std::to_string(event.agent.raw()) + ":" +
+                    std::to_string(static_cast<int>(event.dimension)) + ":" +
+                    std::to_string(event.before) + ":" +
+                    std::to_string(event.after) + "\n";
+          } else if constexpr (std::is_same_v<T, RelationshipChanged>) {
+            dump += "R:" + std::to_string(event.holder.raw()) + ":" +
+                    std::to_string(event.target.raw()) + ":" +
+                    std::to_string(static_cast<int>(event.dimension)) + ":" +
+                    std::to_string(event.before) + ":" +
+                    std::to_string(event.after) + "\n";
+          }
+        },
+        entry.event);
+  }
+  return dump;
+}
+
 /// \brief Whether the turn log holds an \c ObjectiveStarted for \c owner.
 bool logHasStarted(const SimSession &session, CharacterId owner) {
   for (const TurnEventCollector::Entry &entry : session.turnLog()) {
@@ -2309,4 +2344,310 @@ TEST_CASE("session: relationship specs survive an empty room removal and "
   session.onRoomRemoved(0);
   REQUIRE(session.placements().empty());
   REQUIRE(session.relationships().empty());
+}
+
+// ---------------------------------------------------------------------------
+// M3 state reads and turn-log events (SIM-077). The read helpers answer the
+// M3 dynamics the turn now makes visible — fear recovery and spread,
+// condition deltas, relationship movement — and the turn log carries the
+// three M3 event types. Everything here is public API; no dependency on
+// SIM-075's authoring surface beyond the session's own seed write path.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: the M3 read helpers answer fail-safe without world or "
+          "agent",
+          "[editor]") {
+  SimSession session;
+  // No world: every read answers the honest fail-safe.
+  REQUIRE_FALSE(session.agentPsychology(0).has_value());
+  REQUIRE_FALSE(session.agentCondition(0).has_value());
+  REQUIRE(session.agentRelationships(0).empty());
+  REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {8, 5}, "beta")));
+
+  // Out-of-range index: the same honest answer.
+  REQUIRE_FALSE(session.agentPsychology(2).has_value());
+  REQUIRE_FALSE(session.agentCondition(2).has_value());
+  REQUIRE(session.agentRelationships(2).empty());
+  REQUIRE_FALSE(session.agentAuthoredProperties(2).has_value());
+
+  // Unspawned placement (the broken-room flag): same.
+  buffer.setRoomVertices(0, bowtie());
+  session.apply(buffer);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE_FALSE(session.placements()[1].spawned);
+  REQUIRE_FALSE(session.agentPsychology(0).has_value());
+  REQUIRE_FALSE(session.agentCondition(0).has_value());
+  REQUIRE(session.agentRelationships(0).empty());
+  REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+
+  // A registry-dead character (the stale spawned flag — only an external
+  // producer can reach this state): the reads refuse world contact too.
+  buffer.setRoomVertices(0, square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[1].spawned);
+  const CharacterId alpha = session.placements()[0].character;
+  REQUIRE(ok(session.world()->entities().destroy(alpha)));
+  REQUIRE(session.placements()[0].spawned); // The flag is stale by design.
+  REQUIRE_FALSE(session.agentPsychology(0).has_value());
+  REQUIRE_FALSE(session.agentCondition(0).has_value());
+  REQUIRE(session.agentRelationships(0).empty());
+  REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+  // The survivor still reads — but the dead target answers no entry.
+  REQUIRE(session.agentRelationships(1).empty());
+}
+
+TEST_CASE("session: the M3 read helpers answer the live state", "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 12, 12));
+
+  // An authored definition with distinct values, so the definition-chain
+  // readout can be pinned end to end (SIM-074's catalog path).
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  for (std::size_t i = 0; i < kAttributeCount; ++i) {
+    attributes[i] = static_cast<AttributeValue>(5 + 5 * i);
+  }
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+    traits[i] = static_cast<PersonalityTendency>(10 + 5 * i);
+  }
+  const std::optional<std::size_t> guard =
+      session.addCharacterDefinition("Guard", attributes, traits);
+  REQUIRE(guard.has_value());
+
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {4, 4}, "guard", *guard)));
+  REQUIRE(ok(session.placeAgent(0, {8, 4}, "observer-bot")));
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{40, 90, 5})));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kTrust,
+                                      30)));
+
+  // Psychology: the seeded fear and its fraction.
+  const std::optional<AgentPsychologyReadout> psychology =
+      session.agentPsychology(0);
+  REQUIRE(psychology.has_value());
+  REQUIRE(psychology->fear == 40);
+  REQUIRE(psychology->fearFraction == Approx(0.4f));
+
+  // Condition: the seeded health and fatigue.
+  const std::optional<AgentConditionReadout> condition =
+      session.agentCondition(0);
+  REQUIRE(condition.has_value());
+  REQUIRE(condition->health == 90);
+  REQUIRE(condition->fatigue == 5);
+
+  // Relationships: one entry per other placement, in placement order.
+  // The materialised pair answers its stored values (trust 30; the
+  // untouched dimensions of a materialised entry read stored neutral 0 —
+  // the lazy-entry rule's other face).
+  const std::vector<AgentRelationshipReadout> forward =
+      session.agentRelationships(0);
+  REQUIRE(forward.size() == 1);
+  REQUIRE(forward[0].targetPlacement == 1);
+  REQUIRE(forward[0].target == session.placements()[1].character);
+  for (std::size_t dimension = 0; dimension < kRelationshipDimensionCount;
+       ++dimension) {
+    const RelationshipValue expected =
+        dimension == static_cast<std::size_t>(RelationshipDimension::kTrust)
+            ? 30
+            : 0;
+    REQUIRE(forward[0].values[dimension] == expected);
+  }
+  // The reverse direction is absent — asymmetric by construction — and
+  // answers neutral (the all-zero fill), never the forward pair's values.
+  const std::vector<AgentRelationshipReadout> reverse =
+      session.agentRelationships(1);
+  REQUIRE(reverse.size() == 1);
+  REQUIRE(reverse[0].targetPlacement == 0);
+  REQUIRE(reverse[0].target == session.placements()[0].character);
+  for (const RelationshipValue value : reverse[0].values) {
+    REQUIRE(value == 0);
+  }
+
+  // Authored properties: the authored definition answers its own content.
+  const std::optional<AgentAuthoredReadout> authored =
+      session.agentAuthoredProperties(0);
+  REQUIRE(authored.has_value());
+  for (std::size_t i = 0; i < kAttributeCount; ++i) {
+    REQUIRE(authored->attributes[i] == attributes[i]);
+  }
+  for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+    REQUIRE(authored->personality[i] == traits[i]);
+  }
+  // The Observer agent (no authored definition) answers the neutral
+  // properties — until SIM-074's authoring gives it a definition.
+  const std::optional<AgentAuthoredReadout> observer =
+      session.agentAuthoredProperties(1);
+  REQUIRE(observer.has_value());
+  for (const AttributeValue value : observer->attributes) {
+    REQUIRE(value == kNeutralAttributeValue);
+  }
+  for (const PersonalityTendency tendency : observer->personality) {
+    REQUIRE(tendency == 0);
+  }
+}
+
+TEST_CASE("session: seeded fear recovers across a turn, announced in the "
+          "turn log",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "alpha")));
+  const CharacterId alpha = session.placements()[0].character;
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{60, 100, 0})));
+
+  session.stepTurn(); // updateFear runs every turn (system 6).
+
+  // The read helper tracks the dynamics: fear recovered (the rule's pinned
+  // range is [3, 11] per turn — the assertion stays inside it), and the
+  // fraction agrees with the value.
+  const std::optional<AgentPsychologyReadout> psychology =
+      session.agentPsychology(0);
+  REQUIRE(psychology.has_value());
+  REQUIRE(psychology->fear < 60);
+  REQUIRE(psychology->fear >= 60 - 11);
+  REQUIRE(psychology->fearFraction == Approx(psychology->fear / 100.0f));
+
+  // The log carries both psychology deltas with correct before/after: the
+  // seed's (queued at seedState, resolved by the turn) and the recovery's.
+  bool sawSeed = false;
+  bool sawRecovery = false;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const PsychologyChanged *e =
+            std::get_if<PsychologyChanged>(&entry.event)) {
+      if (e->agent != alpha ||
+          e->dimension != PsychologyDimension::kFear) {
+        continue;
+      }
+      if (e->before == 0 && e->after == 60) {
+        sawSeed = true;
+      }
+      if (e->before == 60 && e->after == psychology->fear) {
+        sawRecovery = true;
+      }
+    }
+  }
+  REQUIRE(sawSeed);
+  REQUIRE(sawRecovery);
+
+  // The acceptance pin: a fully walked turn is bit-identical to a stepped
+  // one — here over the M3 log family the walk delivers.
+  SimSession walked;
+  walked.apply(buffer);
+  REQUIRE(ok(walked.placeAgent(0, {5, 5}, "alpha")));
+  REQUIRE(ok(walked.seedState(0, AgentStateSeed{60, 100, 0})));
+  REQUIRE(walked.runNextSubstep() == Status::kOk); // starts turn 1, phase 1.
+  while (walked.walkActive()) {
+    REQUIRE(walked.runNextSubstep() == Status::kOk);
+  }
+  REQUIRE(walked.walkComplete());
+  REQUIRE(m3LogDump(walked) == m3LogDump(session));
+  REQUIRE_FALSE(m3LogDump(session).empty());
+}
+
+TEST_CASE("session: group fear spreads within a room, announced in the turn "
+          "log",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  // One metre apart — well within the 5 m influence radius, same room.
+  REQUIRE(ok(session.placeAgent(0, {4, 4}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {5, 4}, "beta")));
+  const CharacterId beta = session.placements()[1].character;
+  // Alpha scared: fear 100 seeds; the turn's recovery leaves it at 94
+  // before the group system (system 7) reads the frozen snapshot.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{100, 100, 0})));
+
+  session.stepTurn();
+
+  // Beta (calm) accumulated fear from alpha: a PsychologyChanged on beta
+  // published by the turn, and the read helper agrees.
+  bool sawSpread = false;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const PsychologyChanged *e =
+            std::get_if<PsychologyChanged>(&entry.event)) {
+      if (e->agent == beta && e->dimension == PsychologyDimension::kFear &&
+          e->before == 0 && e->after > 0) {
+        sawSpread = true;
+      }
+    }
+  }
+  REQUIRE(sawSpread);
+  const std::optional<AgentPsychologyReadout> betaPsychology =
+      session.agentPsychology(1);
+  REQUIRE(betaPsychology.has_value());
+  REQUIRE(betaPsychology->fear > 0);
+}
+
+TEST_CASE("session: M3 delta writes publish into the turn log with correct "
+          "before/after",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {4, 4}, "alpha")));
+  REQUIRE(ok(session.placeAgent(0, {7, 4}, "beta")));
+  const CharacterId alpha = session.placements()[0].character;
+  const CharacterId beta = session.placements()[1].character;
+
+  // The seed's and the pair's deltas queue; the probe's resolve delivers
+  // them into the log (which it fills without clearing). No turn is
+  // stepped here, so no M3 system can run between the writes and the
+  // probe's resolve — the log holds exactly these deltas.
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{40, 90, 5})));
+  REQUIRE(ok(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                      25)));
+  session.stepPerception();
+
+  std::size_t m3Entries = 0;
+  bool sawFear = false;
+  bool sawHealth = false;
+  bool sawFatigue = false;
+  bool sawFriendship = false;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const PsychologyChanged *e =
+            std::get_if<PsychologyChanged>(&entry.event)) {
+      ++m3Entries;
+      sawFear = e->agent == alpha &&
+                e->dimension == PsychologyDimension::kFear &&
+                e->before == 0 && e->after == 40;
+    } else if (const PhysicalConditionChanged *e =
+                   std::get_if<PhysicalConditionChanged>(&entry.event)) {
+      ++m3Entries;
+      if (e->agent != alpha) {
+        continue;
+      }
+      if (e->dimension == PhysicalDimension::kHealth) {
+        sawHealth = e->before == 100 && e->after == 90;
+      }
+      if (e->dimension == PhysicalDimension::kFatigue) {
+        sawFatigue = e->before == 0 && e->after == 5;
+      }
+    } else if (const RelationshipChanged *e =
+                   std::get_if<RelationshipChanged>(&entry.event)) {
+      ++m3Entries;
+      sawFriendship =
+          e->holder == alpha && e->target == beta &&
+          e->dimension == RelationshipDimension::kFriendship &&
+          e->before == 0 && e->after == 25;
+    }
+  }
+  // Exactly the four authored deltas — nothing else publishes here.
+  REQUIRE(m3Entries == 4);
+  REQUIRE(sawFear);
+  REQUIRE(sawHealth);
+  REQUIRE(sawFatigue);
+  REQUIRE(sawFriendship);
 }
