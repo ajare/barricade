@@ -5,6 +5,7 @@
 #include "barricade/world/orders.hpp"
 #include "barricade/world/room.hpp"
 
+#include <filesystem>
 #include <map>
 #include <utility>
 
@@ -121,6 +122,71 @@ scenarioPersonalityArray(const scenario::Personality &personality) {
            static_cast<PersonalityTendency>(personality.sociability),
            static_cast<PersonalityTendency>(personality.caution),
            static_cast<PersonalityTendency>(personality.emotionalStability)}};
+}
+
+/// \brief Unpack an engine attribute set into the scenario's form (SIM-091)
+/// — the inverse of \c scenarioAttributeArray, kind by kind (the enum's
+/// declaration order is the format's field order, so the mapping never
+/// drifts from the packing side).
+scenario::Attributes scenarioAttributesOf(const AttributeSet &attributes) {
+  return scenario::Attributes{
+      static_cast<int>(attributes.get(AttributeKind::kBravery)),
+      static_cast<int>(attributes.get(AttributeKind::kIntelligence)),
+      static_cast<int>(attributes.get(AttributeKind::kAwareness)),
+      static_cast<int>(attributes.get(AttributeKind::kStrength)),
+      static_cast<int>(attributes.get(AttributeKind::kAgility)),
+      static_cast<int>(attributes.get(AttributeKind::kStealth)),
+      static_cast<int>(attributes.get(AttributeKind::kLeadership))};
+}
+
+/// \brief Unpack an engine personality into the scenario's form (SIM-091) —
+/// the inverse of \c scenarioPersonalityArray.
+scenario::Personality scenarioPersonalityOf(
+    const PersonalityDefinition &personality) {
+  return scenario::Personality{
+      static_cast<int>(
+          personality.get(PersonalityTraitKind::kRiskPreference)),
+      static_cast<int>(
+          personality.get(PersonalityTraitKind::kSociability)),
+      static_cast<int>(personality.get(PersonalityTraitKind::kCaution)),
+      static_cast<int>(
+          personality.get(PersonalityTraitKind::kEmotionalStability))};
+}
+
+/// \brief The blueprint reference an exported scenario carries (SIM-091):
+/// \c blueprintPath expressed relative to \c savePath's directory — the D6
+/// inverse of the loader's resolution (the loader joins the scenario file's
+/// directory with \c blueprint.file and lexically normalises; the writer
+/// runs the same path algebra backwards, so the exported file resolves
+/// back to the same blueprint from any cwd).
+///
+/// Both paths are made absolute first (against the process's current
+/// directory when relative — the open document's path may be either, and a
+/// bare save name resolves against the cwd: the save directory is the
+/// parent of the *absolute* save path, so an empty parent_path() never
+/// reaches \c absolute). A target that cannot be made relative (a different
+/// Windows drive, say) yields an empty string and the caller records the
+/// refusal — the fail-closed posture, never a mangled reference. (The
+/// loader resolves against the scenario file's path as given: a caller
+/// passing a relative scenario path gets a relative resolution — the GUI
+/// always passes the dialog's absolute path.)
+///
+/// \return the reference, or an empty string when the paths cannot be
+///   resolved (the caller records the refusal).
+std::string scenarioBlueprintReference(const std::string &savePath,
+                                       const std::string &blueprintPath) {
+  try {
+    const std::filesystem::path saveDirectory =
+        std::filesystem::absolute(std::filesystem::path(savePath))
+            .parent_path();
+    const std::filesystem::path target =
+        std::filesystem::absolute(blueprintPath);
+    return std::filesystem::relative(target, saveDirectory)
+        .lexically_normal()
+        .string();
+  } catch (const std::filesystem::filesystem_error &) {
+    return std::string();
+  }
 }
 
 /// \brief Flag the first objective failure on a placement (SIM-089): first
@@ -780,6 +846,338 @@ std::vector<scenario::AssertionResult> SimSession::evaluateScenario() {
   return scenario::evaluateVerdicts(*world_, *scenario_, scenarioBindings(),
                                     completedEvents_, planFailedEvents_,
                                     tracking_.has_value() ? *tracking_ : none);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario export (SIM-091)
+// ---------------------------------------------------------------------------
+
+Status SimSession::addScenarioAssertion(const scenario::Assertion &assertion) {
+  if (!scenario_.has_value()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  // The references resolve against the session's current placements — the
+  // first match on the instance name (the house resolution rule the run
+  // and evaluate surfaces use), and the objective a label that placement
+  // holds. An assertion the placements cannot ground would only earn a
+  // refusal at export time (the loader's dangling-reference checks);
+  // refusing here keeps the list honest as it is authored.
+  const AgentPlacement *placement = nullptr;
+  for (const AgentPlacement &candidate : placements_) {
+    if (candidate.label == assertion.instance) {
+      placement = &candidate;
+      break;
+    }
+  }
+  if (placement == nullptr) {
+    return Status::kFailure;
+  }
+  for (const scenario::Objective &objective : placement->objectives) {
+    if (objective.label == assertion.objective) {
+      scenario_->assertions.push_back(assertion);
+      return Status::kOk;
+    }
+  }
+  return Status::kFailure;
+}
+
+Status SimSession::removeScenarioAssertion(std::size_t index) {
+  if (!scenario_.has_value() || index >= scenario_->assertions.size()) {
+    return Status::kFailure; // Nothing removed.
+  }
+  scenario_->assertions.erase(scenario_->assertions.begin() +
+                              static_cast<std::ptrdiff_t>(index));
+  return Status::kOk;
+}
+
+Status SimSession::setScenarioSeed(std::uint64_t seed) {
+  if (!scenario_.has_value()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  // The recorded-fidelity pairing loadScenario makes: the document's seed
+  // and the session's world seed move together — the next apply builds the
+  // world at the new seed (today's runs are seed-independent; SIM-038
+  // §8.2's note — it matters the moment randomness lands).
+  scenario_->seed = seed;
+  worldSeed_ = seed;
+  return Status::kOk;
+}
+
+Status SimSession::setScenarioTurnLimit(int turnLimit) {
+  if (!scenario_.has_value()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  // Validate-once, the loader's range (requireInt's 1..1000000): the
+  // writer emits what the loader accepts, and out-of-range input rejects
+  // the whole write, never clamped (the definition-side posture).
+  if (turnLimit < 1 || turnLimit > 1000000) {
+    return Status::kFailure;
+  }
+  scenario_->turnLimit = turnLimit;
+  return Status::kOk;
+}
+
+ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
+                                                const std::string &blueprintPath)
+    const {
+  ScenarioExportResult result;
+  if (!scenario_.has_value()) {
+    // The format's expectation side is scenario-side content: objectives
+    // (every instance holds at least one), assertions and the turn limit
+    // all live on the loaded document. Without one there is nothing to
+    // export — the manual-placement workflow (no objectives) cannot fill
+    // the format.
+    result.errors.push_back(
+        "no loaded scenario - the format requires objectives, assertions "
+        "and a turn limit (open a scenario first)");
+    return result;
+  }
+  if (blueprintPath.empty()) {
+    result.errors.push_back(
+        "no blueprint file - save the blueprint first (the scenario "
+        "references the open document's file)");
+  }
+  if (!relationships_.empty()) {
+    // The format carries no relationship field, and D8's rule is that a
+    // scenario is self-contained evidence — reading the file tells the
+    // whole experiment. A file that silently dropped the pair specs would
+    // misrepresent the run, so the export refuses rather than truncates.
+    // The advice names the only removal paths: pairs drop with their
+    // agents (there is no pair-level removal API — SIM-076's surface).
+    result.errors.push_back(
+        "the scenario format carries no relationships - the export cannot "
+        "carry " + std::to_string(relationships_.size()) +
+        " authored pair(s) (remove the agents holding them, or New)");
+  }
+
+  const scenario::ScenarioDocument &source = *scenario_;
+
+  // characters[] — every non-deleted definition, in session order (the
+  // loader permits an unreferenced character type, and the round-trip
+  // keeps the whole cast; tombstoned definitions are never referenced —
+  // deletion refuses while in use — and never export).
+  std::map<std::string, bool> characterNameSeen;
+  for (const CharacterDefinitionSpec &definition : definitions_) {
+    if (definition.deleted) {
+      continue;
+    }
+    if (!characterNameSeen.emplace(definition.name, true).second) {
+      // The session allows duplicate definition names; the format refuses
+      // them (the loader's check, mirrored — rename one first).
+      result.errors.push_back("characters: duplicate character name \"" +
+                              definition.name + "\"");
+      continue;
+    }
+    result.document.characters.push_back(
+        scenario::CharacterType{definition.name,
+                                scenarioAttributesOf(definition.attributes),
+                                scenarioPersonalityOf(definition.personality)});
+  }
+
+  // instances[] — the placements, in placement order, in the format's
+  // authored form (room names, positions, seeded state, objectives).
+  std::map<std::string, bool> instanceNameSeen;
+  for (const AgentPlacement &placement : placements_) {
+    const std::string where = "instance \"" + placement.label + "\"";
+    scenario::Instance instance;
+    instance.name = placement.label;
+    if (!instanceNameSeen.emplace(instance.name, true).second) {
+      result.errors.push_back("instances: duplicate instance name \"" +
+                              instance.name + "\"");
+      // The name still rides (the format's reference surface reads it; the
+      // error stands alongside — the loader reports every problem it sees).
+    }
+    if (placement.roomName.empty()) {
+      // Writer-side, stricter than the loader: the loader's requireString
+      // accepts an empty room (it checks the type only); the format's
+      // semantics require one, so the export refuses.
+      result.errors.push_back(where +
+                              ": no room name (the format requires one)");
+    }
+    if (placement.objectives.empty()) {
+      // Belt-and-braces (house convention): the loader refuses an instance
+      // that holds no objective ("must hold at least one objective").
+      // Today unreachable — the only zero-objective source (placeAgent)
+      // also leaves the room name empty, so the check above fires first —
+      // but the exported-file-always-loads guarantee should rest on this
+      // guard, not on the room check happening to catch it.
+      result.errors.push_back(
+          where + ": no objectives (the format requires at least one)");
+    }
+    instance.room = placement.roomName;
+    instance.x = static_cast<double>(placement.position.x);
+    instance.y = static_cast<double>(placement.position.y);
+    instance.state = scenario::State{
+        static_cast<int>(placement.seed.fear),
+        static_cast<int>(placement.seed.health),
+        static_cast<int>(placement.seed.fatigue)};
+
+    // The character reference: the authored definition's name (the format's
+    // D7 split — the placement names the type it spawns from). An Observer
+    // placement (no authored definition) cannot fill it: the format has no
+    // fallback character, and the writer never invents one.
+    if (placement.definition == kNoCharacterDefinition) {
+      result.errors.push_back(
+          where +
+          ": no authored definition (the format requires every instance a "
+          "character type)");
+    } else if (placement.definition >= definitions_.size() ||
+               definitions_[placement.definition].deleted) {
+      // Belt-and-braces: deletion refuses while in use, so a live placement
+      // never carries a dead index — the flag is the honest answer if a
+      // future API ever broke that.
+      result.errors.push_back(where +
+                              ": character definition no longer exists");
+    } else {
+      instance.character = definitions_[placement.definition].name;
+    }
+
+    // The objectives ride in the format's authored form. The checks mirror
+    // the loader's: labels unique within the instance, the target paired
+    // with the type (the engine's ObjectiveTargetOf table), a follow never
+    // targeting its own instance — and the follow-target reference the
+    // loader does not check but the runner's world-build enforces (an
+    // unknown follow target errors the build, so the writer never emits
+    // one). The pairing and self-follow checks are belt-and-braces: the
+    // loader guarantees both at load, and no API edits a placement's
+    // objectives.
+    std::map<std::string, bool> labelSeen;
+    for (const scenario::Objective &objective : placement.objectives) {
+      scenario::Objective exported = objective;
+      if (!labelSeen.emplace(objective.label, true).second) {
+        result.errors.push_back(where +
+                                ": duplicate objective label \"" +
+                                objective.label + "\"");
+        continue;
+      }
+      const bool paired =
+          (objective.type == scenario::ObjectiveKind::kMoveToLocation &&
+           objective.target.kind == scenario::TargetKind::kRoom) ||
+          (objective.type == scenario::ObjectiveKind::kFollow &&
+           objective.target.kind == scenario::TargetKind::kInstance) ||
+          (objective.type == scenario::ObjectiveKind::kStay &&
+           objective.target.kind == scenario::TargetKind::kNone) ||
+          (objective.type == scenario::ObjectiveKind::kInvestigate &&
+           objective.target.kind == scenario::TargetKind::kPoint);
+      if (!paired) {
+        result.errors.push_back(where + ": objective \"" + objective.label +
+                                "\": target does not pair with type");
+        continue;
+      }
+      if (objective.type == scenario::ObjectiveKind::kFollow) {
+        if (objective.target.instance == placement.label) {
+          result.errors.push_back(where + ": objective \"" + objective.label +
+                                  "\" follows its own instance");
+          continue;
+        }
+        bool targetExists = false;
+        for (const AgentPlacement &other : placements_) {
+          if (other.label == objective.target.instance) {
+            targetExists = true;
+            break;
+          }
+        }
+        if (!targetExists) {
+          // Reachable through removeAgent: the followed placement is gone,
+          // the following spec keeps its (now dangling) reference. The
+          // runner's build errors on it ("unknown follow target"), so the
+          // export refuses rather than emit a scenario the suite cannot
+          // run. (The distinction from the room checks' keep-and-flag
+          // posture: a follow target is checked against the placements
+          // the export itself emits — an internal-consistency check the
+          // writer can make from its own state; a room dangling against
+          // the blueprint is an external fact the writer cannot cheaply
+          // know, and the runner validates it.)
+          result.errors.push_back(where + ": objective \"" +
+                                  objective.label +
+                                  "\": unknown follow target \"" +
+                                  objective.target.instance + "\"");
+          continue;
+        }
+      }
+      instance.objectives.push_back(std::move(exported));
+    }
+    result.document.instances.push_back(std::move(instance));
+  }
+
+  // assertions[] — the held document's list, the loader's reference checks
+  // mirrored against the session's placements (the instance names a
+  // placement, the objective a label that placement holds). Dangling
+  // references are reachable through removeAgent (the placements go, the
+  // document does not — the held-document posture), and the loader refuses
+  // them, so the export refuses too.
+  for (std::size_t i = 0; i < source.assertions.size(); ++i) {
+    const scenario::Assertion &assertion = source.assertions[i];
+    const std::string where = "assertions[" + std::to_string(i) + "]";
+    const AgentPlacement *placement = nullptr;
+    for (const AgentPlacement &candidate : placements_) {
+      if (candidate.label == assertion.instance) {
+        placement = &candidate;
+        break;
+      }
+    }
+    if (placement == nullptr) {
+      result.errors.push_back(where + ": instance \"" + assertion.instance +
+                              "\" matches no placement");
+      continue;
+    }
+    bool labelFound = false;
+    for (const scenario::Objective &objective : placement->objectives) {
+      if (objective.label == assertion.objective) {
+        labelFound = true;
+        break;
+      }
+    }
+    if (!labelFound) {
+      result.errors.push_back(where + ": instance \"" + assertion.instance +
+                              "\" holds no objective labelled \"" +
+                              assertion.objective + "\"");
+      continue;
+    }
+    result.document.assertions.push_back(assertion);
+  }
+
+  // The expectation side: name/notes ride when present (the format's only
+  // optional fields — an empty string would only be noise), seed and turn
+  // limit always. The turn-limit range check is belt-and-braces (the
+  // loader and setScenarioTurnLimit keep the held document in range).
+  result.document.name = source.name;
+  result.document.notes = source.notes;
+  result.document.seed = source.seed;
+  result.document.turnLimit = source.turnLimit;
+  if (source.turnLimit < 1 || source.turnLimit > 1000000) {
+    result.errors.push_back("run: turn limit " +
+                            std::to_string(source.turnLimit) +
+                            " is out of range (1..1000000)");
+  }
+  if (result.document.characters.empty()) {
+    // Belt-and-braces: deletion refuses while in use, so a placed cast
+    // always carries its definitions — the check guards a future API that
+    // dropped that rule.
+    result.errors.push_back("the format requires at least one character");
+  }
+  if (result.document.instances.empty()) {
+    result.errors.push_back("the format requires at least one instance");
+  }
+  if (result.document.assertions.empty()) {
+    result.errors.push_back("the format requires at least one assertion");
+  }
+
+  // The blueprint reference: the D6 inverse, computed here at the save
+  // site's request (relative to the exported file's directory). An empty
+  // answer is the path-resolution failure — the refusal above already
+  // names the cause; the field rides empty rather than mangled.
+  if (!blueprintPath.empty()) {
+    const std::string reference =
+        scenarioBlueprintReference(savePath, blueprintPath);
+    if (reference.empty()) {
+      result.errors.push_back("cannot resolve the blueprint path \"" +
+                              blueprintPath + "\" against \"" + savePath +
+                              "\"");
+    }
+    result.document.blueprintPath = reference;
+  }
+  return result;
 }
 
 Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,

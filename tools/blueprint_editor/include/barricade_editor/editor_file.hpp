@@ -1,8 +1,12 @@
 #pragma once
 
 /// \file
-/// \brief The versioned JSON blueprint file format: load / save with
-/// per-rule validation reports (proposal §6).
+/// \brief The editor's JSON file seams: the versioned blueprint file format
+/// (load / save with per-rule validation reports, proposal §6) and the
+/// scenario writer (SIM-091 — \c saveScenarioFile, the mirror of the core
+/// loader's fail-closed parse: the editor consumes the scenario format as a
+/// pure client, the loader stays the format's one door, and the writer
+/// emits exactly the schema's fields so the round-trip always loads).
 ///
 /// Format \c barricade.blueprint, version 1:
 ///
@@ -39,6 +43,7 @@
 ///   author sees the rejection when they compile — the same
 ///   keep-it-and-flag-it rule as invalid rings.
 
+#include "barricade/scenario/scenario_document.hpp"
 #include "barricade_editor/editor_buffer.hpp"
 
 #include <string>
@@ -87,6 +92,25 @@ FileLoadResult parseBlueprintText(const std::string &text, EditBuffer &out);
 /// \return success, or failure with \c message set (e.g. unwritable path).
 bool saveBlueprintFile(const std::string &path, const EditBuffer &buffer,
                        std::string &message);
+
+/// \brief Write a scenario document to \c path in the scenario format
+/// (SIM-091) — the writer's mirror of the core loader.
+///
+/// Full explicitness (D8): every field the schema requires is written out
+/// — all seven attributes, all four traits, the instance state, each
+/// objective and its target — and nothing else (the loader rejects unknown
+/// fields, so the writer emits exactly the schema's fields; a successful
+/// \c scenario::loadScenarioFile on the result is the round-trip proof).
+/// \c blueprint.file rides as given — the relative reference is the export
+/// site's computation (D6: relative to the scenario file's directory).
+/// Position coordinates are written as doubles at full precision, the
+/// blueprint save's rule, so a reload reproduces the session's float
+/// positions exactly.
+///
+/// \return success, or failure with \c message set (e.g. unwritable path).
+bool saveScenarioFile(const std::string &path,
+                      const scenario::ScenarioDocument &document,
+                      std::string &message);
 
 } // namespace editor
 } // namespace barricade

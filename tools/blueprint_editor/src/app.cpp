@@ -2,7 +2,8 @@
 // blueprint tree, inspector, status bar, and the document operations
 // (New / Load / Save / Apply & compile). Thin shell: all logic lives in
 // editor_lib (proposal §4.1, §8). File > Open Blueprint / Save Blueprint /
-// Open Scenario use native file dialogs (NFDe, vendored in third_party/nfd).
+// Open Scenario / Save Scenario use native file dialogs (NFDe, vendored in
+// third_party/nfd).
 
 #define GLFW_INCLUDE_NONE // No system GL headers: imgui's own loader is used.
 #include "barricade_editor/app.hpp"
@@ -186,6 +187,20 @@ void resetRelationshipDraft(AppState &state) {
   state.relDraftTargetOwner = -1;
 }
 
+/// \brief Reset the scenario authoring drafts (SIM-091): the Add-assertion
+/// form's picks.
+///
+/// Called wherever the placement list's indexing or identity changes (load,
+/// new, room removal, agent removal): the instance pick is a placement
+/// index, so a stale pick would silently point at a different placement's
+/// objective (the relationship draft's lesson). The panel's use-time
+/// validation is the belt-and-braces.
+void resetScenarioDraft(AppState &state) {
+  state.scenarioDraftInstance = -1;
+  state.scenarioDraftObjective = -1;
+  state.scenarioDraftExpect = 0;
+}
+
 /// \brief Reset the path tool state: endpoint picks and any result.
 ///
 /// Called whenever the buffer's room indexing or identity changes (load,
@@ -367,6 +382,7 @@ void loadFile(AppState &state, const std::string &path) {
   state.selectedAgent = -1;
   state.seedDraftOwner = -1; // The seed draft follows the selection.
   resetRelationshipDraft(state); // Nor the pair draft's picks.
+  resetScenarioDraft(state); // Nor the scenario draft's picks.
   state.placeAgentMode = false;
   state.session.reset(); // Agents are transient; a load drops the runtime world.
   resetPathTool(state);
@@ -428,6 +444,21 @@ std::string ensureBlueprintExtension(const std::string &path) {
   return hasExtension ? path : path + ".blueprint.json";
 }
 
+/// \brief \c path with the scenario extension appended when its file name
+/// carries none (SIM-091).
+///
+/// The save dialog can hand back a bare name — typed by the user, or a
+/// platform quirk — and scenario files live at \c *.json (the shipped
+/// suite's convention), so an extension-less name is completed to
+/// \c <name>.json. A name that already carries an extension is returned
+/// unchanged: it names a file the user chose explicitly, and rewriting it
+/// would only confuse (the same rule as ensureBlueprintExtension).
+std::string ensureScenarioExtension(const std::string &path) {
+  const std::string name = baseNameOf(path);
+  const bool hasExtension = name.find('.', 1) != std::string::npos;
+  return hasExtension ? path : path + ".json";
+}
+
 /// \brief Parent-window handle for the native dialogs: the GLFW window's
 /// native handle, or an unset handle when the linked GLFW exposes no
 /// native platform (the dialog then opens unparented).
@@ -445,7 +476,7 @@ nfdwindowhandle_t dialogParent(GLFWwindow *window) {
 void loadScenarioFile(AppState &state, const std::string &path);
 
 /// \brief Run the file dialog requested by File > Open Blueprint /
-/// File > Save Blueprint / File > Open Scenario.
+/// File > Save Blueprint / File > Open Scenario / File > Save Scenario.
 ///
 /// Called from the main loop *outside* the imgui frame: the platform
 /// dialog blocks in its own modal loop, which would strand the imgui
@@ -538,6 +569,102 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
     return;
   }
 
+  if (action == AppState::FileDialog::kSaveScenario) {
+    // SIM-091: the authoring workflow's exit — the session's authored
+    // content becomes a scenario file, and it joins the CTest suite on
+    // the next cmake run (the glob is configure-time — scenarios.md says
+    // so). The gates refuse fail-closed, in the status bar, *before* the
+    // dialog: no point asking where to save an export that cannot happen.
+    if (state.session.scenario() == nullptr) {
+      state.statusMessage =
+          "scenario export refused: no scenario loaded - File > Open "
+          "Scenario first (the format's objectives, assertions and turn "
+          "limit are scenario-side content)";
+      return;
+    }
+    if (state.pathInput.empty()) {
+      // The issue's rule: a document with no file on disk refuses export
+      // — the scenario references the open document's file (D6).
+      state.statusMessage =
+          "scenario export refused: no open blueprint file - save the "
+          "blueprint first";
+      return;
+    }
+    if (state.fileDirty) {
+      // The on-disk blueprint would not match the session's document:
+      // the scenario and its blueprint are one self-contained test, and
+      // the exported reference points at the file, not the buffer.
+      state.statusMessage =
+          "scenario export refused: the blueprint has unsaved changes - "
+          "save the blueprint first";
+      return;
+    }
+    // The dialog defaults to the blueprint's folder — the natural home of
+    // its scenario (D6: the folder travels with the blueprint) — and to
+    // the document's stem with the scenario's own extension.
+    const std::string defaultPath = directoryOf(state.pathInput);
+    std::string defaultName = baseNameOf(state.pathInput);
+    const std::string blueprintSuffix = ".blueprint.json";
+    if (defaultName.size() > blueprintSuffix.size() &&
+        defaultName.compare(defaultName.size() - blueprintSuffix.size(),
+                            blueprintSuffix.size(), blueprintSuffix) == 0) {
+      defaultName.erase(defaultName.size() - blueprintSuffix.size());
+    }
+    defaultName = ensureScenarioExtension(defaultName);
+    // A non-standard blueprint name (one without the .blueprint.json
+    // suffix) would otherwise derive a scenario default equal to the
+    // blueprint's own name — the dialog would default to overwriting the
+    // blueprint. Append the scenario's own suffix instead (the standard
+    // convention is unaffected: its stem already differs).
+    if (defaultName == baseNameOf(state.pathInput)) {
+      const std::string::size_type dot = defaultName.find_last_of('.');
+      defaultName =
+          defaultName.substr(0, dot) + "-scenario" + defaultName.substr(dot);
+    }
+    // Scenario files carry the .json extension; blueprints carry
+    // .blueprint.json, so both match a "json" filter (the open dialog's
+    // loose-filter note: the fail-closed loader makes it safe — here the
+    // filter only narrows the listing, the name rides as typed).
+    const nfdfilteritem_t scenarioFilter[] = {
+        {"Scenario files", "json"}};
+    nfdnchar_t *raw = nullptr;
+    const nfdresult_t result = NFD::SaveDialog(
+        raw, scenarioFilter, 1,
+        defaultPath.empty() ? nullptr : defaultPath.c_str(),
+        defaultName.empty() ? nullptr : defaultName.c_str(), parent,
+        "Save Scenario");
+    if (result != NFD_OKAY) {
+      if (result == NFD_ERROR) {
+        const char *error = NFD::GetError();
+        state.statusMessage =
+            std::string("save dialog failed: ") + (error ? error : "unknown");
+      }
+      return;
+    }
+    const NFD::UniquePathN path(raw);
+    const std::string chosen = path.get();
+    // The export itself: the session's authored content becomes the
+    // format's document — fail-closed, the refusals being the format's
+    // requirements the session's content cannot fill — and the blueprint
+    // reference is computed at the save site's request (the D6 inverse:
+    // relative to the chosen file's directory).
+    const ScenarioExportResult exported =
+        state.session.exportScenario(chosen, state.pathInput);
+    if (!exported.ok()) {
+      state.statusMessage =
+          "scenario export refused: " + joinErrors(exported.errors);
+      return;
+    }
+    std::string message;
+    if (!saveScenarioFile(chosen, exported.document, message)) {
+      state.statusMessage = "scenario save failed: " + message;
+      return;
+    }
+    state.statusMessage = "scenario saved: " + chosen +
+                          " (re-run cmake to join the CTest suite)";
+    return;
+  }
+
   const std::string defaultPath = directoryOf(state.pathInput);
   const std::string defaultName = baseNameOf(state.pathInput);
   nfdnchar_t *raw = nullptr;
@@ -611,6 +738,7 @@ void loadScenarioFile(AppState &state, const std::string &path) {
   state.selectedDefinition = -1;
   state.seedDraftOwner = -1; // The seed draft follows the selection.
   resetRelationshipDraft(state); // Nor the pair draft's picks.
+  resetScenarioDraft(state); // Nor the scenario draft's picks.
   state.placeAgentMode = false;
   resetPathTool(state);
   resetDecisionView(state); // The new document's picks and snapshots.
@@ -686,10 +814,10 @@ void drawGridSizeCombo(AppState &state) {
 
 /// \brief The main menu bar: File (document operations) and View (toggles).
 ///
-/// File > Open Blueprint / Save Blueprint / Open Scenario raise the
-/// one-shot native-dialog flag handled by runPendingFileDialog outside the
-/// imgui frame; File > New raises the confirm popup. View carries the grid
-/// toggles.
+/// File > Open Blueprint / Save Blueprint / Open Scenario / Save Scenario
+/// raise the one-shot native-dialog flag handled by runPendingFileDialog
+/// outside the imgui frame; File > New raises the confirm popup. View
+/// carries the grid toggles.
 void drawMenuBar(AppState &state) {
   if (!ImGui::BeginMainMenuBar()) {
     return;
@@ -710,6 +838,11 @@ void drawMenuBar(AppState &state) {
     // session, the world builds with the scenario's seed.
     if (ImGui::MenuItem("Open Scenario")) {
       state.pendingFileDialog = AppState::FileDialog::kScenario;
+    }
+    // SIM-091: the way back out — the session's authored content becomes
+    // a scenario file (the gates refuse fail-closed, in the status bar).
+    if (ImGui::MenuItem("Save Scenario")) {
+      state.pendingFileDialog = AppState::FileDialog::kSaveScenario;
     }
     ImGui::EndMenu();
   }
@@ -827,6 +960,7 @@ void drawBlueprintTree(AppState &state) {
           state.selectedAgent = -1; // Placement indices shifted or dropped.
           state.seedDraftOwner = -1; // Nor the seed draft's owner.
           resetRelationshipDraft(state); // Nor the pair draft's picks.
+          resetScenarioDraft(state); // Nor the scenario draft's picks.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
                                 // silently point at different rooms.
           resetDecisionView(state); // And for the decision view's picks.
@@ -1120,6 +1254,7 @@ void drawInspector(AppState &state) {
         state.selectedAgent = -1; // Placement indices shifted or dropped.
         state.seedDraftOwner = -1; // Nor the seed draft's owner.
         resetRelationshipDraft(state); // Nor the pair draft's picks.
+        resetScenarioDraft(state); // Nor the scenario draft's picks.
         resetPathTool(state); // See the tree's Remove room: indices shift.
         resetDecisionView(state); // And for the decision view's picks.
         state.bufferDirty = true;
@@ -1316,6 +1451,7 @@ void drawModals(AppState &state) {
         state.selectedDefinition = -1;
         state.seedDraftOwner = -1;
         resetRelationshipDraft(state); // Nor the pair draft's picks.
+        resetScenarioDraft(state); // Nor the scenario draft's picks.
         state.placeAgentMode = false;
         state.session.reset(); // Agents and authored definitions are
                                // transient; New drops them with the world.
@@ -2201,6 +2337,8 @@ void drawPerceptionPanel(AppState &state) {
         state.selectedAgent = -1;
         state.seedDraftOwner = -1; // The freed index is reusable; drop the draft.
         resetRelationshipDraft(state); // Nor the pair draft's picks.
+        resetScenarioDraft(state); // Nor the scenario draft's picks (the
+                                   // freed index is reusable).
         // The destroy event is queued, not delivered: other agents' beliefs
         // about it clear at the next resolve (the next turn) — D1's
         // eventual-consistency semantics, visible right here. The
@@ -3028,6 +3166,186 @@ void drawScenarioPanel(AppState &state) {
   if (!canAct) {
     ImGui::EndDisabled();
     ImGui::TextDisabled("(buffer edited - Apply & compile first)");
+  }
+
+  // --- Authoring (SIM-091): assertions, seed, turn limit ----------------------
+  // The expectation side edits the held document in place (the session's
+  // mutators), so the next run or verdict reads the edits with no reload —
+  // and every successful edit resets the verdict cache: the cached verdicts
+  // describe the run these edits changed. Not gated on canAct: authoring is
+  // document-level (the specs exist whether or not the world compiled).
+  ImGui::Separator();
+  if (ImGui::TreeNodeEx("Authoring (assertions, seed, turn limit)", 0)) {
+    // Seed and turn limit: the inputs draw from the session every frame, so
+    // a rejected value snaps back to the session's own (validate-once — the
+    // mutator refuses, never clamps).
+    std::uint64_t seedInput = doc->seed;
+    if (ImGui::InputScalar("Seed", ImGuiDataType_U64, &seedInput, nullptr,
+                           nullptr, "%llu")) {
+      if (session.setScenarioSeed(seedInput) == Status::kOk) {
+        resetScenarioVerdicts(state);
+        state.statusMessage =
+            "scenario seed set to " + std::to_string(seedInput);
+      }
+      // setScenarioSeed cannot fail past the panel's scenario gate — the
+      // snap-back is the belt-and-braces.
+    }
+    int turnLimitInput = doc->turnLimit;
+    if (ImGui::InputInt("Turn limit", &turnLimitInput)) {
+      if (session.setScenarioTurnLimit(turnLimitInput) == Status::kOk) {
+        resetScenarioVerdicts(state);
+        state.statusMessage = "scenario turn limit set to " +
+                              std::to_string(turnLimitInput);
+      } else {
+        state.statusMessage = "turn limit must be 1..1000000 - keeping " +
+                              std::to_string(doc->turnLimit);
+      }
+    }
+
+    // The add-assertion form: pick an instance (a placement), one of its
+    // objectives (the holdings the writer binds), the expected outcome —
+    // the author's choice, the editor never guesses it.
+    const std::vector<AgentPlacement> &placements = session.placements();
+    // Bounds-checked picks: a removal re-indexes or drops (the removal
+    // sites drop the picks outright — this is the belt-and-braces).
+    const bool instanceValid =
+        state.scenarioDraftInstance >= 0 &&
+        static_cast<std::size_t>(state.scenarioDraftInstance) <
+            placements.size();
+    const std::string instancePreview =
+        instanceValid
+            ? (placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
+                       .label.empty()
+                   ? std::string("(no label)")
+                   : placements[static_cast<std::size_t>(
+                                       state.scenarioDraftInstance)]
+                         .label)
+            : std::string("(pick an instance)");
+    if (ImGui::BeginCombo("Instance##scenarioAuthoring",
+                          instancePreview.c_str())) {
+      for (std::size_t p = 0; p < placements.size(); ++p) {
+        const std::string label =
+            placements[p].label.empty() ? std::string("(no label)")
+                                        : placements[p].label;
+        const bool selected =
+            instanceValid && p == static_cast<std::size_t>(
+                                      state.scenarioDraftInstance);
+        if (ImGui::Selectable(label.c_str(), selected)) {
+          state.scenarioDraftInstance = static_cast<int>(p);
+          state.scenarioDraftObjective = -1; // The pick follows the instance.
+        }
+      }
+      ImGui::EndCombo();
+    }
+    const std::vector<scenario::Objective> *holdings =
+        instanceValid
+            ? &placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
+                  .objectives
+            : nullptr;
+    const bool objectiveValid =
+        holdings != nullptr && state.scenarioDraftObjective >= 0 &&
+        static_cast<std::size_t>(state.scenarioDraftObjective) <
+            holdings->size();
+    std::string objectivePreview = "(pick an objective)";
+    if (objectiveValid) {
+      objectivePreview =
+          (*holdings)[static_cast<std::size_t>(state.scenarioDraftObjective)]
+              .label;
+      if (objectivePreview.empty()) {
+        objectivePreview = "(no label)";
+      }
+    }
+    if (ImGui::BeginCombo("Objective##scenarioAuthoring",
+                          objectivePreview.c_str())) {
+      if (holdings != nullptr) {
+        for (std::size_t o = 0; o < holdings->size(); ++o) {
+          const std::string label =
+              (*holdings)[o].label.empty() ? std::string("(no label)")
+                                           : (*holdings)[o].label;
+          const bool selected = objectiveValid &&
+                                o == static_cast<std::size_t>(
+                                         state.scenarioDraftObjective);
+          if (ImGui::Selectable(label.c_str(), selected)) {
+            state.scenarioDraftObjective = static_cast<int>(o);
+          }
+        }
+      }
+      ImGui::EndCombo();
+    }
+    const std::string expectPreview =
+        scenarioOutcomeName(static_cast<scenario::Outcome>(
+            state.scenarioDraftExpect));
+    if (ImGui::BeginCombo("Expect##scenarioAuthoring", expectPreview.c_str())) {
+      // The range runs to the format's last outcome enumerator. The
+      // vocabulary is the loader's closed table, pinned by the format's
+      // drift guard (tests/test_scenario_format.cpp): a future enumerator
+      // needs a loader change first, which the drift guard fails on — the
+      // wiring work would surface this loop in the same pass.
+      for (int e = 0; e <= static_cast<int>(scenario::Outcome::kNoPlan); ++e) {
+        if (ImGui::Selectable(scenarioOutcomeName(
+                                  static_cast<scenario::Outcome>(e)),
+                              state.scenarioDraftExpect == e)) {
+          state.scenarioDraftExpect = e;
+        }
+      }
+      ImGui::EndCombo();
+    }
+    if (!instanceValid || !objectiveValid) {
+      ImGui::BeginDisabled();
+    }
+    if (ImGui::Button("Add assertion")) {
+      scenario::Assertion assertion;
+      assertion.instance =
+          placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
+              .label;
+      assertion.objective =
+          (*holdings)[static_cast<std::size_t>(state.scenarioDraftObjective)]
+              .label;
+      assertion.expect = static_cast<scenario::Outcome>(
+          state.scenarioDraftExpect);
+      if (session.addScenarioAssertion(assertion) == Status::kOk) {
+        resetScenarioVerdicts(state); // The cache describes the old list.
+        state.statusMessage = "assertion added: " + assertion.instance +
+                              " / " + assertion.objective + " - expect " +
+                              scenarioOutcomeName(assertion.expect);
+      } else {
+        state.statusMessage =
+            "assertion refused: the references do not resolve - pick again";
+      }
+    }
+    if (!instanceValid || !objectiveValid) {
+      ImGui::EndDisabled();
+    }
+
+    // The authored list, with the document's own references (a dangling
+    // one after an agent removal rides as authored — the export refuses
+    // it, the honest read).
+    ImGui::Separator();
+    // Draw from a snapshot: a Remove click mutates the session's list, and
+    // erasing mid-iteration would shift the rows not yet drawn (a
+    // one-frame skip). At most one button lands per frame, so the
+    // snapshot's indices stay the session's indices for this pass.
+    const std::vector<scenario::Assertion> drawn = doc->assertions;
+    for (std::size_t a = 0; a < drawn.size(); ++a) {
+      const scenario::Assertion &assertion = drawn[a];
+      ImGui::Text("%s / %s   ·   expect %s", assertion.instance.c_str(),
+                  assertion.objective.c_str(),
+                  scenarioOutcomeName(assertion.expect));
+      ImGui::SameLine();
+      const std::string removeLabel =
+          "Remove##scenarioAssert" + std::to_string(a);
+      if (ImGui::Button(removeLabel.c_str())) {
+        if (session.removeScenarioAssertion(a) == Status::kOk) {
+          resetScenarioVerdicts(state);
+          state.statusMessage = "assertion removed";
+        }
+      }
+    }
+    if (doc->assertions.empty()) {
+      ImGui::TextDisabled("(no assertions - add one above; the format "
+                          "requires at least one)");
+    }
+    ImGui::TreePop();
   }
 
   // --- Assertions (live verdicts) ---------------------------------------------

@@ -88,6 +88,25 @@
 /// honest answer). Every piece is compile-bound: a recompile is a fresh run,
 /// so the accumulators and the tracker reset with the world.
 ///
+/// \par Scenario export (SIM-091)
+/// The loop closes: \c exportScenario turns the session's authored content
+/// back into the format — the non-deleted definitions become
+/// \c characters[], the placements \c instances[] (full explicitness, D8:
+/// every attribute, trait, state field and objective written out), the
+/// held document's expectation side (assertions, seed, turn limit) rides
+/// along, and the blueprint reference is computed at the save site's
+/// request (the D6 inverse — relative to the scenario file's directory).
+/// The mutators (\c addScenarioAssertion &c.) edit the held document in
+/// place, so the authoring UI lands in the next run or verdict with no
+/// reload. The writer is fail-closed like the loader: every refusal is a
+/// format requirement the session's content cannot fill (no scenario, no
+/// blueprint file, authored relationships the format carries none of,
+/// duplicate or dangling references) — the exported file always loads, and
+/// the round-trip (export → load → identical session and verdicts) is
+/// pinned in \c tests/test_sim_session.cpp. Still no \c barricade_core
+/// change: the editor consumes the lifted format as a pure client, and the
+/// JSON writer lives tool-side (the loader stays the format's one door).
+///
 /// \par M3 state reads (SIM-077)
 /// The M3 dynamics — fear recovery and spread, condition changes,
 /// relationship movement — run in the turn but were invisible: nothing read
@@ -464,6 +483,19 @@ std::vector<Vec2> planRoutePreview(const WorldState &world,
                                    const NavigationGraph &nav,
                                    const Plan &plan, CharacterId agent);
 
+/// \brief The outcome of building the session's scenario export (SIM-091):
+/// either the document or the reasons it was refused — \c scenario::LoadResult's
+/// shape from the writer's side (\c errors empty exactly when \c document is
+/// usable). The refusals are the format's own requirements, checked against
+/// the session's authored content: the writer never emits a file the
+/// fail-closed loader would refuse.
+struct ScenarioExportResult {
+  scenario::ScenarioDocument document;
+  std::vector<std::string> errors;
+
+  bool ok() const noexcept { return errors.empty(); }
+};
+
 /// \brief The editor's simulation session: a \c WorldState the editor owns.
 ///
 /// Non-copyable and non-movable: it owns a \c WorldState (itself non-movable),
@@ -599,6 +631,112 @@ class SimSession {
   /// Fails safe without a world or a loaded scenario: an empty verdict
   /// list, nothing touched.
   std::vector<scenario::AssertionResult> evaluateScenario();
+
+  // --- Scenario export (SIM-091) ---------------------------------------------
+  //
+  // The authoring side of the loop SIM-089/090 opened: a loaded scenario's
+  // cast is inspectable and steppable, and its expectation side — the
+  // assertions, the seed, the turn limit — is editable right here, so the
+  // missing comparisons (brave-vs-timid \c rejected, leadership) become a
+  // designer workflow: open a scenario, build the cast by eye, attach
+  // assertions, export. The mutators write the held document in place —
+  // the run and evaluate surfaces read it live, so an edit lands in the
+  // next run or verdict with no reload. All four fail safe without a
+  // loaded scenario: kFailure, nothing touched (the format's expectation
+  // side is scenario-side content).
+
+  /// \brief Author one assertion onto the held scenario (SIM-091).
+  ///
+  /// Validates against the session's current placements — the instance
+  /// names a placement (first match, the house resolution rule), the
+  /// objective a label that placement holds — so the assertion list never
+  /// grows an entry the writer would have to refuse. The format permits
+  /// repeated (instance, objective) pairs (the loader checks existence,
+  /// not uniqueness), so no duplicate rule: the author may assert several
+  /// outcomes of one objective and reads the verdicts.
+  ///
+  /// \return \c Status::kOk when the assertion joins the held document;
+  ///   \c Status::kFailure when no scenario is loaded or the references do
+  ///   not resolve (nothing appended).
+  Status addScenarioAssertion(const scenario::Assertion &assertion);
+
+  /// \brief Remove one authored assertion by index (SIM-091).
+  ///
+  /// \return \c Status::kOk when it left the held document;
+  ///   \c Status::kFailure when no scenario is loaded or the index is out
+  ///   of range (nothing removed).
+  Status removeScenarioAssertion(std::size_t index);
+
+  /// \brief Author the scenario's seed (SIM-091).
+  ///
+  /// Writes the held document and the session's world seed together (the
+  /// recorded-fidelity pairing \c loadScenario makes — the next apply
+  /// builds the world at the new seed; today's runs are seed-independent,
+  /// the SIM-038 §8.2 note). Any \c uint64 rides: the format's seed is the
+  /// full unsigned range (the loader's reading of seeds at or above 2^63 is
+  /// the known carryover — the writer emits what the format means).
+  ///
+  /// \return \c Status::kOk when stored; \c Status::kFailure when no
+  ///   scenario is loaded (nothing touched).
+  Status setScenarioSeed(std::uint64_t seed);
+
+  /// \brief Author the scenario's turn limit (SIM-091).
+  ///
+  /// Validate-once, the loader's range (1..1000000): out-of-range input
+  /// rejects the whole write, never clamped. The next run reads it live
+  /// (\c runScenarioToLimit steps to the new limit).
+  ///
+  /// \return \c Status::kOk when stored; \c Status::kFailure when no
+  ///   scenario is loaded or the limit is out of range (nothing touched).
+  Status setScenarioTurnLimit(int turnLimit);
+
+  /// \brief Build the scenario document the session exports (SIM-091).
+  ///
+  /// The session's authored content, at full explicitness (D8): the
+  /// non-deleted definitions become \c characters[] in session order, the
+  /// placements become \c instances[] (authored form — room names,
+  /// positions, seeded state, objectives), and the held scenario's
+  /// expectation side rides along (assertions, seed, turn limit, name and
+  /// notes). The blueprint reference is computed here, at the save site's
+  /// request: \c blueprintPath expressed relative to \c savePath's
+  /// directory (the D6 inverse of the loader's resolution — the exported
+  /// file resolves back to the same blueprint from any cwd).
+  ///
+  /// **Fail-closed**: the refusals are the format's requirements checked
+  /// against the session's content, and the loader's reference checks
+  /// mirrored — the writer never emits a file the fail-closed loader would
+  /// refuse:
+  ///
+  /// - no loaded scenario (the format's objectives, assertions and turn
+  ///   limit are scenario-side content),
+  /// - an empty \c blueprintPath (save the blueprint first — the scenario
+  ///   references the open document's file),
+  /// - authored relationships (the format carries none — a file that
+  ///   silently dropped them would misrepresent the run, D8's
+  ///   self-contained-evidence rule),
+  /// - duplicate character / instance / objective-label names, an instance
+  ///   without an authored definition, a dangling assertion or follow
+  ///   target (the loader's checks, plus the follow-target one the
+  ///   runner's world-build enforces), an empty room name and an instance
+  ///   without objectives (writer-side: the first is stricter than the
+  ///   loader, the second mirrors it belt-and-braces), empty character /
+  ///   instance / assertion lists, an out-of-range turn limit
+  ///   (belt-and-braces: the loader and the mutators above keep the held
+  ///   document in range).
+  ///
+  /// The document builds regardless (errors alongside a best-effort
+  /// document — the loader's posture); \c ok() gates its use. World-state
+  /// facts are deliberately **not** checked: a placement the current world
+  /// flags (an unknown room, a position no longer interior) still exports
+  /// its authored spec — the keep-and-flag philosophy; the exported file
+  /// records what the author placed, and the regression suite is the
+  /// runner-side validator.
+  ///
+  /// \param savePath the scenario file's destination — its directory is
+  ///   the reference's base (D6).
+  /// \param blueprintPath the open document's file path.
+  ScenarioExportResult exportScenario(const std::string &savePath,
+                                      const std::string &blueprintPath) const;
 
   // --- Placements ---------------------------------------------------------
 

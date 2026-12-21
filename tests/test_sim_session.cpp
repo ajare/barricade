@@ -4901,3 +4901,650 @@ TEST_CASE("scenario: the run and verdict surfaces fail safe without a "
   REQUIRE(session.evaluateScenario().empty());
   REQUIRE(session.runScenarioToLimit() == Status::kFailure);
 }
+
+// ---------------------------------------------------------------------------
+// Scenario export (SIM-091): the loop closes — the session's authored
+// content becomes a scenario file (the writer's mirror of the loader), the
+// export round-trips to an identical session with identical verdicts, and
+// the writer refuses everything the fail-closed loader would refuse. The
+// shipped scenarios are the ground truth for the round-trip; the authoring
+// mutators (assertions, seed, turn limit) feed the export's expectation
+// side.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// \brief Require two scenario documents identical, field by field (the
+/// round-trip's identity check — every field the writer emits).
+void requireSameScenarioDocument(const scenario::ScenarioDocument &a,
+                                 const scenario::ScenarioDocument &b) {
+  REQUIRE(a.name == b.name);
+  REQUIRE(a.notes == b.notes);
+  REQUIRE(a.seed == b.seed);
+  REQUIRE(a.turnLimit == b.turnLimit);
+  REQUIRE(a.blueprintPath == b.blueprintPath);
+  REQUIRE(a.characters.size() == b.characters.size());
+  for (std::size_t i = 0; i < a.characters.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(a.characters[i].name == b.characters[i].name);
+    // Full explicitness (D8): every attribute and trait rides.
+    REQUIRE(a.characters[i].attributes.bravery ==
+            b.characters[i].attributes.bravery);
+    REQUIRE(a.characters[i].attributes.intelligence ==
+            b.characters[i].attributes.intelligence);
+    REQUIRE(a.characters[i].attributes.awareness ==
+            b.characters[i].attributes.awareness);
+    REQUIRE(a.characters[i].attributes.strength ==
+            b.characters[i].attributes.strength);
+    REQUIRE(a.characters[i].attributes.agility ==
+            b.characters[i].attributes.agility);
+    REQUIRE(a.characters[i].attributes.stealth ==
+            b.characters[i].attributes.stealth);
+    REQUIRE(a.characters[i].attributes.leadership ==
+            b.characters[i].attributes.leadership);
+    REQUIRE(a.characters[i].personality.riskPreference ==
+            b.characters[i].personality.riskPreference);
+    REQUIRE(a.characters[i].personality.sociability ==
+            b.characters[i].personality.sociability);
+    REQUIRE(a.characters[i].personality.caution ==
+            b.characters[i].personality.caution);
+    REQUIRE(a.characters[i].personality.emotionalStability ==
+            b.characters[i].personality.emotionalStability);
+  }
+  REQUIRE(a.instances.size() == b.instances.size());
+  for (std::size_t i = 0; i < a.instances.size(); ++i) {
+    CAPTURE(i);
+    const scenario::Instance &ia = a.instances[i];
+    const scenario::Instance &ib = b.instances[i];
+    REQUIRE(ia.name == ib.name);
+    REQUIRE(ia.character == ib.character);
+    REQUIRE(ia.room == ib.room);
+    // Positions compare float-exactly by construction: the session stores
+    // float (Vec2), the format stores double, and the reload maps back —
+    // a position that is not exactly float-representable drifts on the
+    // first crossing (inherent to the float world model; the shipped
+    // scenarios use float-exact values).
+    REQUIRE(ia.x == ib.x);
+    REQUIRE(ia.y == ib.y);
+    REQUIRE(ia.state.fear == ib.state.fear);
+    REQUIRE(ia.state.health == ib.state.health);
+    REQUIRE(ia.state.fatigue == ib.state.fatigue);
+    REQUIRE(ia.objectives.size() == ib.objectives.size());
+    for (std::size_t o = 0; o < ia.objectives.size(); ++o) {
+      CAPTURE(o);
+      const scenario::Objective &oa = ia.objectives[o];
+      const scenario::Objective &ob = ib.objectives[o];
+      REQUIRE(oa.label == ob.label);
+      REQUIRE(oa.type == ob.type);
+      REQUIRE(oa.target.kind == ob.target.kind);
+      REQUIRE(oa.target.room == ob.target.room);
+      REQUIRE(oa.target.x == ob.target.x);
+      REQUIRE(oa.target.y == ob.target.y);
+      REQUIRE(oa.target.instance == ob.target.instance);
+    }
+  }
+  REQUIRE(a.assertions.size() == b.assertions.size());
+  for (std::size_t i = 0; i < a.assertions.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(a.assertions[i].instance == b.assertions[i].instance);
+    REQUIRE(a.assertions[i].objective == b.assertions[i].objective);
+    REQUIRE(a.assertions[i].expect == b.assertions[i].expect);
+  }
+}
+
+/// \brief Require two sessions' reflected cast identical (the round-trip's
+/// session-side identity check: definitions, placements' specs, and the
+/// held document's metadata).
+void requireSameSessionCast(const SimSession &a, const SimSession &b) {
+  REQUIRE(a.characterDefinitions().size() == b.characterDefinitions().size());
+  for (std::size_t i = 0; i < a.characterDefinitions().size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(a.characterDefinitions()[i].name ==
+            b.characterDefinitions()[i].name);
+    REQUIRE(a.characterDefinitions()[i].attributes ==
+            b.characterDefinitions()[i].attributes);
+    REQUIRE(a.characterDefinitions()[i].personality ==
+            b.characterDefinitions()[i].personality);
+  }
+  REQUIRE(a.placements().size() == b.placements().size());
+  for (std::size_t i = 0; i < a.placements().size(); ++i) {
+    CAPTURE(i);
+    const AgentPlacement &pa = a.placements()[i];
+    const AgentPlacement &pb = b.placements()[i];
+    REQUIRE(pa.label == pb.label);
+    REQUIRE(pa.roomName == pb.roomName);
+    REQUIRE(pa.position == pb.position);
+    // The format references characters by name (D7), not by the session's
+    // index — an export that skips tombstoned definitions shifts indices,
+    // while the semantic cast (the referenced name) is what must
+    // round-trip. (Scenario placements always carry a valid index; the
+    // sentinel comparison keeps the Observer case honest.)
+    REQUIRE((pa.definition == kNoCharacterDefinition) ==
+            (pb.definition == kNoCharacterDefinition));
+    if (pa.definition != kNoCharacterDefinition) {
+      REQUIRE(pa.definition < a.characterDefinitions().size());
+      REQUIRE(pb.definition < b.characterDefinitions().size());
+      REQUIRE(a.characterDefinitions()[pa.definition].name ==
+              b.characterDefinitions()[pb.definition].name);
+    }
+    REQUIRE(pa.seed.fear == pb.seed.fear);
+    REQUIRE(pa.seed.health == pb.seed.health);
+    REQUIRE(pa.seed.fatigue == pb.seed.fatigue);
+    REQUIRE(pa.objectives.size() == pb.objectives.size());
+    for (std::size_t o = 0; o < pa.objectives.size(); ++o) {
+      CAPTURE(o);
+      REQUIRE(pa.objectives[o].label == pb.objectives[o].label);
+      REQUIRE(pa.objectives[o].type == pb.objectives[o].type);
+      REQUIRE(pa.objectives[o].target.kind == pb.objectives[o].target.kind);
+      REQUIRE(pa.objectives[o].target.room == pb.objectives[o].target.room);
+      REQUIRE(pa.objectives[o].target.x == pb.objectives[o].target.x);
+      REQUIRE(pa.objectives[o].target.y == pb.objectives[o].target.y);
+      REQUIRE(pa.objectives[o].target.instance ==
+              pb.objectives[o].target.instance);
+    }
+  }
+  REQUIRE(a.scenario() != nullptr);
+  REQUIRE(b.scenario() != nullptr);
+  REQUIRE(a.scenario()->name == b.scenario()->name);
+  REQUIRE(a.scenario()->notes == b.scenario()->notes);
+  REQUIRE(a.scenario()->seed == b.scenario()->seed);
+  REQUIRE(a.scenario()->turnLimit == b.scenario()->turnLimit);
+}
+
+/// \brief The brave-vs-timid pair (SIM-038 §8.1's comparison) as mutable
+/// JSON, with its blueprint repointed at the absolute fixture path — the
+/// same given objective for both, brave expecting completed and timid
+/// rejected (the author's choice: the editor never guesses the outcome).
+/// The M2 engine cannot produce the rejected verdict end-to-end (SIM-090's
+/// finding) — what this fixture proves is the authoring workflow: the pair
+/// exports to a valid scenario carrying the author's expectation.
+nlohmann::json braveVsTimidJson() {
+  nlohmann::json document;
+  document["format"] = "barricade.scenario";
+  document["version"] = 1;
+  document["name"] = "brave-vs-timid";
+  document["notes"] =
+      "the same given objective; brave completes, timid rejects "
+      "(the author's expectation)";
+  document["seed"] = 7;
+  document["run"] = {{"turnLimit", 60}};
+  document["blueprint"] = {
+      {"file",
+       (std::filesystem::path(BARRICADE_FIXTURE_DIR) / "two_rooms_door.json")
+           .string()}};
+  const auto neutralAttributes = [] {
+    return nlohmann::json{{"bravery", 50}, {"intelligence", 50},
+                          {"awareness", 50}, {"strength", 50},
+                          {"agility", 50}, {"stealth", 50},
+                          {"leadership", 50}};
+  };
+  const auto neutralPersonality = [] {
+    return nlohmann::json{{"riskPreference", 0}, {"sociability", 0},
+                          {"caution", 0}, {"emotionalStability", 0}};
+  };
+  nlohmann::json brave = neutralAttributes();
+  brave["bravery"] = 90;
+  nlohmann::json braveMind = neutralPersonality();
+  braveMind["riskPreference"] = 40;
+  braveMind["caution"] = -40;
+  braveMind["emotionalStability"] = 50;
+  nlohmann::json timid = neutralAttributes();
+  timid["bravery"] = 10;
+  nlohmann::json timidMind = neutralPersonality();
+  timidMind["riskPreference"] = -40;
+  timidMind["sociability"] = 50;
+  timidMind["caution"] = 80;
+  timidMind["emotionalStability"] = -20;
+  document["characters"] = nlohmann::json::array(
+      {nlohmann::json{{"name", "brave"},
+                      {"attributes", brave},
+                      {"personality", braveMind}},
+       nlohmann::json{{"name", "timid"},
+                      {"attributes", timid},
+                      {"personality", timidMind}},
+       nlohmann::json{{"name", "companion"},
+                      {"attributes", neutralAttributes()},
+                      {"personality", neutralPersonality()}}});
+  const auto moveEast = [] {
+    return nlohmann::json{{"label", "move-east"},
+                          {"type", "moveToLocation"},
+                          {"target", {{"room", "east"}}}};
+  };
+  const auto freshState =
+      nlohmann::json{{"fear", 0}, {"health", 100}, {"fatigue", 0}};
+  document["instances"] = nlohmann::json::array(
+      {nlohmann::json{
+           {"name", "brave-1"}, {"character", "brave"}, {"room", "west"},
+           {"position", {5.0, 5.0}}, {"state", freshState},
+           {"objectives", nlohmann::json::array({moveEast()})}},
+       nlohmann::json{
+           {"name", "timid-1"}, {"character", "timid"}, {"room", "west"},
+           {"position", {7.0, 5.0}}, {"state", freshState},
+           {"objectives", nlohmann::json::array({moveEast()})}},
+       nlohmann::json{
+           {"name", "companion-1"}, {"character", "companion"},
+           {"room", "west"}, {"position", {6.0, 6.0}}, {"state", freshState},
+           {"objectives", nlohmann::json::array(
+                              {nlohmann::json{{"label", "stay-put"},
+                                              {"type", "stay"}}})}}});
+  document["assertions"] = nlohmann::json::array(
+      {nlohmann::json{{"check", "objectiveOutcome"},
+                      {"instance", "brave-1"},
+                      {"objective", "move-east"},
+                      {"expect", "completed"}},
+       nlohmann::json{{"check", "objectiveOutcome"},
+                      {"instance", "timid-1"},
+                      {"objective", "move-east"},
+                      {"expect", "rejected"}}});
+  return document;
+}
+
+} // namespace
+
+TEST_CASE("scenario: the export round-trips — the exported file reloads to "
+          "an identical session and the verdicts match",
+          "[editor]") {
+  const std::vector<std::string> paths = shippedScenarioPaths();
+  REQUIRE(paths.size() >= 3); // The shipped three (the drift guard's floor).
+
+  for (const std::string &path : paths) {
+    CAPTURE(path);
+    // The session as authored: loaded, not even compiled — the export is
+    // pure spec serialization (world-state facts are deliberately not
+    // checked; the regression suite is the runner-side validator).
+    SimSession source;
+    REQUIRE(source.loadScenario(path).ok());
+    const scenario::ScenarioDocument original = *source.scenario();
+
+    // Export → save → the loader is the guard: a successful parse proves
+    // the writer emitted exactly the schema's fields (the loader rejects
+    // unknown fields fail-closed).
+    const std::filesystem::path temp = scenarioTempPath("export-roundtrip");
+    const ScenarioExportResult exported =
+        source.exportScenario(temp.string(), original.blueprintPath);
+    REQUIRE(exported.ok());
+    std::string message;
+    REQUIRE(saveScenarioFile(temp.string(), exported.document, message));
+
+    // The blueprint reference rides relative (the D6 inverse — computed
+    // against the save file's directory), and resolves back to the same
+    // absolute blueprint on reload.
+    std::ifstream raw(temp);
+    REQUIRE(raw.good());
+    nlohmann::json rawText;
+    REQUIRE_NOTHROW(raw >> rawText);
+    const std::string reference =
+        rawText["blueprint"]["file"].get<std::string>();
+    REQUIRE_FALSE(reference.empty());
+    REQUIRE(reference != original.blueprintPath);
+
+    // The reloaded document: identical to the original, field for field —
+    // the blueprint reference included (D6 resolves it back).
+    const scenario::LoadResult reloaded = scenario::loadScenarioFile(temp.string());
+    REQUIRE(reloaded.ok());
+    requireSameScenarioDocument(original, reloaded.document);
+
+    // The reloaded session reflects the same cast and state.
+    SimSession again;
+    REQUIRE(again.loadScenario(temp.string()).ok());
+    requireSameSessionCast(source, again);
+    std::filesystem::remove(temp);
+  }
+
+  // A bare-filename save path resolves against the cwd (the documented
+  // contract): the save directory is the parent of the *absolute* save
+  // path, so an empty parent_path() never reaches absolute() (which
+  // throws on the empty path and would refuse an otherwise-valid export).
+  {
+    SimSession session;
+    REQUIRE(session.loadScenario(paths[0]).ok());
+    const ScenarioExportResult bare =
+        session.exportScenario("bare-save-name.json",
+                               session.scenario()->blueprintPath);
+    REQUIRE(bare.ok());
+    REQUIRE_FALSE(bare.document.blueprintPath.empty());
+  }
+}
+
+TEST_CASE("scenario: the round-trip verdicts match — the exported cast runs "
+          "the same run",
+          "[editor]") {
+  // Every shipped scenario through both sessions: the source (as authored)
+  // and the round-trip (export → save → reload), run to the limit and
+  // evaluated — bit-identical verdicts, the authoring workflow's payoff
+  // check (the docs' claim: every shipped scenario round-trips with
+  // bit-identical verdicts).
+  const std::vector<std::string> paths = shippedScenarioPaths();
+  REQUIRE(paths.size() >= 3); // The shipped three (the drift guard's floor).
+
+  for (const std::string &path : paths) {
+    CAPTURE(path);
+    SimSession source;
+    REQUIRE(source.loadScenario(path).ok());
+    const scenario::ScenarioDocument original = *source.scenario();
+
+    const std::filesystem::path temp = scenarioTempPath("export-verdicts");
+    const ScenarioExportResult exported =
+        source.exportScenario(temp.string(), original.blueprintPath);
+    REQUIRE(exported.ok());
+    std::string message;
+    REQUIRE(saveScenarioFile(temp.string(), exported.document, message));
+
+    SimSession again;
+    REQUIRE(again.loadScenario(temp.string()).ok());
+    std::filesystem::remove(temp);
+
+    // Both sessions: the same blueprint, the same run.
+    EditBuffer bufferA;
+    REQUIRE(loadBlueprintFile(source.scenario()->blueprintPath, bufferA).ok);
+    source.apply(bufferA);
+    EditBuffer bufferB;
+    REQUIRE(loadBlueprintFile(again.scenario()->blueprintPath, bufferB).ok);
+    again.apply(bufferB);
+    REQUIRE(source.runScenarioToLimit() == Status::kOk);
+    REQUIRE(again.runScenarioToLimit() == Status::kOk);
+    REQUIRE(source.turnCount() == again.turnCount());
+
+    const std::vector<scenario::AssertionResult> verdictsA =
+        source.evaluateScenario();
+    const std::vector<scenario::AssertionResult> verdictsB =
+        again.evaluateScenario();
+    REQUIRE(verdictsA.size() == verdictsB.size());
+    REQUIRE_FALSE(verdictsA.empty());
+    for (std::size_t i = 0; i < verdictsA.size(); ++i) {
+      CAPTURE(i);
+      REQUIRE(verdictsA[i].instance == verdictsB[i].instance);
+      REQUIRE(verdictsA[i].objective == verdictsB[i].objective);
+      REQUIRE(verdictsA[i].expect == verdictsB[i].expect);
+      REQUIRE(verdictsA[i].passed == verdictsB[i].passed);
+      REQUIRE(verdictsA[i].detail == verdictsB[i].detail);
+      // The shipped scenario holds (SIM-088's pin) — both sessions agree
+      // on the verdict, and the verdict is a pass.
+      REQUIRE(verdictsA[i].passed);
+    }
+  }
+}
+
+TEST_CASE("scenario: the authored brave-vs-timid pair exports to a valid "
+          "rejected-expecting scenario",
+          "[editor]") {
+  // The issue's acceptance criterion: the pair becomes a designer
+  // workflow — the fixture stands in for the authored cast, the export
+  // carries the author's expectations (completed / rejected — the editor
+  // never guesses), and the file loads: valid, fail-closed.
+  const nlohmann::json document = braveVsTimidJson();
+  const std::filesystem::path source = scenarioTempPath("brave-timid-source");
+  writeScenario(document, source);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(source.string()).ok());
+  const scenario::ScenarioDocument original = *session.scenario();
+
+  const std::filesystem::path temp = scenarioTempPath("brave-timid-export");
+  const ScenarioExportResult exported =
+      session.exportScenario(temp.string(), original.blueprintPath);
+  REQUIRE(exported.ok());
+  std::string message;
+  REQUIRE(saveScenarioFile(temp.string(), exported.document, message));
+  std::filesystem::remove(source);
+
+  // The exported document carries the author's expectations and the full
+  // cast (the D8 explicitness: the brave/timid difference rides).
+  REQUIRE(exported.document.characters.size() == 3);
+  REQUIRE(exported.document.characters[0].attributes.bravery == 90);
+  REQUIRE(exported.document.characters[1].attributes.bravery == 10);
+  REQUIRE(exported.document.assertions.size() == 2);
+  REQUIRE(exported.document.assertions[0].expect ==
+          scenario::Outcome::kCompleted);
+  REQUIRE(exported.document.assertions[1].expect ==
+          scenario::Outcome::kRejected);
+
+  // The writer's vocabulary, verbatim in the file's text (the schema
+  // strings the loader reads — a reword is a format change).
+  std::ifstream raw(temp);
+  REQUIRE(raw.good());
+  nlohmann::json rawText;
+  REQUIRE_NOTHROW(raw >> rawText);
+  REQUIRE(rawText["assertions"][1]["expect"].get<std::string>() == "rejected");
+  REQUIRE(rawText["assertions"][0]["expect"].get<std::string>() == "completed");
+  REQUIRE(rawText["characters"][0]["attributes"]["bravery"].get<int>() == 90);
+  REQUIRE(rawText["characters"][1]["attributes"]["bravery"].get<int>() == 10);
+
+  // The file loads — the fail-closed loader accepts what the writer
+  // emitted — and the rejected expectation survives the round-trip.
+  const scenario::LoadResult reloaded =
+      scenario::loadScenarioFile(temp.string());
+  REQUIRE(reloaded.ok());
+  REQUIRE(reloaded.document.assertions.size() == 2);
+  REQUIRE(reloaded.document.assertions[1].instance == "timid-1");
+  REQUIRE(reloaded.document.assertions[1].expect ==
+          scenario::Outcome::kRejected);
+
+  // The reloaded session reflects the pair.
+  SimSession again;
+  REQUIRE(again.loadScenario(temp.string()).ok());
+  REQUIRE(again.characterDefinitions().size() == 3);
+  REQUIRE(again.scenario()->assertions.size() == 2);
+  REQUIRE(again.scenario()->assertions[1].expect ==
+          scenario::Outcome::kRejected);
+  std::filesystem::remove(temp);
+}
+
+TEST_CASE("scenario: the export refuses what the format cannot carry",
+          "[editor]") {
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  const std::string blueprint =
+      (std::filesystem::path(BARRICADE_FIXTURE_DIR) / "two_rooms_door.json")
+          .string();
+
+  // No scenario: the format's expectation side is scenario-side content —
+  // the manual-placement workflow (no objectives) cannot fill it.
+  {
+    SimSession fresh;
+    const ScenarioExportResult result =
+        fresh.exportScenario("/tmp/never-written.json", blueprint);
+    REQUIRE_FALSE(result.ok());
+    REQUIRE(result.errors.size() == 1);
+    REQUIRE(result.errors[0].find("no loaded scenario") != std::string::npos);
+  }
+
+  // No blueprint file: save the blueprint first (the issue's rule).
+  {
+    SimSession session;
+    REQUIRE(session.loadScenario(completedMove).ok());
+    const ScenarioExportResult result =
+        session.exportScenario("/tmp/never-written.json", std::string());
+    REQUIRE_FALSE(result.ok());
+    REQUIRE(result.errors.size() == 1);
+    REQUIRE(result.errors[0].find("no blueprint file") != std::string::npos);
+  }
+
+  // Duplicate character names: the session allows them, the format
+  // refuses — rename one first.
+  {
+    SimSession session;
+    REQUIRE(session.loadScenario(completedMove).ok());
+    const std::array<AttributeValue, kAttributeCount>
+        neutralAttributes{{50, 50, 50, 50, 50, 50, 50}};
+    const std::array<PersonalityTendency, kPersonalityTraitCount>
+        neutralTraits{{0, 0, 0, 0}};
+    REQUIRE(session.addCharacterDefinition("scout", neutralAttributes,
+                                           neutralTraits)
+            .has_value());
+    const ScenarioExportResult result =
+        session.exportScenario("/tmp/never-written.json", blueprint);
+    REQUIRE_FALSE(result.ok());
+    bool sawDuplicate = false;
+    for (const std::string &error : result.errors) {
+      sawDuplicate |=
+          error.find("duplicate character name") != std::string::npos;
+    }
+    REQUIRE(sawDuplicate);
+  }
+
+  // An empty assertion list: the format requires at least one (reachable
+  // through the authoring mutator — remove them all).
+  {
+    SimSession session;
+    REQUIRE(session.loadScenario(completedMove).ok());
+    while (!session.scenario()->assertions.empty()) {
+      REQUIRE(session.removeScenarioAssertion(0) == Status::kOk);
+    }
+    const ScenarioExportResult result =
+        session.exportScenario("/tmp/never-written.json", blueprint);
+    REQUIRE_FALSE(result.ok());
+    bool sawEmpty = false;
+    for (const std::string &error : result.errors) {
+      sawEmpty |= error.find("at least one assertion") != std::string::npos;
+    }
+    REQUIRE(sawEmpty);
+  }
+
+  // A dangling assertion: the placement is gone (removeAgent), the held
+  // document does not edit (the SIM-089 posture) — the loader would
+  // refuse, so the export refuses.
+  {
+    SimSession session;
+    REQUIRE(session.loadScenario(completedMove).ok());
+    REQUIRE(session.removeAgent(0) == Status::kOk);
+    const ScenarioExportResult result =
+        session.exportScenario("/tmp/never-written.json", blueprint);
+    REQUIRE_FALSE(result.ok());
+    bool sawDangling = false;
+    for (const std::string &error : result.errors) {
+      sawDangling |= error.find("matches no placement") != std::string::npos;
+    }
+    REQUIRE(sawDangling);
+  }
+
+  // Authored relationships: the format carries none, and a file that
+  // silently dropped them would misrepresent the run (D8's
+  // self-contained-evidence rule) — the export refuses rather than
+  // truncates.
+  {
+    const nlohmann::json document = braveVsTimidJson();
+    const std::filesystem::path source =
+        scenarioTempPath("refuse-relationships-source");
+    writeScenario(document, source);
+    SimSession session;
+    REQUIRE(session.loadScenario(source.string()).ok());
+    EditBuffer buffer;
+    REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+    session.apply(buffer);
+    std::filesystem::remove(source);
+    // The pair applies through the module's single write path (both
+    // endpoints spawned — the strict contract).
+    REQUIRE(session.setRelationship(0, 1, RelationshipDimension::kFriendship,
+                                    10) == Status::kOk);
+    const ScenarioExportResult result =
+        session.exportScenario("/tmp/never-written.json",
+                               session.scenario()->blueprintPath);
+    REQUIRE_FALSE(result.ok());
+    bool sawRelationships = false;
+    for (const std::string &error : result.errors) {
+      sawRelationships |=
+          error.find("carries no relationships") != std::string::npos;
+    }
+    REQUIRE(sawRelationships);
+  }
+
+  // A dangling follow target: the followed placement is gone, the
+  // following spec keeps its reference — the runner's world-build errors
+  // on it ("unknown follow target"), so the writer never emits one.
+  {
+    nlohmann::json document = braveVsTimidJson();
+    // The companion follows brave-1 (the loader accepts the reference;
+    // only the runner's build enforces it).
+    document["instances"][2]["objectives"] = nlohmann::json::array(
+        {nlohmann::json{{"label", "follow-brave"},
+                        {"type", "follow"},
+                        {"target", {{"instance", "brave-1"}}}}});
+    const std::filesystem::path source =
+        scenarioTempPath("refuse-follow-source");
+    writeScenario(document, source);
+    SimSession session;
+    REQUIRE(session.loadScenario(source.string()).ok());
+    REQUIRE(session.removeAgent(0) == Status::kOk); // brave-1 is gone.
+    std::filesystem::remove(source);
+    const ScenarioExportResult result =
+        session.exportScenario("/tmp/never-written.json",
+                               session.scenario()->blueprintPath);
+    REQUIRE_FALSE(result.ok());
+    bool sawFollow = false;
+    for (const std::string &error : result.errors) {
+      sawFollow |= error.find("unknown follow target") != std::string::npos;
+    }
+    REQUIRE(sawFollow);
+  }
+}
+
+TEST_CASE("scenario: the authoring mutators validate, and their edits ride "
+          "the export",
+          "[editor]") {
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  const std::string blueprint =
+      (std::filesystem::path(BARRICADE_FIXTURE_DIR) / "two_rooms_door.json")
+          .string();
+
+  // Fail-safe without a scenario: every mutator refuses, nothing touched.
+  {
+    SimSession fresh;
+    REQUIRE(fresh.addScenarioAssertion({"scout-1", "move-east",
+                                        scenario::Outcome::kCompleted}) ==
+            Status::kFailure);
+    REQUIRE(fresh.removeScenarioAssertion(0) == Status::kFailure);
+    REQUIRE(fresh.setScenarioSeed(9) == Status::kFailure);
+    REQUIRE(fresh.setScenarioTurnLimit(500) == Status::kFailure);
+  }
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+  REQUIRE(session.scenario()->assertions.size() == 1);
+
+  // The add form validates against the current placements: the instance
+  // names a placement, the objective a label that placement holds.
+  REQUIRE(session.addScenarioAssertion({"ghost", "move-east",
+                                        scenario::Outcome::kCompleted}) ==
+          Status::kFailure);
+  REQUIRE(session.addScenarioAssertion({"scout-1", "nope",
+                                        scenario::Outcome::kCompleted}) ==
+          Status::kFailure);
+  REQUIRE(session.scenario()->assertions.size() == 1); // Nothing appended.
+
+  // The valid add joins the held document — the run and evaluate surfaces
+  // read it live.
+  REQUIRE(session.addScenarioAssertion({"scout-1", "move-east",
+                                        scenario::Outcome::kNoPlan}) ==
+          Status::kOk);
+  REQUIRE(session.scenario()->assertions.size() == 2);
+  REQUIRE(session.scenario()->assertions[1].expect ==
+          scenario::Outcome::kNoPlan);
+
+  // Remove: out of range refuses; the valid removal leaves the list.
+  REQUIRE(session.removeScenarioAssertion(99) == Status::kFailure);
+  REQUIRE(session.removeScenarioAssertion(1) == Status::kOk);
+  REQUIRE(session.scenario()->assertions.size() == 1);
+
+  // Seed and turn limit: validate-once (the loader's range, never
+  // clamped), and the edits ride the export.
+  REQUIRE(session.setScenarioTurnLimit(0) == Status::kFailure);
+  REQUIRE(session.setScenarioTurnLimit(1000001) == Status::kFailure);
+  REQUIRE(session.scenario()->turnLimit == 300); // Untouched.
+  REQUIRE(session.setScenarioTurnLimit(500) == Status::kOk);
+  REQUIRE(session.scenario()->turnLimit == 500);
+  REQUIRE(session.setScenarioSeed(9) == Status::kOk);
+  REQUIRE(session.scenario()->seed == 9);
+
+  const ScenarioExportResult exported =
+      session.exportScenario("/tmp/never-written.json", blueprint);
+  REQUIRE(exported.ok());
+  REQUIRE(exported.document.seed == 9);
+  REQUIRE(exported.document.turnLimit == 500);
+  REQUIRE(exported.document.assertions.size() == 1);
+  REQUIRE(exported.document.assertions[0].expect ==
+          scenario::Outcome::kCompleted);
+}

@@ -8,7 +8,9 @@ site. Two clients consume it: the headless runner `barricade_scenario`
 (`tools/scenario_runner/`) and the blueprint editor (SIM-089:
 `SimSession::loadScenario` — File > Open Scenario, or `--scenario FILE.json`;
 SIM-090: the session runs the scenario to its turn limit and answers the
-assertions through this site's evaluator).
+assertions through this site's evaluator; SIM-091: File > Save Scenario
+exports the session's authored content back into the format — the writer is
+tool-side, the loader stays the format's one door).
 Both are gated behind `BARRICADE_BUILD_TOOLS` (default **OFF**), so the default
 build is unaffected — but the format itself, and its loader and verdict tests,
 are always built (see [Code layout](#code-layout)).
@@ -189,16 +191,17 @@ objective and is expected to carry it out:
 
 The format is a client-facing contract, so its rules live in the core (SIM-088)
 rather than behind a tooling library — the headless runner and the blueprint
-editor (SIM-089 loads a scenario into the session; SIM-090 evaluates it) and
-any future client all consume one site:
+editor (SIM-089 loads a scenario into the session; SIM-090 evaluates it;
+SIM-091 exports the session's content back out) and any future client all
+consume one site:
 
 | Seam | Site | Role |
 |---|---|---|
 | Document | `include/barricade/scenario/scenario_document.hpp` | The parsed, validated scenario as pure data. No engine types, no JSON — standard library only, so a client that only reads documents never pays for the parser. |
-| Loader | `include/barricade/scenario/scenario_loader.hpp`, `src/scenario/scenario_loader.cpp` | The one door into the format: JSON text → validated document, fail-closed, blueprint-path resolution. The only JSON consumer, which is why `nlohmann_json` is a PUBLIC dependency of `barricade_core`. |
+| Loader | `include/barricade/scenario/scenario_loader.hpp`, `src/scenario/scenario_loader.cpp` | The one door **in** to the format: JSON text → validated document, fail-closed, blueprint-path resolution. The only JSON *parser*, which is why `nlohmann_json` is a PUBLIC dependency of `barricade_core`. The one door out is the editor's writer (`saveScenarioFile`, SIM-091) — tool-side, the core stays parse-only. |
 | Evaluator | `include/barricade/scenario/scenario_evaluator.hpp`, `src/scenario/scenario_evaluator.cpp` | The four verdict rules and the per-turn primary tracking (`PrimaryTracker`), in one site. Pure with respect to the world-build: it consumes evidence a client collected while running (bindings, events, tracking) plus the world only for the `noPlan` scan. Verdict detail strings are pinned by tests — they are the runner's verdict output, so a reword is a behaviour change. |
 | Runner | `tools/scenario_runner/` | The CLI + the world-build recipe + the run loop. Deliberately per-consumer: the runner builds through `SimHarness`, the editor through `SimSession` — two world owners, so the build is not shared (lifting it would drag test support into the core). Gated behind `BARRICADE_BUILD_TOOLS` like the editor. |
-| Editor | `tools/blueprint_editor/` | The scenario client (SIM-089 loads, SIM-090 runs and verdicts): `SimSession::loadScenario` reflects the cast into the session — definitions, seeded placements, scenario objectives — the world builds with the scenario's seed, and recompiles re-apply the whole cast. Room mapping is keep-and-flag (the editor's philosophy over the runner's fail-loud). `runScenarioToLimit` steps the session's turns to the scenario's limit (the runner's loop body, turn by turn: the tracker samples after every completed turn, the turn log's `ObjectiveCompleted` / `PlanFailed` join the run accumulators), and `evaluateScenario` feeds this site's evaluator from the session's evidence — the shipped scenarios' session verdicts are bit-identical to the runner's (pinned in `tests/test_sim_session.cpp`, which links the runner's run loop). |
+| Editor | `tools/blueprint_editor/` | The scenario client (SIM-089 loads, SIM-090 runs and verdicts): `SimSession::loadScenario` reflects the cast into the session — definitions, seeded placements, scenario objectives — the world builds with the scenario's seed, and recompiles re-apply the whole cast. Room mapping is keep-and-flag (the editor's philosophy over the runner's fail-loud). `runScenarioToLimit` steps the session's turns to the scenario's limit (the runner's loop body, turn by turn: the tracker samples after every completed turn, the turn log's `ObjectiveCompleted` / `PlanFailed` join the run accumulators), and `evaluateScenario` feeds this site's evaluator from the session's evidence — the shipped scenarios' session verdicts are bit-identical to the runner's (pinned in `tests/test_sim_session.cpp`, which links the runner's run loop). SIM-091 closes the loop: `exportScenario` turns the session's authored content back into a `ScenarioDocument` (full explicitness, D8 — the writer emits exactly the schema's fields, and the loader's fail-closed parse is the round-trip guard), `saveScenarioFile` writes it, and the blueprint reference is computed at the save site's request (the D6 inverse — relative to the scenario file's directory). The authoring mutators (`addScenarioAssertion` &c.) edit the held document in place, so the expectation side lands in the next run or verdict with no reload. The round-trip — export → load → identical session and bit-identical verdicts — is pinned in the `[editor]` suite, as is the brave-vs-timid pair exporting to a valid `rejected`-expecting scenario. |
 
 Tests: `tests/test_scenario_format.cpp` is the format's drift guard and runs in
 the ungated default build (the format is core, so no tools need be enabled) —
@@ -208,4 +211,6 @@ branch by branch. The end-to-end parity guard remains the `scenario_*` CTest
 registrations, which run the runner binary over `tests/scenarios/`; the
 editor's parity against the same ground is pinned in the `[editor]` suite
 (`tests/test_sim_session.cpp` links the runner's run loop — the two world
-owners must answer identically).
+owners must answer identically), together with the SIM-091 round-trip:
+every shipped scenario exported and reloaded is an identical session with
+bit-identical verdicts.

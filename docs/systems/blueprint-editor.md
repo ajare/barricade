@@ -37,7 +37,7 @@ fresh default build producing the identical test suite minus the
 | --- | --- | --- |
 | dear imgui | Vendored, `docking` branch | Docking is a *branch*, not a master-branch flag. Pinned commit + `VERSION` + `MANIFEST.sha256` in `third_party/imgui/` (16 files, `imconfig.h` included). Verify with `sha256sum -c MANIFEST.sha256` from `third_party/`. |
 | nlohmann/json | Vendored, single header | v3.11.3 at `third_party/nlohmann/json.hpp` + `VERSION`. Exposed to consumers as the `nlohmann_json` interface target (include root `third_party/`). |
-| nativefiledialog-extended | Vendored | v1.4.1 at `third_party/nfd/` + `VERSION` + `MANIFEST.sha256`. Native open/save dialogs behind File > Open Blueprint / Save Blueprint / Open Scenario; consumed via `add_subdirectory` with nfd's own tests and install targets off. |
+| nativefiledialog-extended | Vendored | v1.4.1 at `third_party/nfd/` + `VERSION` + `MANIFEST.sha256`. Native open/save dialogs behind File > Open Blueprint / Save Blueprint / Open Scenario / Save Scenario; consumed via `add_subdirectory` with nfd's own tests and install targets off. |
 | GLFW | System dep, **not** vendored | Tooling-only. See below for Wayland-only boxes. |
 
 NFD's platform backends need system packages: on Linux, `gtk+-3.0`
@@ -879,6 +879,66 @@ bias widens the gap past the switch margin) — so the format's promise and the
 engine's reach diverge today; the evaluator's rule is correct, the state is
 simply unreachable, and the finding is reported rather than fixed.
 
+### Scenario export (SIM-091)
+
+**File > Save Scenario** closes the loop: the session's authored content
+becomes a scenario file, so the missing comparisons (brave-vs-timid
+`rejected`, leadership) are a designer workflow — open a scenario, build the
+cast by eye, attach assertions, export, and the file joins the CTest
+regression suite on the next cmake run (the glob is configure-time —
+[scenarios.md](scenarios.md) says so). The editor stays a pure consumer of
+the format: the writer (`saveScenarioFile`, editor_lib) is tool-side and the
+loader stays the format's one door.
+
+`SimSession::exportScenario` builds the document at full explicitness (D8):
+the non-deleted definitions become `characters[]` in session order, the
+placements `instances[]` (room names, positions, seeded state, objectives —
+every field written out), and the held document's expectation side (assertions,
+seed, turn limit, name/notes) rides along. The blueprint reference is computed
+at the save site's request — the D6 inverse, relative to the scenario file's
+directory, so the exported file resolves back to the same blueprint from any
+cwd. The round-trip proof is the loader itself: a successful fail-closed parse
+of the exported text means the writer emitted exactly the schema's fields.
+
+The gates refuse fail-closed, in the status bar, before the dialog: no loaded
+scenario (the format's objectives, assertions and turn limit are
+scenario-side content — the manual-placement workflow cannot fill them), no
+open blueprint file (save the blueprint first — the scenario references the
+open document's file), a dirty buffer (the on-disk blueprint would not match
+the session, and the scenario and its blueprint are one self-contained test).
+The export itself refuses everything the loader would refuse, plus two
+writer-side stricteners: duplicate character/instance/objective-label names,
+an instance without an authored definition, a dangling assertion or follow
+target (reachable through `removeAgent` — the held document does not edit),
+and authored relationships (the format carries none, and a file that
+silently dropped them would misrepresent the run — D8's self-contained-
+evidence rule); an empty room name (the loader accepts `""`; the format's
+semantics require one) and an instance without objectives (belt-and-braces
+mirror of the loader's check — the only zero-objective source,
+`placeAgent`, leaves the room empty, so the room check fires first anyway).
+World-state facts are deliberately not checked: a flagged placement (an
+unknown room, a position no longer interior) still exports its authored spec —
+the keep-and-flag philosophy; the regression suite is the runner-side
+validator.
+
+The **Scenario** panel carries the authoring UI: assertions (add — an
+instance, one of that instance's objective holdings, and the expected outcome
+picked by the author, never guessed by the editor — and remove) alongside
+seed and turn-limit inputs. The mutators edit the held document in place, so
+the run and verdict surfaces read the edits live, and every successful edit
+resets the verdict cache (the cached verdicts describe the run these edits
+changed). The inputs draw from the session every frame, so a rejected value
+snaps back (validate-once — the turn limit's 1..1000000 is the loader's
+range; the seed rides any `uint64`).
+
+The tests pin the acceptance criteria (`tests/test_sim_session.cpp`): the
+shipped scenarios round-trip — export, save, reload to an identical document
+and session, the blueprint reference resolving back — with bit-identical
+verdicts; the authored brave-vs-timid pair exports to a valid
+`rejected`-expecting scenario (the expectation rides the author's choice —
+the M2 engine still cannot produce that verdict end-to-end, SIM-090's
+finding, unchanged); the refusal battery; and the mutators' validation.
+
 ## Usage
 
 ```
@@ -907,7 +967,8 @@ Objectives system), **Turn** (the scheduler's turn
 lifecycle, phase by phase; tabbed with Perception and Decision),
 **Scenario** (the loaded scenario's run and verdicts — the manual
 run-to-limit and evaluate-now, the live verdicts with the evaluator's own
-details, the cast and instances readout; tabbed with the simulation views),
+details, the cast and instances readout, and the SIM-091 authoring UI —
+assertions and the seed/turn-limit inputs; tabbed with the simulation views),
 **State** (the selected agent's live M3 state — psychology, condition,
 relationships, authored properties; tabbed with the simulation views;
 inspection only, never gated),
@@ -925,7 +986,11 @@ keeps the confirm-when-unsaved guard. **Open Scenario** loads a scenario file
 ([Scenario loading](#scenario-loading-sim-089)): the dialog is filtered to
 `*.json`, which blueprints also match — picking one by mistake is the
 loader's refusal, in the status bar (the fail-closed posture makes the loose
-filter safe). The dialog runs outside the imgui frame — it blocks in the
+filter safe). **Save Scenario** ([Scenario export](#scenario-export-sim-091))
+exports the session's authored content back into the format — the dialog
+defaults to the open blueprint's folder and stem; the gates refuse fail-closed
+(no scenario, no blueprint file, dirty buffer), in the status bar, before the
+dialog. The dialog runs outside the imgui frame — it blocks in the
 platform's own modal loop. **View** — three checkable
 items: **Grid** (draw the grid), **Snap to grid** (round dragged
 vertices to the nearest grid line), and **Runtime view** (switch between
@@ -968,7 +1033,7 @@ canonical turn — the scheduler's full lifecycle, resolved; it *completes an
 in-progress Turn-panel walk* rather than starting a second driver on the
 same world). Both observation actions are gated on a clean compile
 (`compiled && !bufferDirty`). (New / Open Blueprint / Save Blueprint / Open
-Scenario live in the File menu.)
+Scenario / Save Scenario live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
 per-door edge/`t`/width plus Open/Close on the compiled environment

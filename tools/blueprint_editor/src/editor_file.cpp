@@ -334,5 +334,188 @@ bool saveBlueprintFile(const std::string &path, const EditBuffer &buffer,
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// The scenario writer (SIM-091): the mirror of the core loader. The loader
+// (barricade/scenario/) stays the format's one door — it is the only site
+// that parses the format — and this writer is its exact inverse: every
+// field the schema requires, written out (D8's full explicitness), and
+// nothing else (the loader rejects unknown fields fail-closed, so a
+// successful load of the result is the proof the writer stayed inside the
+// schema). The name tables below mirror the loader's v1 vocabulary
+// (scenario_loader.cpp's kObjectiveTypes / kOutcomes) — a reword there is
+// a format change this writer must follow.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// \brief The objective type's schema string (the loader's vocabulary).
+const char *scenarioObjectiveTypeName(scenario::ObjectiveKind kind) {
+  switch (kind) {
+  case scenario::ObjectiveKind::kMoveToLocation:
+    return "moveToLocation";
+  case scenario::ObjectiveKind::kFollow:
+    return "follow";
+  case scenario::ObjectiveKind::kStay:
+    return "stay";
+  case scenario::ObjectiveKind::kInvestigate:
+    return "investigate";
+  }
+  // The loader never emits one (the closed D2 vocabulary). The
+  // belt-and-braces answer is conspicuous ("?", as the panel's own
+  // mapping): a plausible-looking string for an impossible branch could
+  // slip past the loader and silently corrupt the file, while "?" fails
+  // the round-trip guard loudly.
+  return "?";
+}
+
+/// \brief The expected outcome's schema string (the loader's vocabulary).
+const char *scenarioOutcomeName(scenario::Outcome outcome) {
+  switch (outcome) {
+  case scenario::Outcome::kCompleted:
+    return "completed";
+  case scenario::Outcome::kRejected:
+    return "rejected";
+  case scenario::Outcome::kPlanFailed:
+    return "planFailed";
+  case scenario::Outcome::kNoPlan:
+    return "noPlan";
+  }
+  // Conspicuous fallback — see scenarioObjectiveTypeName above.
+  return "?";
+}
+
+} // namespace
+
+bool saveScenarioFile(const std::string &path,
+                      const scenario::ScenarioDocument &document,
+                      std::string &message) {
+  json scenarioNode;
+  scenarioNode["format"] = "barricade.scenario";
+  scenarioNode["version"] = 1;
+  // The optional descriptive metadata: written when present, omitted when
+  // empty — an empty string would only be noise (the loader treats both
+  // identically; the file stays self-contained evidence, D8).
+  if (!document.name.empty()) {
+    scenarioNode["name"] = document.name;
+  }
+  if (!document.notes.empty()) {
+    scenarioNode["notes"] = document.notes;
+  }
+  scenarioNode["seed"] = document.seed;
+
+  json runNode;
+  runNode["turnLimit"] = document.turnLimit;
+  scenarioNode["run"] = std::move(runNode);
+
+  json blueprintNode;
+  blueprintNode["file"] = document.blueprintPath;
+  scenarioNode["blueprint"] = std::move(blueprintNode);
+
+  json charactersNode = json::array();
+  for (const scenario::CharacterType &character : document.characters) {
+    json characterNode;
+    characterNode["name"] = character.name;
+    // Full explicitness (D8): all seven attributes and all four traits,
+    // written out — no hidden defaults for the loader to reject.
+    json attributesNode;
+    attributesNode["bravery"] = character.attributes.bravery;
+    attributesNode["intelligence"] = character.attributes.intelligence;
+    attributesNode["awareness"] = character.attributes.awareness;
+    attributesNode["strength"] = character.attributes.strength;
+    attributesNode["agility"] = character.attributes.agility;
+    attributesNode["stealth"] = character.attributes.stealth;
+    attributesNode["leadership"] = character.attributes.leadership;
+    characterNode["attributes"] = std::move(attributesNode);
+    json personalityNode;
+    personalityNode["riskPreference"] = character.personality.riskPreference;
+    personalityNode["sociability"] = character.personality.sociability;
+    personalityNode["caution"] = character.personality.caution;
+    personalityNode["emotionalStability"] =
+        character.personality.emotionalStability;
+    characterNode["personality"] = std::move(personalityNode);
+    charactersNode.push_back(std::move(characterNode));
+  }
+  scenarioNode["characters"] = std::move(charactersNode);
+
+  json instancesNode = json::array();
+  for (const scenario::Instance &instance : document.instances) {
+    json instanceNode;
+    instanceNode["name"] = instance.name;
+    instanceNode["character"] = instance.character;
+    instanceNode["room"] = instance.room;
+    // Write floats as doubles at full precision so a reload reproduces the
+    // session's positions exactly (the blueprint save's rule).
+    instanceNode["position"] =
+        json::array({static_cast<double>(instance.x),
+                     static_cast<double>(instance.y)});
+    json stateNode;
+    stateNode["fear"] = instance.state.fear;
+    stateNode["health"] = instance.state.health;
+    stateNode["fatigue"] = instance.state.fatigue;
+    instanceNode["state"] = std::move(stateNode);
+    json objectivesNode = json::array();
+    for (const scenario::Objective &objective : instance.objectives) {
+      json objectiveNode;
+      objectiveNode["label"] = objective.label;
+      objectiveNode["type"] = scenarioObjectiveTypeName(objective.type);
+      // The target rides only for the kinds that carry one: the loader's
+      // pairing table (stay takes no target — a target key on a stay would
+      // be a pairing error, and the schema omits it).
+      switch (objective.target.kind) {
+      case scenario::TargetKind::kRoom: {
+        json targetNode;
+        targetNode["room"] = objective.target.room;
+        objectiveNode["target"] = std::move(targetNode);
+        break;
+      }
+      case scenario::TargetKind::kPoint: {
+        json targetNode;
+        targetNode["point"] = json::array(
+            {static_cast<double>(objective.target.x),
+             static_cast<double>(objective.target.y)});
+        objectiveNode["target"] = std::move(targetNode);
+        break;
+      }
+      case scenario::TargetKind::kInstance: {
+        json targetNode;
+        targetNode["instance"] = objective.target.instance;
+        objectiveNode["target"] = std::move(targetNode);
+        break;
+      }
+      case scenario::TargetKind::kNone:
+        break; // stay: no target key.
+      }
+      objectivesNode.push_back(std::move(objectiveNode));
+    }
+    instanceNode["objectives"] = std::move(objectivesNode);
+    instancesNode.push_back(std::move(instanceNode));
+  }
+  scenarioNode["instances"] = std::move(instancesNode);
+
+  json assertionsNode = json::array();
+  for (const scenario::Assertion &assertion : document.assertions) {
+    json assertionNode;
+    assertionNode["check"] = "objectiveOutcome"; // The only check.
+    assertionNode["instance"] = assertion.instance;
+    assertionNode["objective"] = assertion.objective;
+    assertionNode["expect"] = scenarioOutcomeName(assertion.expect);
+    assertionsNode.push_back(std::move(assertionNode));
+  }
+  scenarioNode["assertions"] = std::move(assertionsNode);
+
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  if (!file) {
+    message = "cannot open \"" + path + "\" for writing";
+    return false;
+  }
+  file << scenarioNode.dump(2) << "\n";
+  if (!file) {
+    message = "error writing \"" + path + "\"";
+    return false;
+  }
+  message.clear();
+  return true;
+}
+
 } // namespace editor
 } // namespace barricade

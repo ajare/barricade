@@ -217,6 +217,19 @@ struct AppState {
   int relDraftAgentOwner = -1;
   int relDraftTargetOwner = -1;
 
+  // --- Scenario authoring drafts (SIM-091) ----------------------------------
+  // The Scenario panel's Add-assertion form picks: the instance (a
+  // placement index), the objective (a slot within that placement's
+  // objectives) and the expected outcome (the scenario::Outcome value).
+  // Validated at use time against the current placements (the removal
+  // sites drop the picks — resetScenarioDraft; a stale index would
+  // otherwise silently point at a different placement's objective, the
+  // relationship draft's lesson). Never serialised.
+
+  int scenarioDraftInstance = -1;  ///< Placement index (-1 = unset).
+  int scenarioDraftObjective = -1; ///< Objective slot (-1 = unset).
+  int scenarioDraftExpect = 0;     ///< scenario::Outcome value (0 = completed).
+
   // --- Decision view (SIM-018–025) ------------------------------------------
   // The panel's own transient state: what the issue/planner controls are
   // configured for, the last plan result, and the decision probe's stage
@@ -340,11 +353,11 @@ struct AppState {
   std::string statusMessage; ///< Last validation / operation message.
 
   /// One-shot request for a native file dialog (File > Open Blueprint /
-  /// Save Blueprint / Open Scenario). The menu raises the flag; the main
-  /// loop runs the dialog outside the imgui frame, because the platform
-  /// dialog blocks in its own modal loop and would strand the imgui window
-  /// stack mid-frame.
-  enum class FileDialog { kNone, kOpen, kSave, kScenario };
+  /// Save Blueprint / Open Scenario / Save Scenario). The menu raises the
+  /// flag; the main loop runs the dialog outside the imgui frame, because
+  /// the platform dialog blocks in its own modal loop and would strand the
+  /// imgui window stack mid-frame.
+  enum class FileDialog { kNone, kOpen, kSave, kScenario, kSaveScenario };
   FileDialog pendingFileDialog = FileDialog::kNone;
 
   /// Destructive-action confirmation (New; Load over unsaved work; Open
