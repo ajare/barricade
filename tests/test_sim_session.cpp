@@ -1316,6 +1316,212 @@ TEST_CASE("session: the selection record answers why from itself alone",
   REQUIRE(held->primary->instance.id == followId);
 }
 
+TEST_CASE("session: a test-suspended primary produces the hold record",
+          "[editor]") {
+  // SIM-087: the kHold record — SIM-028's hold guard, recorded. The editor
+  // has no lifecycle producer (the Decision panel's standing non-goal), so
+  // holds are usually absent in practice; this drives one through the
+  // manager's public suspend API and pins the record the guard writes.
+  DecisionFixture fx;
+  SimSession &session = fx.session;
+
+  // A move objective: the first holding is the primary (the manager's rule).
+  ObjectiveId id{};
+  const ObjectiveDefinition moveDef{ObjectiveType::kMoveToLocation, 0.0f, 0.0f,
+                                    ObjectivePersistence::kPersistent};
+  REQUIRE(session.issueObjective(0, moveDef, RoomTarget{fx.b}, 0.5f,
+                                 id) == ObjectiveInsertResult::kInserted);
+  REQUIRE(id.valid());
+
+  // Suspend the primary through the manager's public API. Suspend is
+  // slot-retaining (it never cascades), so the primary slot keeps its
+  // occupant — now kSuspended — which is exactly the hold guard's
+  // predicate.
+  REQUIRE(session.world()->objectives().suspendObjective(*session.world(), id) ==
+          ObjectiveHoldResult::kApplied);
+
+  // Step the turn: the guard skips selection and reconciliation and records
+  // why the agent went silent — one kHold, and nothing else (the guard's
+  // regression pin: no selection record is ever produced during the hold,
+  // and the absent kinds read as absent entries, not errors).
+  session.stepTurn();
+  const std::vector<DiagnosticRecord> records = session.diagnosticsFor(0);
+  REQUIRE(records.size() == 1);
+  REQUIRE(records[0].kind == DiagnosticKind::kHold);
+  REQUIRE(records[0].hold.has_value());
+  REQUIRE(records[0].hold->suspendedPrimary == id);
+  REQUIRE(records[0].agent == session.placements()[0].character);
+
+  // The hold stands: the next turn records another kHold, still no
+  // selection — the guard's semantics are unchanged, the record additive.
+  session.stepTurn();
+  const std::vector<DiagnosticRecord> twoTurns = session.diagnosticsFor(0);
+  REQUIRE(twoTurns.size() == 2);
+  REQUIRE(twoTurns[0].kind == DiagnosticKind::kHold);
+  REQUIRE(twoTurns[1].kind == DiagnosticKind::kHold);
+  REQUIRE(twoTurns[0].hold->suspendedPrimary == id);
+  REQUIRE(twoTurns[1].hold->suspendedPrimary == id);
+}
+
+TEST_CASE("session: a condition-gated refusal records the action failure",
+          "[editor]") {
+  // SIM-087: the kActionFailed record from the condition gate — the
+  // capability refusal (SIM-032's actionPossibleNow / conditionPermitsAction)
+  // landing as kPreconditionFailed (the shared granularity, SIM-032 Q8).
+  // The a—b door is opened first so the plan is a bare move: kMove declares
+  // NO preconditions (action.hpp's table), so a move failing with
+  // kPreconditionFailed can only be the capability gate — the route failure
+  // would be kNoRoute, and a door precondition would not exist to fail.
+  DecisionFixture fx;
+  SimSession &session = fx.session;
+  fx.openAB(); // The journey a→b is now a bare move.
+
+  ObjectiveId id{};
+  const ObjectiveDefinition moveDef{ObjectiveType::kMoveToLocation, 0.0f, 0.0f,
+                                    ObjectivePersistence::kPersistent};
+  REQUIRE(session.issueObjective(0, moveDef, RoomTarget{fx.b}, 0.5f, id) ==
+          ObjectiveInsertResult::kInserted);
+
+  // The fresh agent plans the move (the decision loop's initial-plan row).
+  session.stepTurn();
+
+  // Cross the gate: fatigue to 100 (>= kMaxFatigueForAction = 90). The move
+  // is already engaged; the gate is consulted at execution, not at plan time
+  // (the planner saw a fresh body).
+  REQUIRE(ok(session.seedState(0, {0, 100, 100})));
+
+  // Step: the executor starts the move — the capability gate refuses the
+  // exhausted body — ActionFailed{kPreconditionFailed}, bridged to a plan
+  // failure (kExecutionFailed), both delivered in phase 5 and recorded.
+  session.stepTurn();
+
+  const std::vector<DiagnosticRecord> records = session.diagnosticsFor(0);
+  bool foundActionFailure = false;
+  for (const DiagnosticRecord &r : records) {
+    if (r.kind == DiagnosticKind::kActionFailed) {
+      foundActionFailure = true;
+      REQUIRE(r.actionFailed.has_value());
+      REQUIRE(r.actionFailed->reason ==
+              ActionFailureReason::kPreconditionFailed);
+      REQUIRE(r.agent == session.placements()[0].character);
+    }
+  }
+  REQUIRE(foundActionFailure);
+}
+
+TEST_CASE("session: the interrupted follow's replan records the depth-cap "
+          "reason kDepthLimit",
+          "[editor]") {
+  // SIM-087's preferred planner detail (kDepthLimit — SIM-085's reason).
+  // FLAG for the ticket author: the kInterruptedReplan row is documented
+  // unreachable from the AUTOMATIC loop (nothing auto-interrupts in M2),
+  // so this test drives the caller-facing interruption cycle (SIM-026's
+  // public interruptPlan) — the row's designed input. The stale-row
+  // variant (the proven mechanism) yields kNoRoute, not kDepthLimit; a dim
+  // mind cannot reach kDepthLimit through the stale row: its initial plan
+  // must fit one step (a pure move step that updateActions starts
+  // immediately — no skip window), and two-step journeys are never
+  // plannable by a dim mind at all.
+  //
+  // Geometry: the dim mind (intelligence 2 → reach 1 step, SIM-085's
+  // setup) in a; the target in b behind the open door — the one-step
+  // follow plan the dim mind CAN plan engages. Interrupt the plan (the
+  // objective stays active), and a published observation moves the belief
+  // to c — reachable, but two hops: the replan's bounded search exhausts
+  // at maxSteps 1 → kNoPlan/kDepthLimit → failPlan publishes over the
+  // INTERRUPTED plan (the publish window covers kEngaged and
+  // kInterrupted) → the kPlanFailure record.
+  SimSession session;
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  traits.fill(kNeutralPersonalityTendency);
+  attributes[static_cast<std::size_t>(AttributeKind::kIntelligence)] = 2;
+  const std::optional<std::size_t> dim =
+      session.addCharacterDefinition("Dim", attributes, traits);
+  REQUIRE(dim.has_value());
+
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  buffer.addRoom("b", square(10, 0, 10, 10));
+  buffer.addRoom("c", square(20, 0, 10, 10));
+  REQUIRE(buffer.addDoor(0, 1, 0.5f, 1.0f).ok); // a—b (room a, edge 1).
+  REQUIRE(buffer.addDoor(1, 1, 0.5f, 1.0f).ok); // b—c (room b, edge 1).
+  session.apply(buffer);
+  REQUIRE(session.report().clean());
+  const RoomId a = session.report().roomIds[0];
+  REQUIRE(ok(session.placeAgent(0, {5.0f, 5.0f}, "dim", *dim)));
+  REQUIRE(ok(session.placeAgent(1, {15.0f, 5.0f}, "y")));
+  const CharacterId x = session.placements()[0].character;
+  const CharacterId y = session.placements()[1].character;
+  REQUIRE(session.planningBoundsFor(0).maxSteps == 1); // The reach tells.
+  REQUIRE(ok(session.world()->environment().openDoor(a, 1, 0.5f)));
+
+  // The belief: X knows Y in b (published; the real bus, the real
+  // knowledge subscriber).
+  session.world()->events().publish(ObservationMade{Observation{
+      static_cast<EntityId>(x), static_cast<EntityId>(y),
+      session.report().roomIds[1], {15.0f, 5.0f}, session.world()->now(),
+      kDefaultObservationConfidence, ObservationKind::kSameRoom}});
+  session.stepPerception();
+
+  ObjectiveId followId{};
+  REQUIRE(session.issueObjective(
+              0,
+              ObjectiveDefinition{ObjectiveType::kFollow, 0.0f, 0.0f,
+                                  ObjectivePersistence::kPersistent},
+              EntityTarget{static_cast<EntityId>(y)}, 1.0f, followId) ==
+          ObjectiveInsertResult::kInserted);
+
+  // Turn 1: the one-step follow plan engages (the dim mind CAN plan the
+  // open-door hop); isolate the critical turn.
+  session.stepTurn();
+  session.clearDiagnostics(0);
+
+  // The caller-facing interruption: the plan is set aside, the objective
+  // untouched (still active — the row's precondition).
+  REQUIRE(session.world()->plans().interruptPlan(
+              *session.world(), followId, PlanInterruptReason::kExplicit) ==
+          PlanInterruptResult::kInterrupted);
+
+  // The belief moves to c — reachable, two hops from a.
+  session.world()->events().publish(ObservationMade{Observation{
+      static_cast<EntityId>(x), static_cast<EntityId>(y),
+      session.report().roomIds[2], {25.0f, 5.0f}, session.world()->now(),
+      kDefaultObservationConfidence, ObservationKind::kSameRoom}});
+
+  // The critical turn: updateActions resolves nothing (the interrupted
+  // plan has no current step — no in-flight record can interfere), and
+  // the loop's interrupted row replans: the goal grounds at c, the
+  // pre-check passes (reachable allowing closed doors — b—c is closed but
+  // openable), and the bounded search exhausts at the dim mind's one step
+  // — kDepthLimit. failPlan publishes over the interrupted plan.
+  session.stepTurn();
+  const std::vector<DiagnosticRecord> recs = session.diagnosticsFor(0);
+  REQUIRE(recs.size() == 3);
+  REQUIRE(recs[0].kind == DiagnosticKind::kPlanFailure);
+  REQUIRE(recs[0].agent == x);
+  REQUIRE(recs[0].planFailure.has_value());
+  REQUIRE(recs[0].planFailure->objective == followId);
+  REQUIRE(recs[0].planFailure->reason == PlanFailureReason::kPlannerNoPlan);
+  REQUIRE(recs[0].planFailure->noPlan == NoPlanReason::kDepthLimit);
+  REQUIRE(recs[0].planFailure->invalidContext == InvalidContextReason{});
+
+  REQUIRE(recs[1].kind == DiagnosticKind::kPlanReconciliation);
+  REQUIRE(recs[1].plan.has_value());
+  REQUIRE(recs[1].plan->outcome == ReconciliationOutcome::kInterruptedReplan);
+  REQUIRE(recs[1].plan->primary == followId);
+  // The interrupted row runs no validity check.
+  REQUIRE_FALSE(recs[1].plan->validity.has_value());
+  REQUIRE(recs[1].plan->replan == PlanReplanResult::kPlannerNoPlan);
+
+  REQUIRE(recs[2].kind == DiagnosticKind::kSelection);
+  REQUIRE(recs[2].selection.has_value());
+  REQUIRE(recs[2].selection->decision.reason ==
+          SelectionReason::kRetainPrimary);
+  REQUIRE(recs[1].time == recs[2].time);
+}
+
 TEST_CASE("session: planRoutePreview traces the plan's move route",
           "[editor]") {
   DecisionFixture fx;

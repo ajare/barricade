@@ -589,11 +589,14 @@ until that walk reaches Objectives in turn.
   margin), and the commit outcome. Note the shipped generation semantics:
   candidates **commit directly** when a set has room — the pool is the
   `kSlotsFull` overflow path, not the normal one.
-- **Why-log** (SIM-086) — the SIM-029 diagnostics store read through the
-  session's `diagnosticsFor` snapshot: what the pipeline *actually did*,
-  newest-first, one line per record (time, kind, one-line summary) — the
-  turn log carries the decision *events*; this carries the reasons beside
-  them. The `kSelection` record expands into its full shape: the collection
+- **Why-log** (SIM-086, SIM-087) — the SIM-029 diagnostics store read
+  through the session's `diagnosticsFor` snapshot: what the pipeline
+  *actually did*, newest-first — the turn log carries the decision
+  *events*; this carries the reasons beside them. SIM-087: every kind
+  expands into its payload — `kSelection` into the full shape below, the
+  five lifecycle/outcome kinds (`kHold`, `kPlanReconciliation`,
+  `kPlanFailure`, `kActionInterrupted`, `kActionFailed`) into their flat
+  reason fields. The `kSelection` record expands into its full shape: the collection
   (evaluated entries with identity and origin, swept-invalid ids, the
   excluded held and pooled entries with their filter reasons — the held half
   carries the validity verdict when the filter was target-invalid), the
@@ -687,7 +690,7 @@ out-of-range index, an unspawned placement, a registry-dead character)
 answers the default caps, which is exactly what the fail-closed neutral
 resolution gives — the two answers never diverge.
 
-### Why-log (SIM-086)
+### Why-log (SIM-086, SIM-087)
 
 The Decision panel's **Why-log** section reads the SIM-029 diagnostics
 store — the per-agent record timeline the decision loop and the outcome
@@ -730,7 +733,9 @@ queries per frame (the holdings posture — the store is the source of truth;
 the session answers a value copy, safe to hold across frames). The header
 makes the event/record division explicit; rows are one line each (time,
 kind, summary — the summary's fields are the record's own payloads), and
-only `kSelection` records expand, into the full shape: collection (the
+SIM-087 gives every kind a payload expansion: the five lifecycle/outcome
+kinds render flat (see below), and `kSelection` records expand into the
+full shape: collection (the
 evaluated entries with identity and origin, the swept-invalid ids, the
 excluded held and pooled entries with their filter reasons — the held half
 carries the validity verdict when the filter was target-invalid),
@@ -748,6 +753,26 @@ traces to a record member, never re-derived shell-side (the thin-shell
 rule). Row expansion rides imgui's per-id state over the record's content
 (scoped by the selection index), never its display position — a later
 append cannot shift the open state onto the wrong record.
+
+**SIM-087** completes the log with the five remaining kinds — the ones
+that answer "why did *nothing* happen" and "why did it *fail*" (the
+recorded consequence side of the condition gate and the unreachable plan).
+Each renders flat, every field a record member read through the shell's
+closed name tables (the `orderResultName` pattern, fail-closed to
+"unknown"): `kHold` names the suspended primary; `kPlanReconciliation`
+gives the row's outcome, the validity verdict — with the stale assumption's
+index or the invalid objective's world-lens verdict, each only for the
+verdict it belongs to — and the replan result when the row replanned;
+`kPlanFailure` gives the objective, the failure class and the planner's
+`NoPlanReason` / `InvalidContextReason` detail (likewise only for its
+reason class); `kActionInterrupted` / `kActionFailed` give the action id
+and the closed reason the core published — never an invented one. Holds are
+usually **absent** — the editor has no lifecycle producer (the Decision
+panel's standing non-goal) — and the absence reads honestly, per the log's
+own philosophy: the record renders whenever one exists. The timeline reads
+in the store's order — phase-4 decision records (ascending-agent) then
+phase-5 outcome records (bus delivery), identical stamps within a turn,
+newest-first — so a turn's trace is coherent.
 
 ### Turn view (phase-by-phase turn mechanics)
 
@@ -964,8 +989,12 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   after it, the fail-safe battery including the registry-dead guard, and
   the selection record answering "why" from itself alone — authored
   attributes, the seeded fear fraction, the carried relationship values,
-  the decision tracing to its own scores), and perception
-  stepping against SIM-013's own geometry
+  the decision tracing to its own scores), the remaining why-log record
+  types (SIM-087 — the hold record from a test-suspended primary and only
+  the hold, the action failure recorded when the capability gate refuses an
+  exhausted body, and the plan failure carrying the planner's `kDepthLimit`
+  detail from an interrupted follow's exhausted bounded replan), and
+  perception stepping against SIM-013's own geometry
   (same-room detection, the room and range gates, concave occlusion,
   determinism). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's

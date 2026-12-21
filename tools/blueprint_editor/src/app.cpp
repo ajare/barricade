@@ -1530,8 +1530,50 @@ const char *objectiveValidityName(ObjectiveValidity validity) {
   return "unknown"; // Fail-closed.
 }
 
+// SIM-087: the planner-detail vocabularies the reconciliation record's
+// validity verdict and replan result carry (plan_manager.hpp). Same closed
+// switches, fail-closed to "unknown" - the enums ship no kCount sentinel, so
+// the switch over every enumerator *is* the exhaustiveness discipline.
+const char *planReplanResultName(PlanReplanResult result) {
+  switch (result) {
+    case PlanReplanResult::kReplanned:
+      return "replanned";
+    case PlanReplanResult::kUnknownObjective:
+      return "unknown objective";
+    case PlanReplanResult::kObjectiveNotActive:
+      return "objective not active";
+    case PlanReplanResult::kWrongState:
+      return "wrong state";
+    case PlanReplanResult::kObjectiveInvalid:
+      return "objective invalid";
+    case PlanReplanResult::kPlannerNoPlan:
+      return "planner no plan";
+    case PlanReplanResult::kPlannerInvalidContext:
+      return "planner invalid context";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+const char *planValidityName(PlanValidity validity) {
+  switch (validity) {
+    case PlanValidity::kValid:
+      return "valid";
+    case PlanValidity::kStaleAssumption:
+      return "stale assumption";
+    case PlanValidity::kObjectiveInvalid:
+      return "objective invalid";
+  }
+  return "unknown"; // Fail-closed.
+}
+
 /// \brief An \c ObjectiveId as a short display token (\c #<raw>).
 std::string objectiveIdText(ObjectiveId id) {
+  return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
+}
+
+/// \brief An \c ActionId as a short display token (\c #<raw>) - the same
+/// shape as \c objectiveIdText, for the outcome records' action field.
+std::string actionIdText(ActionId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
 }
 
@@ -3805,15 +3847,90 @@ void drawDecisionPanel(AppState &state) {
                             commitResultName(sel.commit));
       };
 
+      // SIM-087: the five remaining kinds render flat - the record's own
+      // payload fields, one line each, every field a member read (the name
+      // tables above give the closed reasons; nothing is re-derived). The
+      // kind/payload invariant is by construction, so each renderer reads
+      // only its own kind's payload.
+      auto drawHoldDetail = [](const HoldRecord &hold) {
+        ImGui::TextDisabled("suspended primary: %s",
+                            objectiveIdText(hold.suspendedPrimary).c_str());
+      };
+
+      auto drawReconciliationDetail =
+          [](const PlanReconciliationRecord &plan) {
+            if (plan.primary.has_value()) {
+              ImGui::TextDisabled("primary: %s",
+                                  objectiveIdText(*plan.primary).c_str());
+            }
+            ImGui::TextDisabled("outcome: %s",
+                                reconciliationOutcomeName(plan.outcome));
+            // The validity verdict rides the engaged rows only, and its
+            // payloads are meaningful per verdict (PlanValidityCheck's own
+            // contract): the stale assumption's index, the invalid objective's
+            // world-lens verdict.
+            if (plan.validity.has_value()) {
+              const PlanValidityCheck &check = *plan.validity;
+              std::string line =
+                  std::string("validity: ") + planValidityName(check.validity);
+              if (check.validity == PlanValidity::kStaleAssumption) {
+                line += " · assumption #" +
+                        std::to_string(static_cast<unsigned long long>(
+                            check.assumption));
+              }
+              if (check.validity == PlanValidity::kObjectiveInvalid) {
+                line += std::string(" · objective: ") +
+                        objectiveValidityName(check.objective);
+              }
+              ImGui::TextDisabled("%s", line.c_str());
+            }
+            if (plan.replan.has_value()) {
+              ImGui::TextDisabled("replan: %s",
+                                  planReplanResultName(*plan.replan));
+            }
+          };
+
+      auto drawPlanFailureDetail = [](const PlanFailureRecord &failure) {
+        ImGui::TextDisabled("objective: %s",
+                            objectiveIdText(failure.objective).c_str());
+        ImGui::TextDisabled("reason: %s",
+                            planFailureReasonName(failure.reason));
+        // The planner's sub-reason rides the record only for its reason
+        // class (the event's own pairing) - render it exactly there, never
+        // for a reason class it does not belong to.
+        if (failure.reason == PlanFailureReason::kPlannerNoPlan) {
+          ImGui::TextDisabled("no plan: %s", noPlanReasonName(failure.noPlan));
+        }
+        if (failure.reason == PlanFailureReason::kPlannerInvalidContext) {
+          ImGui::TextDisabled("invalid context: %s",
+                              invalidContextReasonName(failure.invalidContext));
+        }
+      };
+
+      auto drawActionInterruptedDetail =
+          [](const ActionInterruptRecord &interrupted) {
+            ImGui::TextDisabled("action: %s",
+                                actionIdText(interrupted.action).c_str());
+            ImGui::TextDisabled("reason: %s",
+                                actionInterruptReasonName(interrupted.reason));
+          };
+
+      auto drawActionFailedDetail = [](const ActionFailedRecord &failed) {
+        ImGui::TextDisabled("action: %s", actionIdText(failed.action).c_str());
+        ImGui::TextDisabled("reason: %s",
+                            actionFailureReasonName(failed.reason));
+      };
+
       // One row per record, newest-first (the snapshot's own order). The
       // row's label carries the record's identity - agent-scoped by the
       // PushID below, then time, kind and the one-line summary - so imgui's
       // own per-id state tracks the expansion across frames, appends and
       // selection changes (a row's open state follows the record's content,
       // never its display position - a later append cannot shift it onto
-      // the wrong record). Only kSelection records expand (the ticket's
-      // shape); the other kinds are one-liners - their payloads are the
-      // summary's fields.
+      // the wrong record). SIM-087: every kind with its payload engaged
+      // expands into its flat detail above; the timeline reads in the
+      // store's order - phase-4 decision records then phase-5 outcome
+      // records, newest-first - so a turn's trace is coherent.
       ImGui::PushID(static_cast<int>(selIndex));
       for (std::size_t i = 0; i < records.size(); ++i) {
         const DiagnosticRecord &record = records[i];
@@ -3860,31 +3977,82 @@ void drawDecisionPanel(AppState &state) {
             if (record.actionInterrupted.has_value()) {
               label += " · ";
               label += actionInterruptReasonName(record.actionInterrupted->reason);
-              label += " · action #";
-              label += std::to_string(static_cast<unsigned long long>(
-                  record.actionInterrupted->action.raw()));
+              label += " · action ";
+              label += actionIdText(record.actionInterrupted->action);
             }
             break;
           case DiagnosticKind::kActionFailed:
             if (record.actionFailed.has_value()) {
               label += " · ";
               label += actionFailureReasonName(record.actionFailed->reason);
-              label += " · action #";
-              label += std::to_string(static_cast<unsigned long long>(
-                  record.actionFailed->action.raw()));
+              label += " · action ";
+              label += actionIdText(record.actionFailed->action);
             }
             break;
         }
-        // The selection record expands into its full shape; every other
-        // kind is a one-line bullet (the kind/payload invariant is by
-        // construction - a breached record still renders its label).
-        if (record.kind == DiagnosticKind::kSelection &&
-            record.selection.has_value()) {
-          if (ImGui::TreeNodeEx(label.c_str())) {
-            drawSelectionDetail(*record.selection, i);
-            ImGui::TreePop();
-          }
-        } else {
+        // SIM-087: every kind with its payload engaged expands into its
+        // flat detail; a breached record - the kind/payload invariant says
+        // impossible - still renders its label as a bullet rather than
+        // vanish. The tree node's open state follows the label (the record's
+        // content), scoped by the PushID above.
+        bool expanded = false;
+        switch (record.kind) {
+          case DiagnosticKind::kSelection:
+            if (record.selection.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawSelectionDetail(*record.selection, i);
+                ImGui::TreePop();
+              }
+            }
+            break;
+          case DiagnosticKind::kHold:
+            if (record.hold.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawHoldDetail(*record.hold);
+                ImGui::TreePop();
+              }
+            }
+            break;
+          case DiagnosticKind::kPlanReconciliation:
+            if (record.plan.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawReconciliationDetail(*record.plan);
+                ImGui::TreePop();
+              }
+            }
+            break;
+          case DiagnosticKind::kPlanFailure:
+            if (record.planFailure.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawPlanFailureDetail(*record.planFailure);
+                ImGui::TreePop();
+              }
+            }
+            break;
+          case DiagnosticKind::kActionInterrupted:
+            if (record.actionInterrupted.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawActionInterruptedDetail(*record.actionInterrupted);
+                ImGui::TreePop();
+              }
+            }
+            break;
+          case DiagnosticKind::kActionFailed:
+            if (record.actionFailed.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawActionFailedDetail(*record.actionFailed);
+                ImGui::TreePop();
+              }
+            }
+            break;
+        }
+        if (!expanded) {
           ImGui::BulletText("%s", label.c_str());
         }
       }
