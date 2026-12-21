@@ -205,14 +205,16 @@ void resetPathTool(AppState &state) {
 /// The same discipline as \c resetPathTool: room removal re-indexes rooms
 /// (and drops placements in the removed room), load/new replace the
 /// document, so a surviving room/agent pick would silently point at
-/// something else. The plan result and the probe snapshots are compile-bound
-/// — they describe the world the last compile built — so they go too; the
+/// something else. The plan result — and the search bounds it ran under
+/// (SIM-085) — and the probe snapshots are compile-bound: they describe
+/// the world the last compile built, so they go too; the
 /// type/point/priority preferences are document-independent and survive.
 void resetDecisionView(AppState &state) {
   state.decisionTargetRoom = -1;
   state.decisionFollowAgent = -1;
   state.hasPlanResult = false;
   state.planResult = PlanResult{};
+  state.planBounds = PlanningBounds{};
   state.hasProbeGenerated = false;
   state.probeGenerated.clear();
   state.hasProbeSet = false;
@@ -292,10 +294,13 @@ void applyAndCompile(AppState &state) {
   // The same compile-bound discipline for the decision view: the plan
   // result and the probe snapshots describe the world this compile built
   // (their room ids, objective ids and scores are compile-bound), so they
-  // drop rather than silently remap. The type/point/priority preferences
-  // survive — they are the user's configuration, not the compile's output.
+  // drop rather than silently remap. The plan's search bounds ride the
+  // same discipline — they are the bounds this compile's agent planned
+  // under. The type/point/priority preferences survive — they are the
+  // user's configuration, not the compile's output.
   state.hasPlanResult = false;
   state.planResult = PlanResult{};
+  state.planBounds = PlanningBounds{};
   state.hasProbeGenerated = false;
   state.probeGenerated.clear();
   state.hasProbeSet = false;
@@ -2858,6 +2863,11 @@ void drawDecisionPanel(AppState &state) {
       bool ok = false;
       const ObjectiveTarget target = buildTarget(ok);
       if (ok) {
+        // The bounds the plan runs under (SIM-085): captured with the
+        // result, so the readout below is the applied bounds, not a later
+        // re-resolution. The session resolves them through one rule for
+        // the planner and this query, so the two can never disagree.
+        state.planBounds = state.session.planningBoundsFor(selIndex);
         state.planResult =
             state.session.planFor(selIndex, state.decisionObjectiveType,
                                   target);
@@ -2875,6 +2885,18 @@ void drawDecisionPanel(AppState &state) {
     if (state.hasPlanResult && hasSelection && placed && canAct) {
       ImGui::Separator();
       ImGui::Text("Plan: %s", planStatusName(state.planResult.status));
+      // The search reach the plan ran under (SIM-085): the agent's own,
+      // intelligence-scaled through the shipped rule. Only the statuses
+      // where a search ran show it — kInvalidContext's context was
+      // malformed before any search, so there is no reach to report. A
+      // depth-limit verdict below reads against these numbers — the
+      // mechanism, visible.
+      if (state.planResult.status == PlanStatus::kSuccess ||
+          state.planResult.status == PlanStatus::kNoPlan) {
+        ImGui::TextDisabled("search reach: maxSteps %zu · maxStates %zu",
+                            state.planBounds.maxSteps,
+                            state.planBounds.maxStates);
+      }
       switch (state.planResult.status) {
         case PlanStatus::kSuccess: {
           if (state.planResult.plan.has_value()) {
@@ -2925,6 +2947,14 @@ void drawDecisionPanel(AppState &state) {
           ImGui::TextDisabled("reason: %s",
                               noPlanReasonName(
                                   state.planResult.diagnostics.noPlan));
+          // The depth-limit verdict reads as search-reach exhaustion (SIM-
+          // 085): the caps above ended the search, not the goal being
+          // unsatisfiable — the mechanism, named.
+          if (state.planResult.diagnostics.noPlan ==
+              NoPlanReason::kDepthLimit) {
+            ImGui::TextDisabled(
+                "search reach exhausted: the caps above ended the search");
+          }
           const RoomId room = state.planResult.diagnostics.room;
           const EntityId entity = state.planResult.diagnostics.entity;
           if (room.valid()) {

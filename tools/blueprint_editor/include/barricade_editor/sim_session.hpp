@@ -882,10 +882,30 @@ class SimSession {
   /// function, so this writes nothing and fires nothing. An uncompiled
   /// session or an unspawned/invalid placement answers \c kInvalidContext
   /// with \c kUnknownAgent (the planner's fail-safe invalid-token outcome).
+  ///
+  /// The search bounds are the agent's own (SIM-085): \c
+  /// planningBoundsFor(placementIndex) resolves the intelligence-scaled
+  /// reach through the shipped public rule — the same bounds the plan
+  /// manager's context construction applies — so the probe shows the plan
+  /// the runtime planner would produce, and nothing more.
   PlanResult planFor(std::size_t placementIndex, ObjectiveType type,
                      const ObjectiveTarget &target,
-                     ObjectiveId objectiveId = {},
-                     PlanningBounds bounds = {});
+                     ObjectiveId objectiveId = {});
+
+  /// \brief The search bounds \c placementIndex's agent plans under
+  /// (SIM-085).
+  ///
+  /// The plan manager's own composition over the public API: the agent's
+  /// intelligence fraction through \c attributeFractionsOf (fail-closed
+  /// neutral on every miss), then \c planningBoundsFor (shrink-only,
+  /// constexpr — the default caps at or above neutral). Not a
+  /// re-derivation: the same two public calls, in the same order, as
+  /// \c plan_manager.cpp's context construction. The fail-safe answers —
+  /// no world, an unspawned/invalid placement, a registry-dead character —
+  /// are the default caps, which is exactly what the fail-closed neutral
+  /// resolution gives (neutral *is* the default branch), so the two
+  /// answers never diverge.
+  PlanningBounds planningBoundsFor(std::size_t placementIndex) const;
 
   /// \brief Run the personal-objective generator for
   /// \c placementIndex's agent (the selected agent's rules over its own

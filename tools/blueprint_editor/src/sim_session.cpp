@@ -1086,10 +1086,36 @@ const NavigationGraph &SimSession::nav() const noexcept {
   return nav_ != nullptr ? *nav_ : kEmpty;
 }
 
+PlanningBounds SimSession::planningBoundsFor(std::size_t placementIndex) const {
+  if (world_ == nullptr) {
+    return PlanningBounds{}; // Fail-closed: unresolvable means neutral, and
+                             // neutral *is* the default caps.
+  }
+  // liveCharacter: the SIM-077 read contract — a read never answers from a
+  // dead entity's ghosts. attributeFractionsOf answers the neutral set over
+  // every unresolvable token anyway, so the guard is explicit, not
+  // query-by-query luck (scoreCandidates' posture).
+  const CharacterId character =
+      liveCharacter(placements_, placementIndex, *world_);
+  if (!character.valid()) {
+    return PlanningBounds{};
+  }
+  // The plan manager's own composition (plan_manager.cpp), over the public
+  // API only — no barricade_core change: attributeFractionsOf (fail-closed
+  // neutral on a miss) then planningBoundsFor (shrink-only, constexpr).
+  // An agent at or above neutral answers the default caps bit-for-bit (the
+  // shrink-only rule's neutral branch); below neutral the reach shrinks
+  // linearly toward the floor of 1. The qualified call: the member shares
+  // the rule's name, so the class scope would otherwise find this very
+  // function first.
+  return barricade::planningBoundsFor(
+      attributeFractionsOf(*world_, character)
+          [static_cast<std::size_t>(AttributeKind::kIntelligence)]);
+}
+
 PlanResult SimSession::planFor(std::size_t placementIndex, ObjectiveType type,
                                const ObjectiveTarget &target,
-                               ObjectiveId objectiveId,
-                               PlanningBounds bounds) {
+                               ObjectiveId objectiveId) {
   if (world_ == nullptr) {
     return PlanResult{}; // kInvalidContext / kUnknownAgent: the fail-safe.
   }
@@ -1098,6 +1124,18 @@ PlanResult SimSession::planFor(std::size_t placementIndex, ObjectiveType type,
   if (!character.valid()) {
     return PlanResult{}; // The same answer the planner gives an invalid token.
   }
+  // SIM-085: the search reach the plan manager itself would give this
+  // agent — intelligence-scaled through the shipped public rule (the
+  // member above; the same two public calls plan_manager.cpp composes).
+  // The probe shows the plan the runtime planner would produce, bounds and
+  // all; an unbounded probe would show plans this agent could never run.
+  // Qualified — the house never writes this->, and this is the one place
+  // that earns it: the member shares the free rule's name, and an
+  // unqualified call would silently bind to it if the member were ever
+  // renamed (size_t converts to float, so it would compile and plan every
+  // agent at some other agent's reach). The qualification keeps that a
+  // compile error.
+  const PlanningBounds bounds = this->planningBoundsFor(placementIndex);
   const PlanningContext context{*world_, *nav_, character, type, target,
                                 objectiveId, bounds};
   return GOAPPlanner::plan(context);

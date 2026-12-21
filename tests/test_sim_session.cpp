@@ -824,6 +824,12 @@ struct DecisionFixture {
   }
 };
 
+/// \brief Bit equality of two search bounds (SIM-085's pins): integer
+/// members, so == is exact.
+bool boundsEqual(PlanningBounds a, PlanningBounds b) {
+  return a.maxSteps == b.maxSteps && a.maxStates == b.maxStates;
+}
+
 /// \brief A deterministic dump of a turn log's M3 entries (SIM-077): type
 /// tag, the raw token(s) involved, dimension, before, after — enough to pin
 /// walked-vs-stepped bit identity exactly for the
@@ -937,6 +943,130 @@ TEST_CASE("session: planFor plans moves with explicit door steps",
   REQUIRE(stay.plan.has_value());
   REQUIRE(stay.plan->steps.empty());
   REQUIRE(stay.plan->totalCost == Approx(0.0f));
+}
+
+TEST_CASE("session: the plan bounds are the agent's own", "[editor]") {
+  // SIM-085: the session resolves the agent's search reach through the
+  // shipped public rule — the plan manager's own composition (plan_manager
+  // composes attributeFractionsOf, fail-closed neutral, then
+  // planningBoundsFor, shrink-only), not a re-derivation. One authored mind
+  // below neutral, one above, the Observer fallback at neutral.
+  SimSession session;
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  traits.fill(kNeutralPersonalityTendency);
+  attributes[static_cast<std::size_t>(AttributeKind::kIntelligence)] = 0;
+  const std::optional<std::size_t> dim =
+      session.addCharacterDefinition("Dim", attributes, traits);
+  attributes[static_cast<std::size_t>(AttributeKind::kIntelligence)] = 25;
+  const std::optional<std::size_t> mid =
+      session.addCharacterDefinition("Mid", attributes, traits);
+  attributes[static_cast<std::size_t>(AttributeKind::kIntelligence)] = 100;
+  const std::optional<std::size_t> wise =
+      session.addCharacterDefinition("Wise", attributes, traits);
+  REQUIRE(dim.has_value());
+  REQUIRE(mid.has_value());
+  REQUIRE(wise.has_value());
+
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 14, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {2, 5}, "dim", *dim)));
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "mid", *mid)));
+  REQUIRE(ok(session.placeAgent(0, {8, 5}, "wise", *wise)));
+  REQUIRE(ok(session.placeAgent(0, {11, 5}, "observer"))); // Fallback.
+
+  // The bounds match planningBoundsFor at the authored intelligence — the
+  // ticket's examples: 25 → 16 steps, 0 → the floor of 1. The rule's own
+  // arithmetic is pinned core-side (the attribute-modifiers battery);
+  // these pins are the session's composition through it.
+  REQUIRE(boundsEqual(session.planningBoundsFor(0),
+                      planningBoundsFor(0.0f)));
+  REQUIRE(session.planningBoundsFor(0).maxSteps == 1); // The floor.
+  REQUIRE(session.planningBoundsFor(0).maxStates == kDefaultPlanningMaxStates);
+  REQUIRE(boundsEqual(session.planningBoundsFor(1),
+                      planningBoundsFor(25.0f / 100.0f)));
+  REQUIRE(session.planningBoundsFor(1).maxSteps == 16);
+  REQUIRE(session.planningBoundsFor(1).maxStates == kDefaultPlanningMaxStates);
+  // At or above neutral — and shrink-only means above-neutral never
+  // expands: the default caps bit-for-bit (Wise and the Observer alike).
+  REQUIRE(boundsEqual(session.planningBoundsFor(2), PlanningBounds{}));
+  REQUIRE(boundsEqual(session.planningBoundsFor(3), PlanningBounds{}));
+  REQUIRE(session.planningBoundsFor(2).maxSteps == kDefaultPlanningMaxSteps);
+  REQUIRE(session.planningBoundsFor(2).maxStates == kDefaultPlanningMaxStates);
+
+  // Fail-safe: every miss answers the default caps — exactly what the
+  // fail-closed neutral resolution gives, so the two answers never
+  // diverge. No world, an out-of-range index, an unspawned placement (the
+  // broken-room flag), a registry-dead character (the stale spawned flag —
+  // only an external producer can reach it).
+  SimSession bare;
+  REQUIRE(boundsEqual(bare.planningBoundsFor(0), PlanningBounds{}));
+  REQUIRE(boundsEqual(session.planningBoundsFor(99), PlanningBounds{}));
+  buffer.setRoomVertices(0, bowtie());
+  session.apply(buffer);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE(boundsEqual(session.planningBoundsFor(0), PlanningBounds{}));
+  buffer.setRoomVertices(0, square(0, 0, 14, 10));
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(ok(session.world()->entities().destroy(
+      session.placements()[0].character)));
+  REQUIRE(session.placements()[0].spawned); // Stale by design.
+  REQUIRE(boundsEqual(session.planningBoundsFor(0), PlanningBounds{}));
+}
+
+TEST_CASE("session: intelligence-scaled bounds degrade the plan decisively "
+          "below neutral",
+          "[editor]") {
+  // SIM-085's acceptance geometry — the shipped intelligence-no-plan
+  // scenario's mechanism at the session: the closed-door journey (the
+  // compile-reset default) the scenario's dim mind (intelligence 2 →
+  // fraction 0.02 → reach round(64 × 0.02) = 1) can never plan — two steps,
+  // open the closed door then move — while the default reach plans it. The
+  // verdict is decisive: kNoPlan/kDepthLimit, no hang (SIM-025's termination
+  // guarantee under a scaled bound).
+  SimSession session;
+  std::array<AttributeValue, kAttributeCount> attributes{};
+  attributes.fill(kNeutralAttributeValue);
+  std::array<PersonalityTendency, kPersonalityTraitCount> traits{};
+  traits.fill(kNeutralPersonalityTendency);
+  attributes[static_cast<std::size_t>(AttributeKind::kIntelligence)] = 2;
+  const std::optional<std::size_t> dim =
+      session.addCharacterDefinition("Dim", attributes, traits);
+  REQUIRE(dim.has_value());
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  buffer.addRoom("b", square(10, 0, 10, 10));
+  REQUIRE(buffer.addDoor(0, 1, 0.5f, 1.0f).ok);
+  session.apply(buffer);
+  REQUIRE(session.report().clean());
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "dim", *dim)));
+  REQUIRE(ok(session.placeAgent(0, {2, 5}, "neutral"))); // The Observer.
+
+  // The reach tells the story first: one step.
+  REQUIRE(session.planningBoundsFor(0).maxSteps == 1);
+
+  const RoomId b = session.report().roomIds[1];
+  // The dim mind: the journey is two steps, the bounded search never
+  // reaches the goal, and the verdict is the depth cap — not a hang and
+  // not an ambiguous "unsatisfiable".
+  PlanResult dimPlan =
+      session.planFor(0, ObjectiveType::kMoveToLocation, RoomTarget{b});
+  REQUIRE(dimPlan.status == PlanStatus::kNoPlan);
+  REQUIRE(dimPlan.diagnostics.noPlan == NoPlanReason::kDepthLimit);
+  REQUIRE_FALSE(dimPlan.plan.has_value());
+
+  // The neutral twin, same world, same geometry, same objective: the
+  // default reach plans the very journey — the open + move pair. The fix
+  // only bites where authored state exists (the M3 house rule).
+  PlanResult neutralPlan =
+      session.planFor(1, ObjectiveType::kMoveToLocation, RoomTarget{b});
+  REQUIRE(neutralPlan.status == PlanStatus::kSuccess);
+  REQUIRE(neutralPlan.plan.has_value());
+  REQUIRE(neutralPlan.plan->steps.size() == 2);
+  REQUIRE(boundsEqual(session.planningBoundsFor(1), PlanningBounds{}));
 }
 
 TEST_CASE("session: planRoutePreview traces the plan's move route",

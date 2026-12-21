@@ -547,9 +547,13 @@ until that walk reaches Objectives in turn.
   and the priority; one configuration shared by the Issue button, so the
   controls cannot diverge from what it acts on. **Plan** lives here too — it
   runs `GOAPPlanner` for *this* configured objective (a pure query, writes
-  nothing, fires nothing) — and the plan result reads out right beneath it:
-  per-step action kind → parameter → cost, total cost, the plan's knowledge
-  assumptions, or the structured failure reason. **Show plan in viewport**
+  nothing, fires nothing) under the agent's own search bounds (SIM-085,
+  below) — and the plan result reads out right beneath it: the applied
+  search reach ("search reach: maxSteps N · maxStates 4096"), per-step
+  action kind → parameter → cost, total cost, the plan's knowledge
+  assumptions, or the structured failure reason (a depth-limit verdict
+  reads as search-reach exhaustion — the mechanism, visible). **Show plan
+  in viewport**
   draws the plan's shape and route: a move step's goal room reads as its
   walls drawn thicker in the plan's magenta; an open/close door step reads
   as a marker over the door's position; and the move steps' route reads as
@@ -641,6 +645,30 @@ the public `relationshipAffinityPull` — never re-derived shell-side (the
 thin-shell rule), so the readout and the factor table can never diverge.
 Non-entity targets have no relationship to consult ("-"); an absent pair is
 neutral (pull 0).
+
+### Intelligence-scaled plan bounds (SIM-085)
+
+The **Plan** query runs under the agent's own search reach, not the default
+caps: `SimSession::planFor` resolves the placement's intelligence fraction
+through `attributeFractionsOf` (fail-closed neutral on a miss) and passes
+`planningBoundsFor(fraction)` — the shipped, shrink-only rule (SIM-036 D7),
+composed exactly as the plan manager's context construction composes it,
+over the public API only (no `barricade_core` change). Below neutral the
+plan-length cap shrinks linearly toward a floor of 1 (the state budget never
+changes); at or above neutral the default caps apply bit-for-bit — the
+Observer fallback and every agent at intelligence ≥ 50 plan exactly as
+before, so the fix only bites where authored state exists. The readout
+beneath the Plan button is the applied bounds, captured with the result at
+the Plan press (it is the bounds the search ran under, never a later
+re-resolution) and riding the result's compile-bound discipline; a
+`kNoPlan`/`kDepthLimit` verdict reads as search-reach exhaustion — the caps
+ended the search, not the goal being unsatisfiable. That is the mechanism of
+the shipped `intelligence-no-plan` scenario, visible rather than inferred.
+The session's `planningBoundsFor(placementIndex)` is the same resolution the
+planner used, exposed as a read; every fail-safe step (no world, an
+out-of-range index, an unspawned placement, a registry-dead character)
+answers the default caps, which is exactly what the fail-closed neutral
+resolution gives — the two answers never diverge.
 
 ### Turn view (phase-by-phase turn mechanics)
 
@@ -847,7 +875,11 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   condition strain on effort, the per-candidate affinity pull over entity
   targets only, neutral bit-identity and mirror order, the fail-safe
   steps, and the drift pin — the mirror's scores bit-identical to the
-  traced chain's own over a richly non-neutral world), and perception
+  traced chain's own over a richly non-neutral world), the agent's own plan
+  bounds (SIM-085 — the authored-intelligence bounds matching the shipped
+  rule at 25 → 16 and 0 → the floor of 1, neutral bit-identity, the
+  intelligence-no-plan degradation to `kDepthLimit` where the default caps
+  plan, and the fail-safe battery), and perception
   stepping against SIM-013's own geometry
   (same-room detection, the room and range gates, concave occlusion,
   determinism). Links `editor_lib` only — no imgui, no GL.

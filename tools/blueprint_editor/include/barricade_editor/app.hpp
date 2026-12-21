@@ -250,6 +250,12 @@ struct AppState {
   /// Apply & compile drops it (the path result's discipline).
   bool hasPlanResult = false;
   PlanResult planResult{};
+  /// The search bounds the last plan ran under (SIM-085): captured with
+  /// the result at the Plan press — the session resolves the agent's
+  /// intelligence-scaled reach through one rule for the planner and for
+  /// this readout, so the two can never disagree — and dropped wherever
+  /// the result drops (the same compile-bound discipline).
+  PlanningBounds planBounds{};
 
   /// Draw the planner result's shape in the viewport (goal-room walls,
   /// door markers). The checkbox owns the flag; the result's presence gates
