@@ -34,6 +34,12 @@ Knowledge is **not a class** — it is a component and free functions over
   generation and the decision loop read the turn's own observations.
   `updateKnowledge(world)` — the prune task, an ordinary `SimTask` beside
   `updatePerception`.
+- `recentHearings(world, observer, now[, window])` — the heard-disturbance
+  query (SIM-041): the observer's `kHearing`-reason observations within
+  the retention window, in delivery order, copied by value. The log
+  already tracked every delivery; this is the surface that makes the
+  hearing half of it consumable. See *Threat knowledge and disturbances*
+  below.
 
 ## The update path
 
@@ -123,6 +129,51 @@ exist; this is a registry-integrity measure (it also covers the common case
 of the token-recycling hazard), not perception — the log keeps the raw
 records.
 
+## Threat knowledge and disturbances (SIM-041)
+
+SIM-041 builds on this component, **not beside it** (SIM-014 §5.1's
+ruling): a threat's `KnowledgeBase` rides the same spawn attach and the
+same one handler, and the ticket's surface is read-side only. There is no
+`ThreatKnowledge` type and no parallel store — a threat's knowledge *is*
+its `KnowledgeBase`, so the non-omniscience boundary stays structural for
+both agent kinds.
+
+**Disturbances.** A *disturbance* is the domain term (CONTEXT.md) for what
+a hearing observation means to the hearer: "something was heard at point
+P, at time T". The log already records every `kHearing` delivery; the
+query that surfaces them is `recentHearings(world, observer, now[,
+window])` — every record whose `reason` is `kHearing` and whose age is at
+most the window, in delivery order, **copied by value** (the log is
+append-only, but `push_back` can reallocate, so pointers into it would
+dangle). Freshness is the complement of the staleness rule: an age exactly
+equal to the window is still recent; a future-dated record passes (the
+fail-safe direction — belief held longer, never dropped early). The
+production window rides `kKnowledgeStaleDuration` (SIM-041 D3 — a
+dedicated disturbance window is SIM-048's ruling if the acoustic model
+needs one); the explicit-window overload is the test seam. The query is
+kind-agnostic about the observer (an `EntityId`, the component-based
+shape of every knowledge query) and fail-safe: invalid, garbage, foreign,
+destroyed or component-less tokens answer the empty vector.
+
+**Losing track** is the shipped staleness lifecycle, with no new state:
+detection stops → the slot ages → `factIsStale` answers true past the
+window → `updateKnowledge` prunes it → `findKnownEntity` answers null. A
+threat "tracks" a character exactly while its belief slot is fresh;
+SIM-042's pursue-vs-search discriminator composes `findKnownEntity` +
+`factIsStale` (SIM-041 D4 — the first-consumer rule refuses a convenience
+query before its consumer).
+
+**Investigation is knowledge-layer** (SIM-041 D5, owner ruling): after a
+loss, the remembered position stays queryable within the window and the
+heard points stay queryable — the inputs `ObjectiveType::kInvestigate`'s
+`PointTarget` consumes. The *behaviour* (threats moving to search) is
+SIM-042/043; threats remain non-acting until then.
+
+**Uncertainty = staleness + absence** (SIM-041 D6, owner ruling): a
+belief is uncertain exactly when it is old or absent. Confidence stays
+`1.0f`, and there are no per-definition memory windows — memory depth
+and retention are uniform until a ticket rules otherwise.
+
 ## Determinism
 
 Handler execution follows publication order; the prune task and the
@@ -151,7 +202,18 @@ M1 knowledge is deliberately small:
   knowledge holders at that moment) — fine at M1 scale; a note on record
   for SIM-039's threat-scale entity churn.
 - Threats attach their own `KnowledgeBase` from SIM-039 (the component is
-  agent-level, `EntityId`-keyed — no schema change); #41 builds on it.
+  agent-level, `EntityId`-keyed — no schema change); SIM-041 builds on it,
+  read-side only (*Threat knowledge and disturbances* above).
+- Disturbances are hearing observations — there are no entity-less
+  disturbances yet (`Observation.observed` is an `EntityId`); sounds with
+  no detected source are SIM-048's acoustic model, and the record-shape
+  revisit is recorded there (SIM-041 §6).
+- No per-definition memory policy (SIM-041 D6, owner ruling): retention
+  and depth are uniform until a ticket rules otherwise.
+- The threat-AI consumer contract (SIM-041 D6): decision surfaces read
+  belief queries only — `findKnownEntity`, `factIsStale`,
+  `recentHearings`; authoritative locations (`findAgent`) are never
+  threat-AI input (SIM-042/043's landing zone).
 - The update ordering beside perception, movement and decisions — and the
   snapshot-fairness guarantees around it — is SIM-016's, not this ticket's
   (resolved: [turn-resolution.md](turn-resolution.md)).

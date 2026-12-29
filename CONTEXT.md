@@ -321,6 +321,15 @@ authoritative truth; every entry carries the time of the observation that
 produced it and can become stale.
 _Avoid_: memory, intel, awareness
 
+**Disturbance**:
+An agent's belief that something was heard at a place: a hearing
+observation within the agent's retention window (SIM-041). Disturbances are
+point beliefs, not entity facts — they answer "where did I hear something?",
+never "what is where" (that is knowledge). The wider sense of the term — a
+sound whose source was not detected — belongs to SIM-048's acoustic model
+and is not shipped.
+_Avoid_: clue, alarm
+
 ### Time
 
 **Turn**:

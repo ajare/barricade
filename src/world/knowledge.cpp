@@ -186,6 +186,48 @@ bool knowsRoom(const WorldState &world, EntityId observer, RoomId room) noexcept
 }
 
 // ---------------------------------------------------------------------------
+// Heard disturbances (SIM-041 D2: a read-side query over the log — the
+// log already tracks every delivery; this surfaces the hearing half)
+// ---------------------------------------------------------------------------
+
+std::vector<Observation> recentHearings(const WorldState &world,
+                                        EntityId observer,
+                                        SimTimePoint now) noexcept {
+  // The production window rides the default policy (SIM-041 D3): a
+  // disturbance's retention coincides with every entity fact's staleness
+  // window until a ruling (SIM-048's acoustic model) splits them.
+  return recentHearings(world, observer, now, kKnowledgeStaleDuration);
+}
+
+std::vector<Observation> recentHearings(const WorldState &world,
+                                        EntityId observer,
+                                        SimTimePoint now,
+                                        SimDuration window) noexcept {
+  std::vector<Observation> out;
+  const KnowledgeBase *kb = findKnowledge(world, observer);
+  if (kb == nullptr) {
+    return out; // Fail-safe: the findKnowledge posture, empty never null.
+  }
+  // Delivery order is the log's order (publication order — deterministic).
+  // Copies, never references: the log is append-only, but push_back can
+  // reallocate its storage, so pointers into it would dangle after the
+  // next delivery (SIM-041 D2's contract).
+  for (const Observation &obs : kb->observations) {
+    if (obs.reason != ObservationKind::kHearing) {
+      continue;
+    }
+    // Freshness is the complement of the staleness rule: stale is strictly
+    // past the window, so an equal age is still recent; a future-dated
+    // record (negative age) passes — the fail-safe direction staleness
+    // takes (belief held longer, never dropped early).
+    if ((now - obs.time) <= window) {
+      out.push_back(obs);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Staleness (pure functions of the record and now; never write)
 // ---------------------------------------------------------------------------
 

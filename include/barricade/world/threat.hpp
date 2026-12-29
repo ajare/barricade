@@ -58,7 +58,9 @@
 /// the \c Senses mapped from the authored \c ThreatSenses (SIM-040 D6 —
 /// fail-closed per sense; a threat that authors no senses gets the empty
 /// component, attached and detecting nothing) and the empty \c KnowledgeBase
-/// (SIM-014 — always present, never detached; SIM-041 fills it). The
+/// (SIM-014 — always present, never detached; filled from spawn by the
+/// shipped handlers, and SIM-041's read-side query — \c recentHearings —
+/// surfaces its heard disturbances). The
 /// character-family runtime components (\c PhysicalCondition, \c
 /// PsychologyState, \c RelationshipMap) are **not** attached: their modules'
 /// write paths are character-kind-guarded, and no M4 ticket requires them on
@@ -112,7 +114,8 @@ class WorldState; ///< Free functions below take it by reference only.
 /// - \c canAttack — SIM-044 (attack resolution and damage);
 /// - \c canHide — SIM-045 (concealment);
 /// - \c canRetreat — SIM-042/043 (retreat objectives and actions);
-/// - \c canSearch — SIM-041/043 (searching last-known locations);
+/// - \c canSearch — SIM-042/043 (searching last-known locations; SIM-041
+///   ships the knowledge inputs the search reads, not the flag's reader);
 /// - \c canGuard — SIM-042 (guard-location objectives).
 ///
 /// A system that reads a flag the definition does not set must degrade, not
@@ -123,7 +126,7 @@ struct ThreatCapabilities {
   bool canAttack = false;   ///< The threat may attack (SIM-044).
   bool canHide = false;     ///< The threat may conceal itself (SIM-045).
   bool canRetreat = false;  ///< The threat may retreat (SIM-042/043).
-  bool canSearch = false;   ///< The threat may search (SIM-041/043).
+  bool canSearch = false;   ///< The threat may search (SIM-042/043).
   bool canGuard = false;    ///< The threat may guard a location (SIM-042).
 };
 
@@ -233,8 +236,9 @@ struct ThreatState {
 /// \c ThreatState + the standalone \c AgentState (this module), the idle
 /// \c MovementState (SIM-012 R1), the \c Senses mapped from the authored
 /// \c ThreatSenses (SIM-040 D6 — fail-closed per sense; empty when
-/// nothing is authored) and the empty \c KnowledgeBase (SIM-014 — SIM-041
-/// fills it). The character-family components are deliberately absent
+/// nothing is authored) and the empty \c KnowledgeBase (SIM-014 — filled
+/// from spawn by the shipped handlers; SIM-041's content is read-side).
+/// The character-family components are deliberately absent
 /// (this file's "Component set at spawn"). \c out receives the threat's id
 /// (the token's upcast to \c ThreatId is explicit — the raw values are
 /// identical).

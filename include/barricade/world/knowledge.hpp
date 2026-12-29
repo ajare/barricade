@@ -84,6 +84,16 @@
 /// SIM-030 gives it graded semantics, \c knownRooms cumulative and never
 /// aged, observation log unbounded. See docs/systems/knowledge.md and
 /// docs/proposals/sim-014-character-knowledge.md.
+///
+/// \par SIM-041 (threat knowledge)
+/// The component, the handler and the staleness policy above are
+/// agent-level and kind-agnostic; SIM-041 builds on them, not beside them
+/// (SIM-014 §5.1's ruling): threats' \c KnowledgeBase rides the same
+/// spawn attach and the same one handler, and the ticket's new surface is
+/// read-side only — \c recentHearings, the heard-disturbance query over
+/// the log (no new storage, no new container, no per-definition memory
+/// policy; decisions D1–D6 of
+/// docs/proposals/sim-041-threat-knowledge.md).
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/time.hpp"
@@ -278,6 +288,49 @@ const KnownEntity *findKnownEntity(const WorldState &world, EntityId observer,
 /// not a belief about the room's current state. False for unknown or
 /// component-less observers.
 bool knowsRoom(const WorldState &world, EntityId observer, RoomId room) noexcept;
+
+/// \brief The observer's hearing observations within the window — the
+/// heard-disturbance surface (SIM-041 D2).
+///
+/// The append-only log already records every \c ObservationMade delivery;
+/// this is the query that surfaces the hearing half of it: every record
+/// whose \c reason is \c kHearing and whose age (\c now - \c obs.time) is
+/// at most \c window, in delivery order, copied by value (the log is
+/// append-only, but \c push_back can reallocate its storage — pointers
+/// into it would dangle after the next delivery; \c Observation is a
+/// small value type, so copies are the safe shape). The window defaults
+/// to \c kKnowledgeStaleDuration: a disturbance's retention rides the same
+/// default policy as every entity fact (SIM-041 D3 — a dedicated window
+/// is SIM-048's ruling if the acoustic model needs one).
+///
+/// Freshness is the complement of the staleness rule: stale is strictly
+/// \emph{past} the window, so an age exactly equal to the window is still
+/// recent; a future-dated record (negative age) is returned — the
+/// fail-safe direction staleness already takes, belief held longer, never
+/// dropped early. No content filtering (the R4 posture — records are
+/// data; the \c observed token is never validated here), and no kind
+/// check on the observer (the component-based shape of every knowledge
+/// query — threats are SIM-041's subject, not the query's boundary). The
+/// domain term for what these records are — a \emph{disturbance}
+/// (CONTEXT.md) — is the docs' vocabulary; the query is named for the
+/// records themselves (SIM-041 D2's naming ruling).
+///
+/// Fail-safe: invalid, stale, foreign or garbage tokens, a destroyed
+/// observer, or a component-less observer answer the empty vector (the \c
+/// findKnowledge posture — never throws, never UB).
+std::vector<Observation> recentHearings(const WorldState &world,
+                                        EntityId observer,
+                                        SimTimePoint now) noexcept;
+
+/// \brief The explicit-window variant: the test seam.
+///
+/// Same contract against a caller-supplied window instead of the default
+/// (the \c factIsStale pair's pattern — SIM-041 D3's seam for the day a
+/// ruling ages heard points differently from seen ones).
+std::vector<Observation> recentHearings(const WorldState &world,
+                                        EntityId observer,
+                                        SimTimePoint now,
+                                        SimDuration window) noexcept;
 
 // ---------------------------------------------------------------------------
 // Staleness (pure functions of the record and now; never write)

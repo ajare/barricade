@@ -53,7 +53,7 @@ Threat *types* are authored data, never entities, and they live in the
   - `capabilities` — `ThreatCapabilities`: five explicit `bool`s, all
     default-false, one per behaviour M4's tickets name — `canAttack`
     (SIM-044), `canHide` (SIM-045), `canRetreat` (SIM-042/043),
-    `canSearch` (SIM-041/043), `canGuard` (SIM-042). Default-false is the
+    `canSearch` (SIM-042/043), `canGuard` (SIM-042). Default-false is the
     fail-closed direction (a threat that can do nothing until authored);
     the flags are *permissions, never obligations* — a system reading an
     unset flag degrades, it does not fail.
@@ -129,7 +129,7 @@ always-present-never-detached discipline of the character spawn:
 | `AgentState` | ✅ | standalone location (the `findAgent` reserved shape) |
 | `MovementState` | ✅ | idle (SIM-012 R1); SIM-043 drives threat movement |
 | `Senses` | ✅ | mapped from the authored `ThreatSenses` at spawn (SIM-040 D6 — fail-closed per sense; empty when nothing is authored; always attached, never detached) |
-| `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041 — "give each threat a KnowledgeBase" — adds threat-specific content |
+| `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041's content is read-side — `recentHearings` surfaces the threat's heard disturbances from the log, with no new storage (SIM-041 D1/D2) |
 
 The character-family runtime components are **deliberately absent**:
 
@@ -189,7 +189,9 @@ validate-first battery are order-independent reads.
 - **Behaviour is not here.** Perception ships as the module's data +
   SIM-040's system-side wiring (authored `ThreatSenses` → runtime
   `Senses`, `kHearing`, the `ThreatDetected` emitter —
-  [perception.md](perception.md)); knowledge content (SIM-041), objective
+  [perception.md](perception.md)); knowledge content landed with SIM-041
+  on the knowledge layer — `recentHearings` and the staleness lifecycle,
+  no new threat-side storage ([knowledge.md](knowledge.md)); objective
   generation (SIM-042), planning and movement driving (SIM-043), attacks
   (SIM-044), hiding (SIM-045) are their own systems; this module ships the
   data they read, nothing more.

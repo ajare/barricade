@@ -111,9 +111,11 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
   }
   world.entities().enttRegistry().emplace<Senses>(entity, senses);
   // SIM-014: the empty KnowledgeBase is attached here and never detached
-  // (the Senses/MovementState precedent). SIM-041 gives it threat content —
-  // detected characters, last-known positions, heard disturbances — through
-  // the knowledge system's own handlers.
+  // (the Senses/MovementState precedent). SIM-041's threat content —
+  // detected characters, last-known positions, heard disturbances —
+  // arrives through the knowledge system's own component-based handlers,
+  // with no attach-side change; the ticket's new surface is read-side
+  // (recentHearings, knowledge.hpp — SIM-041 D1/D2).
   world.entities().enttRegistry().emplace<KnowledgeBase>(entity);
   // The character-family runtime components (PhysicalCondition,
   // PsychologyState, RelationshipMap) are deliberately absent: their
