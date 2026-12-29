@@ -351,6 +351,12 @@ struct AppState {
     ViewportCamera camera{};             ///< The play pane's camera (SIM-099).
     int selectedAgent = -1;              ///< Play-local agent pick (SIM-099).
 
+    /// SIM-100: scroll the matching card into view — raised by the map
+    /// pane's selection click, consumed by the card column when it reaches
+    /// that card (the one-shot request pattern, as \c openPlayRequest).
+    /// Reset with the run (a restart's fresh selection scrolls nothing).
+    bool cardScrollPending = false;
+
     /// SIM-099 map-pane input: the play pane's own right-press → pan state
     /// machine and clean-click anchor — the Viewport's interactions, its own
     /// state. The two panes never share a camera or a gesture.

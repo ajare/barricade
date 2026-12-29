@@ -914,6 +914,16 @@ void loadScenarioFile(AppState &state, const std::string &path) {
 /// evaluator's verdicts with it.
 const char *scenarioOutcomeName(scenario::Outcome outcome);
 
+/// \brief Forward declarations — the objective name tables the play cards
+/// (SIM-100) render with (defined with the Decision-view name tables below;
+/// the play section precedes them, as the verdicts' naming above does).
+const char *objectiveTypeName(ObjectiveType type);
+const char *objectiveStatusName(ObjectiveStatus status);
+std::string objectiveTargetText(
+    const std::map<RoomId, std::string> &nameByRoom,
+    const std::map<EntityId, std::string> &labelById,
+    const ObjectiveTarget &target);
+
 /// \brief The play window's title (and popup id): "Play Scenario - <name>".
 ///
 /// ASCII hyphen: rendered strings stay ASCII here (the default font carries
@@ -931,11 +941,13 @@ std::string playPopupTitle(const AppState &state) {
   return "Play Scenario - " + name;
 }
 
-/// \brief Drop the run-scoped play state (selection, verdicts) — the part
-/// that belongs to the run, not to the window's view. The camera stays: it
-/// is view state (SIM-099's pane), and a restart replays into the same view.
+/// \brief Drop the run-scoped play state (selection, the scroll request,
+/// verdicts) — the part that belongs to the run, not to the window's view.
+/// The camera stays: it is view state (SIM-099's pane), and a restart
+/// replays into the same view.
 void resetPlayRunState(AppState &state) {
   state.play.selectedAgent = -1;
+  state.play.cardScrollPending = false;
   state.play.hasVerdicts = false;
   state.play.verdicts.clear();
   state.play.verdictsAtTurn = -1;
@@ -1165,6 +1177,11 @@ void drawPlayMapPane(AppState &state) {
       if (agentAt(mouse, agent)) {
         state.play.selectedAgent =
             state.play.selectedAgent == agent ? -1 : agent;
+        if (state.play.selectedAgent >= 0) {
+          // SIM-100: the card column scrolls the matching card into view
+          // (the one-shot request; the column consumes it this frame).
+          state.play.cardScrollPending = true;
+        }
       }
     }
   }
@@ -1209,6 +1226,268 @@ void drawPlayMapPane(AppState &state) {
   params.selectedAgent = state.play.selectedAgent;
   drawMapGeometry(dl, cam, origin, size, params);
   drawMapAgents(dl, cam, origin, size, params);
+
+  ImGui::EndChild();
+}
+
+// --- Play agent cards (SIM-100) ------------------------------------------------
+// The play window's card column: one read-only card per placement. Every
+// readout comes from the session's read helpers (the shell renders, never
+// re-derives): the live position through the very read the map's dots draw
+// from, the M3 state through SIM-077's readouts, the objectives through the
+// manager's own holdings query. The column is read-only — the issuing verb
+// lands in SIM-101; nothing here writes to the session or the world.
+
+/// \brief The play window's agent-card column (SIM-100).
+///
+/// A scrolling child region (its own child window; \c size is the modal's
+/// column split) that places itself beside the watch column (SameLine —
+/// after the function's fail-closed guard, so the guard never leaves a
+/// dangling SameLine), one card per placement: the header (the label, the "needs
+/// objective" badge — the manager's own query: the set is null or nothing
+/// in it is eligible, a one-line predicate), then the six read-only groups
+/// — identity, condition, attributes, personality, psychology, objectives.
+/// The holdings are queried per frame and never cached (the manager's
+/// pointer-stability contract: the pointer is valid only until that agent's
+/// holdings change). Flagged (unspawned) placements keep their card,
+/// visibly explained (keep-and-flag — the same fact the map's red dot
+/// carries). The map pane's selection (SIM-099) highlights the matching
+/// card (a band, the style's own header colour) and scrolls it into view
+/// (\c cardScrollPending, consumed here — the one-shot pattern).
+///
+/// Fail-closed on a null session, as the map pane's guard (SIM-099).
+void drawPlayCards(AppState &state, const ImVec2 &size) {
+  // Fail-closed: the modal gates the call, but the column never trusts the
+  // call order alone — a mid-frame Close must not strand it on a dead
+  // session (the house discipline, as the map pane's guard).
+  if (state.play.session == nullptr) {
+    return;
+  }
+  SimSession &session = *state.play.session;
+  const auto &placements = session.placements();
+
+  // The target-name maps, per frame (the Decision panel's shape): compiled
+  // room names — the play session's own report — and placed-agent labels
+  // (the follow targets). The shared target-text mapping reads them, so a
+  // target renders one way in every surface.
+  std::map<RoomId, std::string> nameByRoom;
+  for (const auto &entry : session.report().blueprint.rooms()) {
+    nameByRoom.emplace(entry.first, entry.second.name());
+  }
+  std::map<EntityId, std::string> labelById;
+  for (const AgentPlacement &p : placements) {
+    if (p.spawned && p.character.valid()) {
+      labelById[static_cast<EntityId>(p.character)] =
+          p.label.empty() ? std::string("<agent>") : p.label;
+    }
+  }
+
+  // Self-placement: the column sits on the watch column's line (the
+  // caller's SameLine lives here, after the guard above — a guard firing
+  // must never leave the caller's SameLine dangling, which would lay the
+  // button row out beside the watch column instead of below it).
+  ImGui::SameLine();
+  ImGui::BeginChild("##playCards", size, ImGuiChildFlags_Borders);
+
+  if (placements.empty()) {
+    ImGui::TextDisabled("(no agents)");
+    ImGui::EndChild();
+    return;
+  }
+
+  // One holding's row: type · target · slot · status · priority (the
+  // ticket's field order). The target through the shared mapping.
+  auto drawHolding = [&](const ObjectiveEntry &entry) {
+    ImGui::TextWrapped(
+        "    %s · %s · %s · %s · priority %.2f",
+        objectiveTypeName(entry.instance.definition.type),
+        objectiveTargetText(nameByRoom, labelById, entry.instance.target)
+            .c_str(),
+        entry.slot == ObjectiveSlot::kPrimary ? "[primary]" : "[secondary]",
+        objectiveStatusName(entry.instance.status),
+        static_cast<double>(entry.priority));
+  };
+
+  for (std::size_t i = 0; i < placements.size(); ++i) {
+    const AgentPlacement &pl = placements[i];
+    const bool selected = state.play.selectedAgent == static_cast<int>(i);
+    if (i > 0) {
+      ImGui::Separator();
+    }
+
+    // --- Header: the label, the selection band, the badge ---------------------
+    if (selected) {
+      // The selection band: a row behind the label in the style's own
+      // header colour (read from the source, never re-typed) — the card's
+      // selected-row cue. Non-interactive: the card is read-only, and the
+      // selection comes from the map pane (SIM-099).
+      const ImVec2 top = ImGui::GetCursorScreenPos();
+      const ImVec2 avail = ImGui::GetContentRegionAvail();
+      ImGui::GetWindowDrawList()->AddRectFilled(
+          ImVec2(top.x - 4.0f, top.y - 2.0f),
+          ImVec2(top.x + avail.x + 4.0f, top.y + ImGui::GetFrameHeight()),
+          ImGui::GetColorU32(ImGuiCol_Header), 3.0f);
+    }
+    ImGui::Text("%s", pl.label.empty() ? "<agent>" : pl.label.c_str());
+    // The badge — the manager's own query, a one-line predicate (the
+    // ticket's wording): the set is null (holds nothing — or not placed:
+    // the wrapper answers null for an invalid token) or nothing in it is
+    // eligible. Queried per frame, never cached.
+    const ObjectiveSet *set = session.holdings(i);
+    const bool needsObjective = set == nullptr || set->eligibleCount() == 0;
+    if (needsObjective) {
+      ImGui::SameLine();
+      // Amber: attention (the player's turn to supply the objective) — not
+      // error; the error red stays the error red, and the map's fear tint
+      // owns the amber-to-alarm story.
+      ImGui::TextColored(ImVec4(0.98f, 0.75f, 0.30f, 1.0f),
+                         "needs objective");
+    }
+    // The map pane's selection scrolls this card into view: the request is
+    // consumed here (the one-shot pattern); the band already highlights the
+    // card, and the scroll fires only when it is out of sight.
+    if (state.play.cardScrollPending && selected) {
+      state.play.cardScrollPending = false;
+      if (!ImGui::IsItemVisible()) {
+        ImGui::SetScrollHereY(0.5f);
+      }
+    }
+
+    if (!pl.spawned || !pl.character.valid()) {
+      // Keep-and-flag: the card explains the placement's absence — the
+      // same fact the map's red dot carries, never a silently missing card
+      // (the State panel's wording: there is no live state to read).
+      ImGui::TextDisabled("(not placed - no live state to read)");
+      if (!pl.error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+        ImGui::TextWrapped("    %s", pl.error.c_str());
+        ImGui::PopStyleColor();
+      }
+      continue;
+    }
+
+    // --- Identity: the live room and position ----------------------------------
+    // The room through the world's own character state (the read the map
+    // resolves through); the position through the very helper the map's
+    // dots draw from (agentLivePosition) — the two can never drift apart.
+    const char *roomName = "<room>"; // Fail-closed: the id answers nothing.
+    if (const WorldState *world = session.world()) {
+      if (const CharacterState *cs = findCharacter(*world, pl.character)) {
+        const auto it = nameByRoom.find(cs->agent.room);
+        if (it != nameByRoom.end()) {
+          roomName = it->second.c_str();
+        }
+      }
+    }
+    const Vec2 live = agentLivePosition(session, pl);
+    char posBuf[64];
+    std::snprintf(posBuf, sizeof(posBuf), "(%.1f, %.1f)",
+                  static_cast<double>(live.x), static_cast<double>(live.y));
+    ImGui::TextDisabled("%-11s", "Identity");
+    ImGui::SameLine();
+    ImGui::Text("%s   %s", roomName, posBuf);
+
+    // --- Condition: health and fatigue (SIM-077's readout) ---------------------
+    // The action gates stay out: they are the decision layer's business
+    // (the Decision panel owns them), as are the attributes' modifiers.
+    ImGui::TextDisabled("%-11s", "Condition");
+    ImGui::SameLine();
+    if (const auto cond = session.agentCondition(i)) {
+      ImGui::Text("health %d / %d · fatigue %d / %d",
+                  static_cast<int>(cond->health),
+                  static_cast<int>(kMaxConditionValue),
+                  static_cast<int>(cond->fatigue),
+                  static_cast<int>(kMaxConditionValue));
+    } else {
+      ImGui::TextDisabled("(no live condition - fail-safe read)");
+    }
+
+    // --- Attributes + personality: the authored base values ---------------------
+    // One readout, two groups (the read is the same call): the 7 authored
+    // attributes and the 4 personality traits, no modifiers — modifiers are
+    // the decision layer's business (the ticket's rule). An Observer agent
+    // answers the Observer definition's neutral properties (the readout's
+    // documented fallback).
+    const auto authored = session.agentAuthoredProperties(i);
+    ImGui::TextDisabled("%-11s", "Attributes");
+    ImGui::SameLine();
+    if (authored.has_value()) {
+      std::string attrs;
+      for (std::size_t a = 0; a < kAttributeCount; ++a) {
+        if (a > 0) {
+          attrs += " · ";
+        }
+        attrs += kAttributeLabel[a];
+        attrs += " ";
+        attrs += std::to_string(static_cast<int>(authored->attributes[a]));
+      }
+      ImGui::TextWrapped("%s", attrs.c_str());
+    } else {
+      ImGui::TextDisabled("(no authored properties - fail-safe read)");
+    }
+    ImGui::TextDisabled("%-11s", "Personality");
+    ImGui::SameLine();
+    if (authored.has_value()) {
+      std::string traits;
+      for (std::size_t t = 0; t < kPersonalityTraitCount; ++t) {
+        if (t > 0) {
+          traits += " · ";
+        }
+        traits += kTraitLabel[t];
+        traits += " ";
+        traits += std::to_string(static_cast<int>(authored->personality[t]));
+      }
+      ImGui::TextWrapped("%s", traits.c_str());
+    } else {
+      ImGui::TextDisabled("(no authored properties - fail-safe read)");
+    }
+
+    // --- Psychology: the live fear state (SIM-077's readout) -------------------
+    ImGui::TextDisabled("%-11s", "Psychology");
+    ImGui::SameLine();
+    if (const auto psych = session.agentPsychology(i)) {
+      // The value and its fraction: the readout carries both (the State
+      // panel's honesty — the shell shows what the helper answers, it does
+      // not recompute it).
+      ImGui::Text("fear %d / %d · %.2f", static_cast<int>(psych->fear),
+                  static_cast<int>(kMaxPsychologyValue),
+                  static_cast<double>(psych->fearFraction));
+    } else {
+      ImGui::TextDisabled("(no live psychology - fail-safe read)");
+    }
+
+    // --- Objectives: one row per holding ---------------------------------------
+    // The manager's live query, per frame (the holdings-panel precedent):
+    // holdings change with every decision, and the pointer is only valid
+    // until then (sim_session.hpp's billing — never cache across
+    // mutations). The card is read-only: the rows render, nothing issues
+    // (the issuing verb lands in SIM-101).
+    ImGui::TextDisabled("%-11s", "Objectives");
+    if (set == nullptr) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("(holds nothing)");
+    }
+    if (set != nullptr) {
+      if (set->primary.has_value()) {
+        drawHolding(*set->primary);
+      }
+      for (const std::optional<ObjectiveEntry> &secondary :
+           set->secondaries) {
+        if (secondary.has_value()) {
+          drawHolding(*secondary);
+        }
+      }
+    }
+    if (!pl.objectiveError.empty()) {
+      // Keep-and-flag, the objective mirror (SIM-089): an authored
+      // objective that failed to insert stays flagged here, never dropped
+      // silently — the card explains the holding's absence.
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+      ImGui::TextWrapped("    objective flagged: %s",
+                         pl.objectiveError.c_str());
+      ImGui::PopStyleColor();
+    }
+  }
 
   ImGui::EndChild();
 }
@@ -2353,20 +2632,20 @@ void drawModals(AppState &state) {
   if (state.play.session != nullptr) {
     const std::string title = playPopupTitle(state);
     // Resizable (the ticket): a fixed initial size — wide enough for the
-    // counter and button rows at the limit ("turn N / N · limit reached"),
-    // tall enough for the map pane (SIM-099) plus a verdicts preview —
-    // the user's resize honoured from then on (FirstUseEver, never
-    // re-pinned over it).
-    ImGui::SetNextWindowSize(ImVec2(640.0f, 560.0f),
-                             ImGuiCond_FirstUseEver);
+    // two columns (the watch column's map pane, SIM-100's card column) and
+    // the counter and button rows at the limit ("turn N / N · limit
+    // reached"), tall enough for the map pane (SIM-099) plus a verdicts
+    // preview — the user's resize honoured from then on (FirstUseEver,
+    // never re-pinned over it).
+    ImGui::SetNextWindowSize(ImVec2(840.0f, 560.0f), ImGuiCond_FirstUseEver);
     if (ImGui::BeginPopupModal(title.c_str(), nullptr, 0)) {
       // The header row: the turn counter (the session's own count against
       // the held document's limit). The session is dereferenced fresh at
-      // every use here and in the map pane below — both come BEFORE the
-      // run controls: Close (below) drops the session, and nothing past
-      // the button row may touch it (SIM-098's discipline — the pane
-      // renders before the buttons so a Close click never strands it on a
-      // dead session).
+      // every use here and in the columns below — everything that reads it
+      // renders BEFORE the run controls: Close (last) drops the session,
+      // and nothing past the button row may touch it (SIM-098's discipline;
+      // the map pane and the card column each carry their own fail-closed
+      // guard on top — SIM-099/100).
       const scenario::ScenarioDocument *doc =
           state.play.session->scenario();
       const int limit = doc != nullptr ? doc->turnLimit : 0;
@@ -2376,11 +2655,74 @@ void drawModals(AppState &state) {
       ImGui::Text("turn %d / %d%s", turn, limit,
                   atLimit ? "   ·   limit reached" : "");
 
-      // The map pane (SIM-099): the world through the shared helper — the
-      // play pane's own camera, selection and gestures.
-      drawPlayMapPane(state);
+      // --- The two columns (SIM-100) ------------------------------------------
+      // The watch column (the map pane, SIM-099, plus the verdicts) and the
+      // card column (SIM-100), side by side; the run controls span the
+      // width below (watch the world and read the cards above, act below).
+      const ImVec2 avail = ImGui::GetContentRegionAvail();
+      const float spacing = ImGui::GetStyle().ItemSpacing.x;
+      const float cardsW = std::clamp(avail.x * 0.38f, 180.0f, 360.0f);
+      const float leftW = avail.x - cardsW - spacing;
+      // The controls row's reservation: one button row plus the spacing
+      // above it. A window shrunk past either column dimension collapses
+      // the columns (the degenerate case: counter + controls only) rather
+      // than overlapping or clipping them — a zero-size child falls back
+      // to filling the window, and a negative width would overflow it.
+      const float controlsH =
+          ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
+      const float colsH = avail.y - controlsH;
+      if (colsH > 0.0f && leftW > 0.0f) {
+        ImGui::BeginChild("##playWatch", ImVec2(leftW, colsH));
+        // The map pane (SIM-099): the world through the shared helper — the
+        // play pane's own camera, selection and gestures.
+        drawPlayMapPane(state);
 
-      // The run controls: below the map (watch the world, act below it).
+        if (!atLimit && !state.play.hasVerdicts) {
+          ImGui::TextDisabled(
+              "one press = one canonical turn; the verdicts arrive at the "
+              "turn limit");
+        }
+
+        // --- Verdicts (at the turn limit) -------------------------------------
+        // The evaluator's verdicts, rendered from the cache — the contract
+        // strings verbatim (the detail is pinned by tests), the Scenario
+        // panel's rendering pattern. A cache-only read: safe on either side
+        // of the controls, and the column keeps the whole watch surface in
+        // one scroll region.
+        if (state.play.hasVerdicts) {
+          ImGui::Separator();
+          if (state.play.verdicts.empty()) {
+            ImGui::TextDisabled(
+                "(no assertions)"); // Defense-in-depth: the loader refuses
+                                    // empty assertion lists.
+          } else {
+            ImGui::TextDisabled("verdicts   ·   evaluated at turn %d",
+                                state.play.verdictsAtTurn);
+            for (const scenario::AssertionResult &verdict :
+                 state.play.verdicts) {
+              const ImVec4 color = verdict.passed
+                                       ? ImVec4(0.5f, 0.9f, 0.5f, 1.0f)
+                                       : ImVec4(1.0f, 0.4f, 0.35f, 1.0f);
+              ImGui::PushStyleColor(ImGuiCol_Text, color);
+              ImGui::TextWrapped("%s / %s   ·   expect %s   ·   %s   ·   %s",
+                                 verdict.instance.c_str(),
+                                 verdict.objective.c_str(),
+                                 scenarioOutcomeName(verdict.expect),
+                                 verdict.passed ? "PASS" : "FAIL",
+                                 verdict.detail.c_str());
+              ImGui::PopStyleColor();
+            }
+          }
+        }
+        ImGui::EndChild();
+        // The card column (SIM-100): one read-only card per placement.
+        // drawPlayCards places itself on this line (SameLine, after its
+        // own guard — so the guard can never leave a dangling SameLine).
+        drawPlayCards(state, ImVec2(cardsW, colsH));
+      }
+
+      // The run controls: below the columns (watch the world and read the
+      // cards above, act below).
       if (atLimit) {
         ImGui::BeginDisabled();
       }
@@ -2408,42 +2750,6 @@ void drawModals(AppState &state) {
       if (ImGui::Button("Close", ImVec2(110, 0))) {
         closePlayScenario(state);
         ImGui::CloseCurrentPopup();
-      }
-
-      if (!atLimit && !state.play.hasVerdicts) {
-        ImGui::TextDisabled(
-            "one press = one canonical turn; the verdicts arrive at the "
-            "turn limit");
-      }
-
-      // --- Verdicts (at the turn limit) -------------------------------------
-      // The evaluator's verdicts, rendered from the cache — the contract
-      // strings verbatim (the detail is pinned by tests), the Scenario
-      // panel's rendering pattern.
-      if (state.play.hasVerdicts) {
-        ImGui::Separator();
-        if (state.play.verdicts.empty()) {
-          ImGui::TextDisabled("(no assertions)"); // Defense-in-depth: the
-                                                  // loader refuses empty
-                                                  // assertion lists.
-        } else {
-          ImGui::TextDisabled("verdicts   ·   evaluated at turn %d",
-                              state.play.verdictsAtTurn);
-          for (const scenario::AssertionResult &verdict :
-               state.play.verdicts) {
-            const ImVec4 color = verdict.passed
-                                     ? ImVec4(0.5f, 0.9f, 0.5f, 1.0f)
-                                     : ImVec4(1.0f, 0.4f, 0.35f, 1.0f);
-            ImGui::PushStyleColor(ImGuiCol_Text, color);
-            ImGui::TextWrapped("%s / %s   ·   expect %s   ·   %s   ·   %s",
-                               verdict.instance.c_str(),
-                               verdict.objective.c_str(),
-                               scenarioOutcomeName(verdict.expect),
-                               verdict.passed ? "PASS" : "FAIL",
-                               verdict.detail.c_str());
-            ImGui::PopStyleColor();
-          }
-        }
       }
       ImGui::EndPopup();
     } else {
@@ -2872,6 +3178,46 @@ std::string objectiveIdText(ObjectiveId id) {
 /// shape as \c objectiveIdText, for the outcome records' action field.
 std::string actionIdText(ActionId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
+}
+
+/// \brief The objective target, as text — the single target→string mapping
+/// for the editor (the Decision panel's holdings rows, probe readouts and
+/// plan assumptions; the play cards' holdings rows, SIM-100). The maps name
+/// the targets: compiled room names and placed-agent labels, both built by
+/// the caller per frame (the panels own their label maps). Fail-closed to
+/// "<target>" for a variant shape the type table doesn't cover.
+std::string objectiveTargetText(
+    const std::map<RoomId, std::string> &nameByRoom,
+    const std::map<EntityId, std::string> &labelById,
+    const ObjectiveTarget &target) {
+  if (const RoomTarget *t = std::get_if<RoomTarget>(&target)) {
+    const auto it = nameByRoom.find(t->room);
+    return it != nameByRoom.end() ? it->second : std::string("<room>");
+  }
+  if (const EntityTarget *t = std::get_if<EntityTarget>(&target)) {
+    const auto it = labelById.find(t->entity);
+    return std::string("follows ") +
+           (it != labelById.end() ? it->second : std::string("<agent>"));
+  }
+  if (std::get_if<StayTarget>(&target) != nullptr) {
+    return "stay put";
+  }
+  if (const PointTarget *t = std::get_if<PointTarget>(&target)) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "(%.1f, %.1f)",
+                  static_cast<double>(t->point.x),
+                  static_cast<double>(t->point.y));
+    return buf;
+  }
+  if (const AreaTarget *t = std::get_if<AreaTarget>(&target)) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "(%.1f, %.1f) r=%.1f",
+                  static_cast<double>(t->center.x),
+                  static_cast<double>(t->center.y),
+                  static_cast<double>(t->radius));
+    return buf;
+  }
+  return "<target>"; // Fail-closed.
 }
 
 /// \brief Display name for a scenario assertion's expected \c Outcome —
@@ -4687,34 +5033,12 @@ void drawDecisionPanel(AppState &state) {
     return {}; // Fail-closed: an unknown type builds nothing.
   };
 
-  // The target, as text (holdings rows, probe readouts, plan assumptions).
-  auto targetText = [&roomNameOf, &agentLabelOf](
-                        const ObjectiveTarget &target) -> std::string {
-    if (const RoomTarget *t = std::get_if<RoomTarget>(&target)) {
-      return roomNameOf(t->room);
-    }
-    if (const EntityTarget *t = std::get_if<EntityTarget>(&target)) {
-      return std::string("follows ") + agentLabelOf(t->entity);
-    }
-    if (std::get_if<StayTarget>(&target) != nullptr) {
-      return "stay put";
-    }
-    if (const PointTarget *t = std::get_if<PointTarget>(&target)) {
-      char buf[64];
-      std::snprintf(buf, sizeof(buf), "(%.1f, %.1f)",
-                    static_cast<double>(t->point.x),
-                    static_cast<double>(t->point.y));
-      return buf;
-    }
-    if (const AreaTarget *t = std::get_if<AreaTarget>(&target)) {
-      char buf[96];
-      std::snprintf(buf, sizeof(buf), "(%.1f, %.1f) r=%.1f",
-                    static_cast<double>(t->center.x),
-                    static_cast<double>(t->center.y),
-                    static_cast<double>(t->radius));
-      return buf;
-    }
-    return "<target>"; // Fail-closed.
+  // The target, as text (holdings rows, probe readouts, plan assumptions) —
+  // the shared mapping (objectiveTargetText): the play cards read it too,
+  // so a target renders one way in every surface (SIM-100). roomNameOf /
+  // agentLabelOf stay for the probe and plan readouts below.
+  auto targetText = [&nameByRoom, &labelById](const ObjectiveTarget &target) {
+    return objectiveTargetText(nameByRoom, labelById, target);
   };
 
   const bool hasSelection =

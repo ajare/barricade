@@ -1056,15 +1056,19 @@ name) reach play only once they are saved and the window is reopened; there
 is no shell-side way to re-reflect a held document into a fresh session.
 
 **The window.** The header row carries the turn counter (`turnCount()`
-against the held document's `turnLimit`); below the map pane (SIM-099) sit
-the run controls: **Next turn** (a single verbatim `stepTurn()`; disabled at
-the limit), **Restart** (re-initialises the run — the session rebuilds its
-world from the same specs and the same buffer at the same seed, so the
-replay is deterministic; the session object itself stays — SIM-089's
-fresh-run model — and the replay does not depend on the scenario file; the
-camera stays, the run-scoped state resets) and **Close**. The pane and the
-counter render before the controls: Close drops the session, and nothing
-past the button row touches it. At the turn limit
+against the held document's `turnLimit`); below it sit two columns (SIM-100):
+the **watch column** — the map pane (SIM-099), the pacing hint, and the
+verdicts — and the **card column** (SIM-100's agent cards). The run controls
+span the width below the columns: **Next turn** (a single verbatim
+`stepTurn()`; disabled at the limit), **Restart** (re-initialises the run —
+the session rebuilds its world from the same specs and the same buffer at
+the same seed, so the replay is deterministic; the session object itself
+stays — SIM-089's fresh-run model — and the replay does not depend on the
+scenario file; the camera stays, the run-scoped state resets) and **Close**.
+The counter, both columns and the verdicts render before the controls:
+Close drops the session, and nothing past the button row touches it (each
+column also carries its own fail-closed null-session guard, so the
+invariant does not rest on the ordering alone). At the turn limit
 every assertion's verdict is rendered from one `evaluateScenario()` call —
 the shell renders the evaluator's verdicts, never re-derives them; a restart
 drops the cache (the fresh run earns its verdicts by running, SIM-090's
@@ -1099,6 +1103,48 @@ selection is play-local (`PlayState::selectedAgent` — SIM-100's cards
 consume it) and never touches the authoring selection. The pane mutates
 nothing: no right-click surgery, no placement — the world is watched, not
 edited.
+
+### Play agent cards (SIM-100)
+
+The card column: a scrolling child of the modal, **one read-only card per
+placement**. Every readout comes from the session's read helpers — the
+shell renders, never re-derives:
+
+- **Header** — the label, plus the **"needs objective" badge** when the
+  agent holds no eligible objective: the manager's own query
+  (`holdings()` null or `eligibleCount() == 0`), a one-line predicate.
+  Amber — attention (the player's turn to supply the objective), not error.
+- **Identity** — the live room name (the world's character state, the read
+  the map resolves through) and the live position (through
+  `agentLivePosition` — the very read the map's dots draw from; the card
+  and the dot can never disagree about where the agent is).
+- **Condition** — health and fatigue (`agentCondition`). The action gates
+  stay out: they are the decision layer's business.
+- **Attributes / Personality** — the 7 authored base values and the 4
+  personality traits (`agentAuthoredProperties`). **No modifiers** —
+  modifiers are the decision layer's business (the Decision panel owns
+  them).
+- **Psychology** — the live fear state (`agentPsychology`), value and
+  fraction as the readout carries them.
+- **Objectives** — one row per holding: type · target · slot · status ·
+  priority, the target through the editor's single target→text mapping
+  (the Decision panel's rows read the same one). The holdings are queried
+  **per frame, never cached** (the manager's pointer-stability contract:
+  the pointer is valid only until that agent's holdings change). An
+  authored objective that failed to insert stays flagged on the card
+  (keep-and-flag, the objective mirror — SIM-089).
+
+Flagged (unspawned) placements keep their card, visibly explained — the
+same keep-and-flag fact the map's red dot carries, with the placement's
+error on the card. The column is read-only: nothing issues, replaces or
+removes (the issuing verb lands in SIM-101).
+
+**The selection link.** The map pane's pick (SIM-099) highlights the
+matching card — a band in the style's own header colour behind the label —
+and scrolls it into view (a one-shot request the column consumes when it
+reaches the card; the scroll fires only when the card is out of sight).
+The band is a cue, not a control: the card never writes the selection;
+only the map pane does.
 
 ## Usage
 
