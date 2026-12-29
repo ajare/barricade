@@ -114,6 +114,13 @@ change mid-simulation, and no API exposes it for mutation.
 - **SIM-039 (threats)** adds `ThreatDefinition` to the catalog variant,
   `ThreatState` beside `CharacterState`, and `spawnThreat` beside
   `spawnCharacter` — sharing the id domain, catalog and `AgentState`.
+  **Discharged**: SIM-039 shipped all three — `ThreatDefinition` in the
+  catalog variant (the promised one-line change), `ThreatState` as the kind
+  marker with a **standalone** `AgentState` beside it (the shape `findAgent`
+  reserved for future agent kinds, not a composed one), and `spawnThreat`
+  with the M4 spawn component set. See
+  [threats.md](threats.md) and the
+  [SIM-039 proposal](../proposals/sim-039-threat-definitions.md).
 - **SIM-030 (attributes)** must fill `CharacterProperties` with validated
   content, and a `tryCreate`-style validation factory on the definition
   becomes worth considering then (the name-plus-empty-struct present has

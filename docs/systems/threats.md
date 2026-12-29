@@ -1,0 +1,207 @@
+# Threats
+
+SIM-039 (M4 — Threat AI) introduces the first agent kind beside characters:
+the authored threat *type* and its runtime state — where threats are, what
+kind they are, and the controlled operations that move them (see
+[CONTEXT.md](../../CONTEXT.md) for the Agent term: "an entity that acts in
+the built environment: a character or a threat"). Threats are agents
+**without duplication**: they ride the infrastructure SIM-010 built for
+characters ([characters.md](characters.md)) — the same catalog, the same id
+domain, the same location component, the same resolver signatures. The
+design proposal is
+[sim-039-threat-definitions.md](../proposals/sim-039-threat-definitions.md).
+
+## The idea
+
+A **threat** is an entity (SIM-002 scope rule: characters, threats and
+world objects are entt entities). Its runtime state is inert data — the
+kind pair is two components (the spawn carries three more: the M1
+infrastructure set, tabulated below):
+
+- **`AgentState`** — the shared location state of every agent: the room it
+  occupies (`RoomId`) and its world-space position (`Vec2`). For threats
+  this component is **standalone** — attached directly to the entity — the
+  shape `findAgent`'s contract reserved for future agent kinds ("for future
+  agent kinds that carry a standalone `AgentState` component, that component
+  directly"). Characters compose it inside `CharacterState`; threats carry
+  it beside `ThreatState`. Kind-agnostic systems read every agent's
+  location through `findAgent` with no kind check.
+- **`ThreatState`** — the threat-specific part: the reference to the
+  immutable definition (`AgentDefinitionId`). The component's *presence* is
+  the kind marker (`try_get<ThreatState>` answers "is a threat") — the
+  codebase's replacement for type hierarchies.
+
+Identity is **not** a field: the entity token minted by `EntityRegistry` is
+the identity. There is deliberately **no threat class hierarchy** — the
+ticket's "avoid one hard-coded subclass per monster archetype": variety is
+authored data, and the systems that read it (SIM-040…045) branch on the
+data, never on a type.
+
+## Definitions: the AgentCatalog
+
+Threat *types* are authored data, never entities, and they live in the
+**same catalog** as character types:
+
+- **`ThreatDefinition`** — immutable value: a diagnostic `name` (describes
+  the type, not the instance; duplicates allowed) and `ThreatProperties`:
+  - `attributes` — the SIM-030 `AttributeSet`, reused verbatim
+    ([attributes.md](attributes.md)): validate-once, neutral-until-authored.
+    This is what lets `findAttributeSet`/`attributeFractionsOf` resolve
+    both agent kinds through one signature — fear, modifiers and every
+    other attribute consumer treat threats and characters alike with no
+    threat-specific branch.
+  - `capabilities` — `ThreatCapabilities`: five explicit `bool`s, all
+    default-false, one per behaviour M4's tickets name — `canAttack`
+    (SIM-044), `canHide` (SIM-045), `canRetreat` (SIM-042/043),
+    `canSearch` (SIM-041/043), `canGuard` (SIM-042). Default-false is the
+    fail-closed direction (a threat that can do nothing until authored);
+    the flags are *permissions, never obligations* — a system reading an
+    unset flag degrades, it does not fail.
+  - `senses` — `ThreatSenses`: vision/hearing booleans + ranges. **Inert
+    until SIM-040**: `ObservationKind` has exactly one member today
+    (`kSameRoom`), and the ranges' interpretation, geometry validation and
+    the detection-vs-selection split are SIM-040's (the ticket lists senses
+    among SIM-039's definition *content*; the wiring is SIM-040's).
+  - *Behaviour configuration* has no member yet — the one-member-per-ticket
+    doctrine (the `CharacterProperties` precedent: the struct gains exactly
+    one member per content type, when its ticket lands) defers it to SIM-042,
+    where the preference shape is known. A recorded deviation from the
+    ticket's content list (proposal D4).
+- **`AgentCatalog`** — shared with characters
+  ([characters.md](characters.md)): `add<Def>` issues an
+  `AgentDefinitionId` from 1 across **both** definition types (one id
+  space, sequential issuance); `get<Def>` answers `nullptr` on unknown id
+  **or type mismatch**. The variant gained `ThreatDefinition` with the
+  one-line change SIM-010 promised — and the type safety pays for itself:
+  `spawnThreat` on a character definition id (and vice versa) is a rejected
+  `get`, structural, not coded.
+
+There is no validation factory on `ThreatDefinition` (the
+`CharacterDefinition` doctrine): its only fallible content — the attribute
+set — is validate-once itself; capabilities and senses are plain data with
+fail-closed defaults.
+
+## The definition/runtime split
+
+Identical to characters: `ThreatDefinition` is immutable authored data that
+lives only in the catalog; runtime state stores an `AgentDefinitionId`
+**by value** — never definition data, never a pointer into the catalog. Two
+threats spawned from the same definition share one catalog entry; mutating
+runtime state can never touch the definition, and the invariant is
+structural. Definitions outlive instances: destroying a threat removes its
+components, the catalog entry is untouched.
+
+## Controlled operations
+
+Free functions taking `WorldState&` (SIM-003 access contract), mirroring
+the character set operation-for-operation:
+
+- **`spawnThreat(world, definition, room, position, out)`** — validate-first
+  (the definition must exist **as a `ThreatDefinition`**; the room must be
+  registered; the position must lie **strictly inside** the room ring — the
+  same `pointInPolygon` invariant, applied as a module-private rule per the
+  movement.cpp precedent). A failed validation changes nothing: no entity
+  minted, no `EntityCreated` event, no slot leaked. On success the spawn
+  component set attaches through the `enttRegistry()` seam.
+- **`findThreat(world, id)`** — the `ThreatState`, or `nullptr` for invalid,
+  stale, foreign or garbage tokens and for live entities without a
+  `ThreatState` (never throws, never UB — the `findCharacter` safety
+  posture). The threat's **location** is not here: `findAgent` resolves it.
+- **`setThreatLocation(world, id, room, position)`** — the `setLocation`
+  analogue: the only mutation path for a threat's `AgentState`; validates
+  exactly as `spawnThreat` (definition irrelevant), swaps room and position
+  **atomically**, preserves the strict-interior invariant. The kind guard
+  runs both ways: a token whose entity lacks a `ThreatState` is rejected —
+  including a raw `ThreatId` value pointing at a character entity (a
+  character moves through `setLocation`).
+
+## The spawn component set
+
+A threat spawns with the agent infrastructure M4 consumes, following the
+always-present-never-detached discipline of the character spawn:
+
+| Component | At spawn | Purpose |
+|---|---|---|
+| `ThreatState` | ✅ | kind marker + definition reference |
+| `AgentState` | ✅ | standalone location (the `findAgent` reserved shape) |
+| `MovementState` | ✅ | idle (SIM-012 R1); SIM-043 drives threat movement |
+| `Senses` | ✅ | `{kSameRoom}` — the M1 capability set (SIM-013 R3); SIM-040 wires the authored `ThreatSenses` through |
+| `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041 — "give each threat a KnowledgeBase" — adds threat-specific content |
+
+The character-family runtime components are **deliberately absent**:
+
+- **`PhysicalCondition`** — the module's write path is character-kind-guarded
+  and no M4 ticket requires a damageable threat. The fail-closed resolver
+  answers null (exactly what
+  [physical-condition.md](physical-condition.md)'s overload anticipated —
+  "SIM-039's threats are the first entity kind that could lack" the
+  component). **Named revisit: SIM-044** — if threats become damageable,
+  that ticket extends the guard and attaches condition then.
+- **`PsychologyState`** — fear is character-side (SIM-033); threat retreat
+  is behaviour (SIM-042), not emotion.
+- **`RelationshipMap`** — `applyRelationshipDelta`'s holder guard is
+  `CharacterState`-only; unreachable for threats without a module change no
+  M4 ticket asks for.
+
+**Perceptually live from spawn.** The shipped M1 perception and knowledge
+systems are component-based, not kind-based: `updatePerception` collects
+every `Senses` holder, and the `ObservationMade` handler writes every
+`KnowledgeBase` holder. A threat in a running simulation is therefore a
+same-room observer from day one — observations flow into its
+`KnowledgeBase` through the existing pipeline (the `Observation` record
+shape was built with threats in mind: its observer/observed are `EntityId`s
+that "survive threats and world objects without change"). Every *acting*
+system (decision loop, movement, psychology) stays character-guarded until
+SIM-043+. SIM-040's threat perception (authored senses, ranges, detection)
+is still ahead — this is the M1 capability set doing what it always did.
+
+## Resolvers: one signature, both kinds
+
+The SIM-010 resolver contracts promised "SIM-039's threats resolve through
+the same signature — no signature change", and SIM-039 delivered exactly
+that:
+
+| Resolver | Threat resolution | Change |
+|---|---|---|
+| `findAgent` | the standalone `AgentState` | **none** — the reserved arm was already live |
+| `findAttributeSet` / `attributeFractionsOf` | `ThreatState` → catalog → `properties.attributes` | the promised state arm |
+| `findSenses` | the component | none (component-based) |
+| `findPersonalityDefinition` | `nullptr` — threats carry no personality | none — the correct answer, not a gap |
+| `findPhysicalCondition` / psychology / relationship | `nullptr` — fail-closed | none |
+
+## Determinism
+
+The catalog is shared and ordered: one id space, ascending issuance, ordered
+iteration (no hash order, no pointer values). Spawning is a pure function of
+(catalog, blueprint, arguments): the same operation sequence on two worlds
+produces the same tokens, components and events. The kind guards and the
+validate-first battery are order-independent reads.
+
+## Boundaries
+
+- **Behaviour is not here.** Perception (SIM-040 — threat-specific senses
+  and detection; the M1 same-room pipeline already observes threats, above),
+  knowledge content (SIM-041), objective generation (SIM-042), planning and
+  movement driving (SIM-043), attacks (SIM-044), hiding (SIM-045) are their
+  own systems; this module ships the data they read, nothing more.
+- **No scenario/blueprint authoring yet.** SIM-038's D3 ("No threats slot")
+  reserved nothing for threats in the scenario format — they enter as new
+  executable constructs, and the fail-closed loader covers the interim.
+  Authoring arrives with SIM-046's encounter (or a format-extension ticket).
+- **No movement-system generalisation.** `setLocation` stays
+  character-guarded; how SIM-043's threat movement reaches
+  `setThreatLocation` (generalise vs threat arm) is SIM-043's decision.
+- **State types are inert data.** No method runs the simulation; spawning,
+  location mutation and queries are free functions taking `WorldState&`.
+
+## References
+
+- Proposal: [sim-039-threat-definitions.md](../proposals/sim-039-threat-definitions.md)
+  (decisions D1–D10, the change map, the follow-up index).
+- Shared infrastructure: [characters.md](characters.md),
+  [attributes.md](attributes.md), [entity-system.md](entity-system.md),
+  [movement.md](movement.md), [perception.md](perception.md),
+  [knowledge.md](knowledge.md).
+- Code: `include/barricade/world/threat.hpp` (the contracts),
+  `src/world/threat.cpp`, `src/world/character.cpp` (the resolver arms),
+  `tests/test_threats.cpp`.

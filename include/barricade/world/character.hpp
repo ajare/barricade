@@ -23,12 +23,13 @@
 ///
 /// \par Agent-level plumbing, character-level type
 /// The catalog and id domain are agent-level (\c AgentCatalog, \c
-/// AgentDefinitionId) so SIM-039 adds \c ThreatDefinition to the same
-/// store without renaming ids, components or tests ("add threats without
-/// duplicating the agent architecture"). There is deliberately **no
-/// AgentDefinition base type**: the shared layer is the id domain, the
-/// catalog and the \c AgentState component — composition over inheritance,
-/// matching the plan's architectural principles.
+/// AgentDefinitionId) — and SIM-039 exercised exactly that: \c
+/// ThreatDefinition (threat.hpp) lives in the same catalog store, through
+/// the same id domain, without renaming ids, components or tests ("add
+/// threats without duplicating the agent architecture"). There is
+/// deliberately **no AgentDefinition base type**: the shared layer is the id
+/// domain, the catalog and the \c AgentState component — composition over
+/// inheritance, matching the plan's architectural principles.
 ///
 /// \par Identity
 /// Identity is the entity token minted by \c EntityRegistry (SIM-002);
@@ -61,6 +62,7 @@
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/attribute.hpp"
 #include "barricade/world/personality.hpp"
+#include "barricade/world/threat.hpp"
 
 #include <array>
 #include <cstddef>
@@ -144,9 +146,11 @@ struct CharacterDefinition {
 ///
 /// Storage is a \c std::variant over the concrete definition types, so the
 /// sum stays type-safe: \c get<Def> returns \c nullptr on unknown id **or
-/// type mismatch** rather than misinterpreting fields. SIM-010 ships one
-/// alternative (\c CharacterDefinition); SIM-039 adds \c
-/// ThreatDefinition with a one-line change.
+/// type mismatch** rather than misinterpreting fields. SIM-010 shipped one
+/// alternative (\c CharacterDefinition); SIM-039 added \c ThreatDefinition
+/// with the promised one-line change — and the type safety paid for it:
+/// \c spawnThreat on a character definition id (and \c spawnCharacter on a
+/// threat definition id) is a rejected \c get, not a misread.
 class AgentCatalog {
 public:
   /// \brief Construct an empty catalog: no definitions.
@@ -159,8 +163,8 @@ public:
   /// sentinel.
   ///
   /// \tparam Def a definition type stored in the catalog's variant
-  ///   (currently only \c CharacterDefinition; a type outside the variant
-  ///   does not compile — the type safety is structural).
+  ///   (\c CharacterDefinition, \c ThreatDefinition; a type outside the
+  ///   variant does not compile — the type safety is structural).
   /// \param out receives the issued id on success.
   /// \return \c Status::kOk and a valid \c out, or \c Status::kFailure with
   ///   no state change if the id space is exhausted (practically
@@ -200,7 +204,9 @@ public:
 private:
   /// Definitions keyed by issued id. Ordered map: deterministic iteration
   /// in id order.
-  std::map<AgentDefinitionId, std::variant<CharacterDefinition>> defs_;
+  std::map<AgentDefinitionId,
+           std::variant<CharacterDefinition, ThreatDefinition>>
+      defs_;
 
   /// Next id to issue. Starts at 1 (0 is never issued, keeping ids
   /// unambiguous in diagnostics) and stops short of the invalid sentinel.
@@ -304,27 +310,31 @@ const CharacterState *findCharacter(const WorldState &world,
 ///
 /// Cross-kind read for systems that treat characters and threats alike
 /// (SIM-013 perception): resolves a character's composed \c AgentState
-/// and, for future agent kinds that carry a standalone \c AgentState
-/// component, that component directly. Null under the same fail-safe
-/// semantics as \c findCharacter. A \c CharacterId converts to \c
-/// EntityId implicitly (SIM-001 upcast).
+/// and, for agent kinds that carry a standalone \c AgentState component,
+/// that component directly — SIM-039's threats are exactly that kind
+/// (threat.hpp "Location model"): \c findAgent resolves a threat's location
+/// with no change and no kind check at the call site. Null under the same
+/// fail-safe semantics as \c findCharacter. A \c CharacterId (or \c
+/// ThreatId) converts to \c EntityId implicitly (SIM-001 upcast).
 const AgentState *findAgent(const WorldState &world, EntityId id) noexcept;
 
 /// \brief The attributes of the agent's definition, or \c nullptr.
 ///
 /// The single resolution path for attribute access (SIM-030's
-/// centralised access): token validity → live entity → \c CharacterState →
-/// catalog definition → \c properties.attributes. Null at any step —
-/// invalid, stale, foreign or garbage tokens, dead entities, and live
-/// entities without a \c CharacterState — the \c findCharacter/\c findAgent
+/// centralised access): token validity → live entity → the agent's state
+/// component (\c CharacterState, or SIM-039's \c ThreatState) → catalog
+/// definition → \c properties.attributes. Null at any step — invalid,
+/// stale, foreign or garbage tokens, dead entities, and live entities
+/// without either agent state component — the \c findCharacter/\c findAgent
 /// safety posture (never throws, never UB). Consumers (SIM-033's fear,
 /// SIM-036's modifiers) go through here instead of re-deriving the
 /// component → catalog → definition chain at every call site.
 ///
 /// The parameter is \c EntityId per the \c findAgent precedent: a \c
-/// CharacterId converts implicitly (SIM-001 upcast), and SIM-039's threats
-/// resolve through the same signature once \c ThreatState exists — no
-/// signature change. Only \c CharacterState resolves for now.
+/// CharacterId (or \c ThreatId) converts implicitly (SIM-001 upcast), and
+/// SIM-039 extended the state arm to resolve \c ThreatState — no signature
+/// change, exactly as promised. Both agent kinds resolve; everything else
+/// answers null.
 const AttributeSet *findAttributeSet(const WorldState &world,
                                      EntityId id) noexcept;
 
@@ -337,7 +347,7 @@ const AttributeSet *findAttributeSet(const WorldState &world,
 ///
 /// **Fail-closed to the neutral set.** Where the set cannot be resolved
 /// (invalid, stale, foreign or garbage tokens, dead entities, live
-/// entities without a \c CharacterState — \c findAttributeSet's whole
+/// entities without an agent state component — \c findAttributeSet's whole
 /// fail-safe battery) the answer is all \c kNeutralAttributeValue
 /// fractions (0.5f): unresolvable means *average*, never extreme —
 /// \c AttributeSet::neutral()'s doctrine, and exact under every centred
@@ -347,9 +357,9 @@ const AttributeSet *findAttributeSet(const WorldState &world,
 /// fear"); that resolver predates this doctrine and stays as shipped.
 ///
 /// The parameter is \c EntityId per the \c findAgent precedent: a \c
-/// CharacterId converts implicitly, and SIM-039's threats resolve through
-/// the same signature once their state arm extends \c findAttributeSet —
-/// no signature change.
+/// CharacterId (or \c ThreatId) converts implicitly, and SIM-039's threats
+/// resolve through the same signature via \c findAttributeSet's extended
+/// state arm — no signature change.
 std::array<float, kAttributeCount> attributeFractionsOf(const WorldState &world,
                                                         EntityId id) noexcept;
 
@@ -366,10 +376,12 @@ std::array<float, kAttributeCount> attributeFractionsOf(const WorldState &world,
 /// component → catalog → definition chain at every call site.
 ///
 /// The parameter is \c EntityId per the \c findAgent/\c findAttributeSet
-/// precedent: a \c CharacterId converts implicitly (SIM-001 upcast), and
-/// future agent kinds resolve through the same signature once their state
-/// components exist — no signature change. Only \c CharacterState resolves
-/// for now.
+/// precedent: a \c CharacterId (or \c ThreatId) converts implicitly (SIM-001
+/// upcast), and future agent kinds resolve through the same signature once
+/// their state components exist — no signature change. Only \c
+/// CharacterState resolves (threats carry no personality — ThreatProperties
+/// has no such member — and answer null through the fail-safe path, which
+/// is the correct answer, not a gap).
 const PersonalityDefinition *findPersonalityDefinition(const WorldState &world,
                                                        EntityId id) noexcept;
 

@@ -171,8 +171,10 @@ const AgentState *findAgent(const WorldState &world, EntityId id) noexcept {
     return nullptr;
   }
   const auto &registry = world.entities().enttRegistry();
-  // Characters compose the shared state inside CharacterState; future
-  // agent kinds that attach a standalone AgentState are found directly.
+  // Characters compose the shared state inside CharacterState; agent kinds
+  // that attach a standalone AgentState are found directly — SIM-039's
+  // threats are exactly that kind (threat.hpp "Location model"), so this
+  // resolves them with no change.
   if (const CharacterState *character =
           registry.try_get<CharacterState>(entity)) {
     return &character->agent;
@@ -192,20 +194,35 @@ const AttributeSet *findAttributeSet(const WorldState &world,
   if (!EntityRegistry::tokenToEntt(id, entity)) {
     return nullptr;
   }
-  const CharacterState *state =
-      world.entities().enttRegistry().try_get<CharacterState>(entity);
-  if (state == nullptr) {
-    return nullptr;
+  const auto &registry = world.entities().enttRegistry();
+  // The state arm (SIM-039's promised extension): characters compose the
+  // definition reference inside CharacterState; threats carry a standalone
+  // ThreatState beside their AgentState. Both resolve through the same
+  // signature; everything else answers null. No path attaches both states
+  // (the two spawns are the only attach sites, and destroy removes the
+  // whole entity), so the arm order is a convention, not a resolution
+  // rule.
+  if (const CharacterState *state =
+          registry.try_get<CharacterState>(entity)) {
+    // The catalog is append-only and spawn validated the definition, so a
+    // live character's definition always resolves; the null check keeps the
+    // fail-safe posture should that ever stop holding.
+    const CharacterDefinition *definition =
+        world.catalog().get<CharacterDefinition>(state->definition);
+    if (definition == nullptr) {
+      return nullptr;
+    }
+    return &definition->properties.attributes;
   }
-  // The catalog is append-only and spawn validated the definition, so a
-  // live character's definition always resolves; the null check keeps the
-  // fail-safe posture should that ever stop holding.
-  const CharacterDefinition *definition =
-      world.catalog().get<CharacterDefinition>(state->definition);
-  if (definition == nullptr) {
-    return nullptr;
+  if (const ThreatState *state = registry.try_get<ThreatState>(entity)) {
+    const ThreatDefinition *definition =
+        world.catalog().get<ThreatDefinition>(state->definition);
+    if (definition == nullptr) {
+      return nullptr;
+    }
+    return &definition->properties.attributes;
   }
-  return &definition->properties.attributes;
+  return nullptr;
 }
 
 std::array<float, kAttributeCount> attributeFractionsOf(const WorldState &world,

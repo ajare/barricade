@@ -1,0 +1,268 @@
+#pragma once
+
+/// \file
+/// \brief Threat definitions and runtime state (SIM-039).
+///
+/// \par What this is
+/// The first agent kind beside characters: the authored \c ThreatDefinition
+/// and its properties (attributes, capabilities, senses — the content M4's
+/// tickets consume), the runtime \c ThreatState, and the controlled
+/// operations that spawn threats, move them and query their state. Threats
+/// are agents **without duplication**: they reuse the agent-level
+/// infrastructure SIM-010 built for characters — the \c AgentCatalog
+/// definition store (threat definitions live in the same variant as character
+/// definitions), the \c AgentDefinitionId domain, the shared \c AgentState
+/// location component (\c findAgent resolves threats through its standalone
+/// arm) and the \c EntityId-based resolver signatures (\c findAttributeSet,
+/// \c attributeFractionsOf) — whose contracts promised exactly this
+/// extension ("SIM-039's threats resolve through the same signature once
+/// ThreatState exists — no signature change").
+///
+/// \par The definition / runtime split
+/// Identical to characters (character.hpp): \c ThreatDefinition is immutable
+/// authored data that lives only in the \c AgentCatalog; runtime state stores
+/// an \c AgentDefinitionId **by value** — never definition data, never a
+/// pointer into the catalog. Two threats spawned from the same definition
+/// share one catalog entry; mutating runtime state can never touch the
+/// definition, and the invariant is structural. Definitions outlive
+/// instances: destroying a threat removes its components, the catalog entry
+/// is untouched.
+///
+/// \par No subclassing — variety is data
+/// The ticket's "avoid one hard-coded subclass per monster archetype": there
+/// is no threat type hierarchy, no virtual dispatch and no per-archetype
+/// code. Threat variety is authored \c ThreatDefinition data — attributes
+/// (the SIM-030 \c AttributeSet, reused as-is), explicit capabilities
+/// (\c ThreatCapabilities), sensory configuration (\c ThreatSenses) — and
+/// the systems that read it (SIM-040 perception, SIM-042 objective
+/// generation, SIM-043/044/045 actions) branch on the data, never on a type.
+/// \c ThreatProperties follows the \c CharacterProperties doctrine: it gains
+/// exactly one member per content type, when its ticket lands (behaviour
+/// configuration arrives with SIM-042; the struct is the extension point).
+///
+/// \par Location model
+/// A threat's location is a **standalone \c AgentState component**, not
+/// composed inside \c ThreatState — the shape \c findAgent's contract
+/// reserved for future agent kinds ("for future agent kinds that carry a
+/// standalone \c AgentState component, that component directly",
+/// character.hpp). Every kind-agnostic system reads threat location through
+/// \c findAgent with no kind check; the strict-interior invariant and its
+/// validation are character.hpp's, applied identically by \c spawnThreat and
+/// \c setThreatLocation (the rule is a private validation rule of each
+/// module — the movement.cpp precedent).
+///
+/// \par Component set at spawn
+/// A threat spawns with the agent infrastructure M4 consumes: \c ThreatState
+/// (kind + definition reference), the standalone \c AgentState (location),
+/// the idle \c MovementState (SIM-012 R1 — always present, never detached),
+/// the same-room \c Senses (SIM-013 R3 — the M1 capability set; SIM-040
+/// wires the authored \c ThreatSenses through) and the empty \c KnowledgeBase
+/// (SIM-014 — always present, never detached; SIM-041 fills it). The
+/// character-family runtime components (\c PhysicalCondition, \c
+/// PsychologyState, \c RelationshipMap) are **not** attached: their modules'
+/// write paths are character-kind-guarded, and no M4 ticket requires them on
+/// a threat — the fail-closed resolvers (physical_condition.hpp, psychology,
+/// relationship) already answer null for agents without the component
+/// ("SIM-039's threats are the first entity kind that could lack it"). A
+/// threat that becomes damageable (a SIM-044 decision) extends its guard and
+/// attaches condition then.
+///
+/// \par Behaviour
+/// State types are inert data. Spawning, location mutation and queries are
+/// free functions taking \c WorldState& (SIM-003 access contract); no method
+/// runs the simulation. Perception, knowledge, objectives and actions belong
+/// to their own tickets' systems (SIM-040…045), not here. One consequence
+/// of the spawn component set is already live, though: the shipped M1
+/// perception and knowledge systems are component-based, not kind-based —
+/// a threat in a running simulation is a same-room observer from day one
+/// (\c ObservationMade flows, its \c KnowledgeBase fills and prunes through
+/// the existing pipeline; the \c Observation record shape was built with
+/// threats in mind — its observer/observed are \c EntityId's "that survive
+/// threats and world objects without change"). Every *acting* system
+/// (decision loop, movement, psychology) stays character-guarded until
+/// SIM-043+. SIM-040's threat perception (authored senses, ranges,
+/// detection) is still ahead — this is the M1 capability set doing what it
+/// always did.
+
+#include "barricade/core/ids.hpp"
+#include "barricade/core/status.hpp"
+#include "barricade/core/vec2.hpp"
+#include "barricade/world/attribute.hpp"
+
+#include <string>
+
+namespace barricade {
+
+class WorldState; ///< Free functions below take it by reference only.
+
+// ---------------------------------------------------------------------------
+// Definitions (authored, immutable)
+// ---------------------------------------------------------------------------
+
+/// \brief Threat capabilities: what this threat **type** can do.
+///
+/// Explicit data, the ticket's "threat-specific capabilities are
+/// represented explicitly" — every flag defaults false (a threat that can
+/// do nothing until authored; the fail-closed direction for a capability a
+/// system has not yet earned). The fields are the behaviours M4's tickets
+/// name, one per consuming ticket:
+///
+/// - \c canAttack — SIM-044 (attack resolution and damage);
+/// - \c canHide — SIM-045 (concealment);
+/// - \c canRetreat — SIM-042/043 (retreat objectives and actions);
+/// - \c canSearch — SIM-041/043 (searching last-known locations);
+/// - \c canGuard — SIM-042 (guard-location objectives).
+///
+/// A system that reads a flag the definition does not set must degrade, not
+/// fail (the capabilities are permissions, never obligations). The struct
+/// gains a member when a ticket adds a capability — the same one-member-per-
+/// ticket doctrine as \c ThreatProperties.
+struct ThreatCapabilities {
+  bool canAttack = false;   ///< The threat may attack (SIM-044).
+  bool canHide = false;     ///< The threat may conceal itself (SIM-045).
+  bool canRetreat = false;  ///< The threat may retreat (SIM-042/043).
+  bool canSearch = false;   ///< The threat may search (SIM-041/043).
+  bool canGuard = false;    ///< The threat may guard a location (SIM-042).
+};
+
+/// \brief Threat senses: the authored sensory configuration.
+///
+/// SIM-040's content ("vision, hearing hooks, detection range and target
+/// recognition... allow threat definitions to configure sensory
+/// capabilities"), shipped here as inert data because the ticket lists
+/// senses among SIM-039's definition content. **Nothing reads it yet**: the
+/// runtime \c Senses component carries the M1 same-room capability set until
+/// SIM-040 adds the observation kinds and wires these values through (the
+/// ranges' interpretation, validation against world geometry and the
+/// hearing/vision distinction are SIM-040's). Zero/false means "no such
+/// sense" — the fail-closed direction.
+struct ThreatSenses {
+  bool vision = false;        ///< The threat sees (SIM-040).
+  float visionRange = 0.0f;   ///< Vision range in metres (SIM-040).
+  bool hearing = false;       ///< The threat hears (SIM-040).
+  float hearingRange = 0.0f;  ///< Hearing range in metres (SIM-040).
+};
+
+/// \brief Threat properties: the authored content of a threat definition.
+///
+/// The threat analogue of \c CharacterProperties (character.hpp), and the
+/// same extension point: the struct gains exactly one member per content
+/// type, when its ticket lands. Attributes are the SIM-030 \c AttributeSet,
+/// reused as-is (validate-once, neutral until authored) — \c findAttributeSet
+/// and \c attributeFractionsOf resolve threat attributes through the same
+/// signatures as character attributes, which is what lets fear, modifiers
+/// and every other attribute consumer treat both kinds alike. Capabilities
+/// and senses follow the CharacterProperties precedent: real fields where a
+/// ticket names them, inert until that ticket's system reads them. Behaviour
+/// configuration (SIM-042's "threat-specific preferences") has no member
+/// yet — the ticket's content list anticipates it, the one-member-per-ticket
+/// doctrine defers it to SIM-042, where the preference shape is known.
+struct ThreatProperties {
+  /// The validated attribute set; neutral until authored (SIM-030 reuse).
+  AttributeSet attributes = AttributeSet::neutral();
+  /// The explicit capability flags (default: none).
+  ThreatCapabilities capabilities;
+  /// The authored sensory configuration (default: none; SIM-040 reads it).
+  ThreatSenses senses;
+};
+
+/// \brief Immutable definition of a threat type: name, properties.
+///
+/// The threat analogue of \c CharacterDefinition, and its doctrine applies
+/// verbatim: a value type — copyable, no identity, no behaviour; no
+/// \c tryCreate (the definition's only fallible content — the attribute set
+/// — is validate-once itself, attribute.hpp; capabilities and senses are
+/// plain data with fail-closed defaults, so a definition built from any
+/// \c ThreatProperties already satisfies its invariants and a validation
+/// factory would be ceremony). \c name describes the **type**, not the
+/// instance ("Stalker"): two spawned threats share one definition id. It is
+/// never used for identity or lookup; duplicates are allowed (precedent:
+/// \c CharacterDefinition::name).
+struct ThreatDefinition {
+  std::string name;               ///< Diagnostic label; not an identity.
+  ThreatProperties properties;    ///< The authored properties (SIM-039).
+};
+
+// ---------------------------------------------------------------------------
+// Runtime state (entt components)
+// ---------------------------------------------------------------------------
+
+/// \brief Threat-specific runtime state (SIM-039).
+///
+/// The minimal kind marker: the component's presence **is** the kind
+/// (\c try_get<ThreatState> answers "is a threat"), and the definition
+/// reference resolves the authored content (attributes, capabilities,
+/// senses) through the catalog — immutable for life, exactly as
+/// \c CharacterState's is. The location is deliberately **not** composed
+/// here: it is the standalone \c AgentState component beside this one, the
+/// shape \c findAgent reserves for future agent kinds, so kind-agnostic
+/// systems read every agent's location through one signature with no kind
+/// check (this file's "Location model"). Future threat runtime state
+/// (SIM-044's attack records, SIM-045's concealment) lands here as its
+/// ticket requires — the struct is the threat's state drawer, not a
+/// finished shape.
+struct ThreatState {
+  AgentDefinitionId definition; ///< Reference into the \c AgentCatalog.
+};
+
+// ---------------------------------------------------------------------------
+// Controlled operations (system-side behaviour; free functions)
+// ---------------------------------------------------------------------------
+
+/// \brief Spawn a threat into a room at a position.
+///
+/// The \c spawnCharacter analogue (character.hpp), operation-for-operation:
+/// validate-first — the definition must exist in the world's catalog **as a
+/// \c ThreatDefinition** (a character definition id is rejected; the
+/// catalog's variant makes the mix-up structural), the room must be
+/// registered in the blueprint, and the position must lie **strictly inside**
+/// the room ring (\c pointInPolygon semantics). A failed validation changes
+/// nothing — no entity is minted, no \c EntityCreated event fires, no slot
+/// leaks; \c out is untouched. (The only theoretical post-create failure —
+/// a token that cannot convert to an entt handle — is unreachable given the
+/// registry's issuance invariant; were it ever reached, the rollback fires a
+/// matched \c EntityCreated/\c EntityDestroyed pair so observers stay
+/// consistent.)
+///
+/// On success the entity is created through \c EntityRegistry (identity) and
+/// the spawn component set attaches through the \c enttRegistry() seam:
+/// \c ThreatState + the standalone \c AgentState (this module), the idle
+/// \c MovementState (SIM-012 R1), the same-room \c Senses (SIM-013 R3 — the
+/// M1 capability set; SIM-040 wires the authored \c ThreatSenses through)
+/// and the empty \c KnowledgeBase (SIM-014 — SIM-041 fills it). The
+/// character-family components are deliberately absent (this file's
+/// "Component set at spawn"). \c out receives the threat's id (the token's
+/// upcast to \c ThreatId is explicit — the raw values are identical).
+///
+/// \return \c Status::kOk on success; \c Status::kFailure on any invalid
+///   input, with no state change.
+Status spawnThreat(WorldState &world, AgentDefinitionId definition,
+                   RoomId room, const Vec2 &position, ThreatId &out);
+
+/// \brief The threat's runtime state, or \c nullptr.
+///
+/// The \c findCharacter analogue: null for invalid, stale, foreign or
+/// garbage tokens (same safety posture as \c EntityRegistry::valid — never
+/// throws, never UB) and for live entities without a \c ThreatState (a
+/// character, a world object, anything else). After \c destroy the component
+/// is gone and this answers null; no dangling. The threat's **location** is
+/// not here — \c findAgent resolves it (this file's "Location model").
+const ThreatState *findThreat(const WorldState &world, ThreatId id) noexcept;
+
+/// \brief Move a threat to a new room/position.
+///
+/// The \c setLocation analogue (character.hpp): the only mutation path for a
+/// threat's \c AgentState. Validates exactly as \c spawnThreat (the
+/// definition is irrelevant here); on success \c room and \c position are
+/// replaced **atomically**, preserving the strict-interior invariant. On
+/// failure nothing changes. Fails for invalid/stale/foreign tokens and for
+/// live entities without an \c AgentState **or** without a \c ThreatState —
+/// the kind guard both ways: a character token is rejected (characters move
+/// through \c setLocation; a threat operation never acts on a non-threat
+/// entity), and so is a bare \c AgentState on a future non-threat kind.
+///
+/// \return \c Status::kOk on success; \c Status::kFailure otherwise.
+Status setThreatLocation(WorldState &world, ThreatId id, RoomId room,
+                         const Vec2 &position);
+
+} // namespace barricade
