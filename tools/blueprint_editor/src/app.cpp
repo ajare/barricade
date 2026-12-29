@@ -935,6 +935,16 @@ std::string objectiveTargetText(
     const std::map<EntityId, std::string> &labelById,
     const ObjectiveTarget &target);
 
+/// \brief Forward declaration — the shared turn-log formatter (defined
+/// with the name tables below): one collected entry as one readable line.
+/// The Turn panel's log and the play window's action log render through
+/// it, so an event reads one way in every surface.
+std::string formatTurnEvent(const TurnEventCollector::Entry &entry,
+                            const std::map<EntityId, std::string> &labelById,
+                            const std::map<RoomId, std::string> &nameByRoom,
+                            const ActionRegistry *actions,
+                            bool agentActionsOnly);
+
 /// \brief The play window's title (and popup id): "Play Scenario - <name>".
 ///
 /// ASCII hyphen: rendered strings stay ASCII here (the default font carries
@@ -967,6 +977,56 @@ void resetPlayRunState(AppState &state) {
   state.play.hasVerdicts = false;
   state.play.verdicts.clear();
   state.play.verdictsAtTurn = -1;
+  // The action log drops with the run (a restarted run earns its lines by
+  // running — the verdict cache's discipline): stale turn numbers must
+  // never mix with the fresh run's.
+  state.play.log.clear();
+  state.play.logScrollPending = false;
+}
+
+/// \brief Append the just-stepped turn's events to the play window's
+/// action log (the log strip renders them): the session's per-turn log,
+/// formatted through the shared turn-event formatter and tagged with the
+/// turn number. The M3 state family stays out (\c agentActionsOnly) — the
+/// log is an action log. Capped for readability (the editor is not a
+/// replay recorder): the oldest lines fall off the front.
+///
+/// Precondition: \c state.play.session is non-null (the only caller — the
+/// Next turn button — gates on it).
+void appendPlayLog(AppState &state) {
+  SimSession &session = *state.play.session;
+  // The label and room-name maps, per append (the card column's shape):
+  // placed-agent labels and the play session's own report's room names.
+  std::map<EntityId, std::string> labelById;
+  for (const AgentPlacement &p : session.placements()) {
+    if (p.spawned && p.character.valid()) {
+      labelById[static_cast<EntityId>(p.character)] =
+          p.label.empty() ? std::string("<agent>") : p.label;
+    }
+  }
+  std::map<RoomId, std::string> nameByRoom;
+  for (const auto &entry : session.report().blueprint.rooms()) {
+    nameByRoom.emplace(entry.first, entry.second.name());
+  }
+  const ActionRegistry *actions =
+      session.world() != nullptr ? &session.world()->actions() : nullptr;
+  const int turn = session.turnCount();
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    const std::string text =
+        formatTurnEvent(entry, labelById, nameByRoom, actions,
+                        /*agentActionsOnly=*/true);
+    if (text.empty()) {
+      continue; // Filtered out (the M3 state family).
+    }
+    state.play.log.push_back(AppState::PlayState::LogLine{turn, text});
+  }
+  constexpr std::size_t kPlayLogCap = 1000;
+  if (state.play.log.size() > kPlayLogCap) {
+    state.play.log.erase(state.play.log.begin(),
+                         state.play.log.begin() +
+                             (state.play.log.size() - kPlayLogCap));
+  }
+  state.play.logScrollPending = true;
 }
 
 /// \brief (Re)build the play session in \c state.play: a fresh SimSession,
@@ -2995,13 +3055,17 @@ void drawModals(AppState &state) {
       const float cardsW = std::clamp(avail.x * 0.38f, 180.0f, 360.0f);
       const float leftW = avail.x - cardsW - spacing;
       // The controls row's reservation: one button row plus the spacing
-      // above it. A window shrunk past either column dimension collapses
-      // the columns (the degenerate case: counter + controls only) rather
-      // than overlapping or clipping them — a zero-size child falls back
-      // to filling the window, and a negative width would overflow it.
+      // above it. The action log's reservation: a fixed strip below the
+      // columns (what each agent did, turn by turn). A window shrunk past
+      // either dimension collapses the columns (the degenerate case:
+      // counter + log + controls only) rather than overlapping or clipping
+      // them — a zero-size child falls back to filling the window, and a
+      // negative width would overflow it.
       const float controlsH =
           ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
-      const float colsH = avail.y - controlsH;
+      constexpr float kLogH = 140.0f;
+      const float logH = std::min(kLogH, std::max(0.0f, avail.y - controlsH));
+      const float colsH = avail.y - controlsH - logH;
       if (colsH > 0.0f && leftW > 0.0f) {
         ImGui::BeginChild("##playWatch", ImVec2(leftW, colsH));
         // The map pane (SIM-099): the world through the shared helper — the
@@ -3052,6 +3116,32 @@ void drawModals(AppState &state) {
         drawPlayCards(state, ImVec2(cardsW, colsH));
       }
 
+      // --- The action log: what each agent did, turn by turn -----------------
+      // Appended per stepped turn from the session's own turn log (the
+      // action-execution, movement, room-entry and objective-lifecycle
+      // families — the M3 state deltas stay out, they are not actions),
+      // formatted through the shared turn-event formatter. The strip
+      // follows the run: each append scrolls to the newest line (the
+      // one-shot pattern, as the card column's) — the appends are
+      // user-initiated (the Next turn press), so following is the expected
+      // behaviour; the view can be scrolled back between steps.
+      if (logH > 0.0f) {
+        ImGui::BeginChild("##playLog", ImVec2(0.0f, logH),
+                          ImGuiChildFlags_Borders);
+        if (state.play.log.empty()) {
+          ImGui::TextDisabled("(no events yet)");
+        } else {
+          for (const AppState::PlayState::LogLine &line : state.play.log) {
+            ImGui::BulletText("turn %d   %s", line.turn, line.text.c_str());
+          }
+          if (state.play.logScrollPending) {
+            state.play.logScrollPending = false;
+            ImGui::SetScrollHereY(1.0f);
+          }
+        }
+        ImGui::EndChild();
+      }
+
       // The run controls: below the columns (watch the world and read the
       // cards above, act below).
       if (atLimit) {
@@ -3069,6 +3159,10 @@ void drawModals(AppState &state) {
           state.play.hasVerdicts = true;
           state.play.verdictsAtTurn = state.play.session->turnCount();
         }
+        // The stepped turn's events land in the action log (the session's
+        // per-turn log, formatted once here and tagged with the turn
+        // number — the log strip renders it below the columns).
+        appendPlayLog(state);
       }
       if (atLimit) {
         ImGui::EndDisabled();
@@ -3509,6 +3603,154 @@ std::string objectiveIdText(ObjectiveId id) {
 /// shape as \c objectiveIdText, for the outcome records' action field.
 std::string actionIdText(ActionId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
+}
+
+/// \brief The action kind's name for an action event — the registry
+/// resolves the id to its definition. The event payload carries no
+/// parameters, so the kind is the honest maximum of the action's identity
+/// (the why-log carries the full records). Fail-closed to "<action>" for
+/// an unresolvable id or a missing registry.
+std::string actionEventText(const ActionRegistry *actions, ActionId id) {
+  if (actions == nullptr) {
+    return "<action>";
+  }
+  const ActionDefinition *def = actions->get(id);
+  return def != nullptr ? actionKindName(def->kind) : std::string("<action>");
+}
+
+/// \brief One turn-log entry as one readable line — the shared formatter
+/// (the Turn panel's log and the play window's action log render through
+/// it, so an event reads one way in every surface).
+///
+/// Fail-closed format chain over the collected types: every type the
+/// collector subscribes carries a line, and an unknown future type reads
+/// "<event>" rather than vanishing silently. The M3 state family
+/// (Psychology/Condition/Relationship deltas) is the one family
+/// \c agentActionsOnly drops: those are state changes, not actions an
+/// agent took — the play window's log is an action log, the Turn panel's
+/// log keeps them.
+std::string formatTurnEvent(const TurnEventCollector::Entry &entry,
+                            const std::map<EntityId, std::string> &labelById,
+                            const std::map<RoomId, std::string> &nameByRoom,
+                            const ActionRegistry *actions,
+                            bool agentActionsOnly) {
+  auto labelOf = [&labelById](EntityId id) -> const char * {
+    const auto it = labelById.find(id);
+    return it != labelById.end() ? it->second.c_str() : "<agent>";
+  };
+  auto roomNameOf = [&nameByRoom](RoomId room) -> const char * {
+    const auto it = nameByRoom.find(room);
+    return it != nameByRoom.end() ? it->second.c_str() : "<room>";
+  };
+
+  // The action-execution family: the executor's own lifecycle — what each
+  // agent started, completed, lost and failed. The payload carries no
+  // parameters, so the line names the action's kind (the movement and
+  // room-entry lines below carry the room context around each move).
+  if (const ActionStarted *e = std::get_if<ActionStarted>(&entry.event)) {
+    return std::string(labelOf(e->actor)) + ": " +
+           actionEventText(actions, e->action) + " started";
+  }
+  if (const ActionCompleted *e = std::get_if<ActionCompleted>(&entry.event)) {
+    return std::string(labelOf(e->actor)) + ": " +
+           actionEventText(actions, e->action) + " completed";
+  }
+  if (const ActionInterrupted *e =
+          std::get_if<ActionInterrupted>(&entry.event)) {
+    return std::string(labelOf(e->actor)) + ": " +
+           actionEventText(actions, e->action) + " interrupted (" +
+           actionInterruptReasonName(e->reason) + ")";
+  }
+  if (const ActionFailed *e = std::get_if<ActionFailed>(&entry.event)) {
+    return std::string(labelOf(e->actor)) + ": " +
+           actionEventText(actions, e->action) + " failed (" +
+           actionFailureReasonName(e->reason) + ")";
+  }
+
+  // The M3 state family (SIM-077): cause-agnostic delta readouts — not
+  // actions, so the action-scoped caller drops them (the Turn panel's log
+  // keeps them; the payloads are cause-agnostic by design — the producer
+  // knows, and the diagnostics read the stream).
+  if (agentActionsOnly &&
+      (std::holds_alternative<PsychologyChanged>(entry.event) ||
+       std::holds_alternative<PhysicalConditionChanged>(entry.event) ||
+       std::holds_alternative<RelationshipChanged>(entry.event))) {
+    return "";
+  }
+
+  // Fail-closed format chain over the collected types.
+  std::string text;
+  if (const MovementCompleted *e =
+          std::get_if<MovementCompleted>(&entry.event)) {
+    text = std::string(labelOf(e->character)) + " arrived in " +
+           roomNameOf(e->destination);
+  } else if (const MovementInterrupted *e =
+                 std::get_if<MovementInterrupted>(&entry.event)) {
+    text = std::string(labelOf(e->character)) + " interrupted (" +
+           movementInterruptReasonName(e->reason) + ")";
+  } else if (const CharacterEnteredRoom *e =
+                 std::get_if<CharacterEnteredRoom>(&entry.event)) {
+    text = std::string(labelOf(e->character)) + " entered " +
+           roomNameOf(e->room);
+  } else if (const ObjectiveStarted *e =
+                 std::get_if<ObjectiveStarted>(&entry.event)) {
+    text = std::string(labelOf(e->owner)) + " started objective " +
+           objectiveIdText(e->objective);
+  } else if (const ObjectiveSuspended *e =
+                 std::get_if<ObjectiveSuspended>(&entry.event)) {
+    text = std::string(labelOf(e->owner)) + " suspended objective " +
+           objectiveIdText(e->objective);
+  } else if (const ObjectiveResumed *e =
+                 std::get_if<ObjectiveResumed>(&entry.event)) {
+    text = std::string(labelOf(e->owner)) + " resumed objective " +
+           objectiveIdText(e->objective);
+  } else if (const ObjectiveCompleted *e =
+                 std::get_if<ObjectiveCompleted>(&entry.event)) {
+    text = std::string(labelOf(e->owner)) + " completed objective " +
+           objectiveIdText(e->objective);
+  } else if (const ObjectiveAbandoned *e =
+                 std::get_if<ObjectiveAbandoned>(&entry.event)) {
+    text = std::string(labelOf(e->owner)) + " abandoned objective " +
+           objectiveIdText(e->objective) + " (" +
+           objectiveAbandonReasonName(e->reason) + ")";
+  } else if (const ObjectiveSelected *e =
+                 std::get_if<ObjectiveSelected>(&entry.event)) {
+    // ObjectiveSelected carries no owner (SIM-023's payload is the
+    // objective + the reason): no label can be routed, so the line
+    // names the objective and the reason only.
+    text = "selected objective " + objectiveIdText(e->objective) + " - " +
+           selectionReasonName(e->reason);
+  } else if (const PlanFailed *e = std::get_if<PlanFailed>(&entry.event)) {
+    // The plan-failure signal (SIM-090): whose plan failed, why (the
+    // payload's structured sub-reason — no string parsing) and for
+    // which objective. A transient objective's abandonment follows as
+    // its own line (the differential: cause before effect).
+    text = std::string(labelOf(e->agent)) + " plan failed (" +
+           planFailureReasonName(e->reason) + ") for objective " +
+           objectiveIdText(e->objective);
+  } else if (const PsychologyChanged *e =
+                 std::get_if<PsychologyChanged>(&entry.event)) {
+    // Dimension names from the shell's table; ASCII arrow (the default
+    // font carries no glyph beyond ASCII).
+    text = std::string(labelOf(e->agent)) + ": " +
+           psychologyDimensionName(e->dimension) + " " +
+           std::to_string(e->before) + " -> " + std::to_string(e->after);
+  } else if (const PhysicalConditionChanged *e =
+                 std::get_if<PhysicalConditionChanged>(&entry.event)) {
+    text = std::string(labelOf(e->agent)) + ": " +
+           physicalDimensionName(e->dimension) + " " +
+           std::to_string(e->before) + " -> " + std::to_string(e->after);
+  } else if (const RelationshipChanged *e =
+                 std::get_if<RelationshipChanged>(&entry.event)) {
+    // The holder is the agent feeling, the target the one felt
+    // toward — directed by construction, like the pair specs.
+    text = std::string(labelOf(e->holder)) + " -> " + labelOf(e->target) +
+           ": " + relationshipDimensionName(e->dimension) + " " +
+           std::to_string(e->before) + " -> " + std::to_string(e->after);
+  } else {
+    text = "<event>";
+  }
+  return text;
 }
 
 /// \brief The objective target, as text — the single target→string mapping
@@ -4160,14 +4402,15 @@ void drawPerceptionPanel(AppState &state) {
   }
 
   // --- Turn log (last turn) --------------------------------------------------
-  // The events that make a turn readable (SIM-015/016 integration): arrivals,
-  // interruptions and room entries — plus the objective
-  // lifecycle (SIM-018–025 integration): starts, suspends, resumes,
-  // completions, abandons and the decision record — plus the M3 state
-  // dynamics (SIM-077): psychology, condition and relationship deltas.
-  // Formatted here from the typed payloads (the library stores them by
-  // value; presentation lives in the shell). Capped for readability — the
-  // editor is not a replay recorder.
+  // The events that make a turn readable (SIM-015/016 integration):
+  // arrivals, interruptions and room entries — plus the action-execution
+  // lifecycle: starts, completions, interruptions and failures — plus the
+  // objective lifecycle (SIM-018–025 integration): starts, suspends,
+  // resumes, completions, abandons and the decision record — plus the M3
+  // state dynamics (SIM-077): psychology, condition and relationship
+  // deltas. Formatted through the shared turn-event formatter (the
+  // library stores the payloads by value; presentation lives in the
+  // shell). Capped for readability — the editor is not a replay recorder.
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Turn log (last turn)",
                         ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -4194,10 +4437,6 @@ void drawPerceptionPanel(AppState &state) {
           "turn are normal. Condition and relationship lines come from "
           "authored seeds.");
       ImGui::PopStyleColor();
-      auto labelOf = [&labelById](EntityId id) -> const char * {
-        const auto it = labelById.find(id);
-        return it != labelById.end() ? it->second.c_str() : "<agent>";
-      };
       constexpr std::size_t kLogShown = 16;
       const std::size_t total = log.size();
       const std::size_t shown = std::min(total, kLogShown);
@@ -4206,83 +4445,15 @@ void drawPerceptionPanel(AppState &state) {
       }
       for (std::size_t n = total - shown; n < total; ++n) {
         const TurnEventCollector::Entry &entry = log[n];
-        // Fail-closed format chain over the collected types.
-        std::string text;
-        if (const MovementCompleted *e =
-                std::get_if<MovementCompleted>(&entry.event)) {
-          text = std::string(labelOf(e->character)) + " arrived in " +
-                 roomNameOf(e->destination);
-        } else if (const MovementInterrupted *e =
-                       std::get_if<MovementInterrupted>(&entry.event)) {
-          text = std::string(labelOf(e->character)) + " interrupted (" +
-                 movementInterruptReasonName(e->reason) + ")";
-        } else if (const CharacterEnteredRoom *e =
-                       std::get_if<CharacterEnteredRoom>(&entry.event)) {
-          text = std::string(labelOf(e->character)) + " entered " +
-                 roomNameOf(e->room);
-        } else if (const ObjectiveStarted *e =
-                       std::get_if<ObjectiveStarted>(&entry.event)) {
-          text = std::string(labelOf(e->owner)) + " started objective " +
-                 objectiveIdText(e->objective);
-        } else if (const ObjectiveSuspended *e =
-                       std::get_if<ObjectiveSuspended>(&entry.event)) {
-          text = std::string(labelOf(e->owner)) + " suspended objective " +
-                 objectiveIdText(e->objective);
-        } else if (const ObjectiveResumed *e =
-                       std::get_if<ObjectiveResumed>(&entry.event)) {
-          text = std::string(labelOf(e->owner)) + " resumed objective " +
-                 objectiveIdText(e->objective);
-        } else if (const ObjectiveCompleted *e =
-                       std::get_if<ObjectiveCompleted>(&entry.event)) {
-          text = std::string(labelOf(e->owner)) + " completed objective " +
-                 objectiveIdText(e->objective);
-        } else if (const ObjectiveAbandoned *e =
-                       std::get_if<ObjectiveAbandoned>(&entry.event)) {
-          text = std::string(labelOf(e->owner)) + " abandoned objective " +
-                 objectiveIdText(e->objective) + " (" +
-                 objectiveAbandonReasonName(e->reason) + ")";
-        } else if (const ObjectiveSelected *e =
-                       std::get_if<ObjectiveSelected>(&entry.event)) {
-          // ObjectiveSelected carries no owner (SIM-023's payload is the
-          // objective + the reason): no label can be routed, so the line
-          // names the objective and the reason only.
-          text = "selected objective " + objectiveIdText(e->objective) +
-                 " - " + selectionReasonName(e->reason);
-        } else if (const PlanFailed *e =
-                       std::get_if<PlanFailed>(&entry.event)) {
-          // The plan-failure signal (SIM-090): whose plan failed, why (the
-          // payload's structured sub-reason — no string parsing) and for
-          // which objective. A transient objective's abandonment follows as
-          // its own line (the differential: cause before effect).
-          text = std::string(labelOf(e->agent)) + " plan failed (" +
-                 planFailureReasonName(e->reason) + ") for objective " +
-                 objectiveIdText(e->objective);
-        } else if (const PsychologyChanged *e =
-                       std::get_if<PsychologyChanged>(&entry.event)) {
-          // The M3 state family (SIM-077): cause-agnostic delta readouts —
-          // the payload says what moved, not why (the producer knows, and
-          // the diagnostics read the stream). Dimension names from the
-          // shell's table; ASCII arrow (the default font carries no glyph
-          // beyond ASCII).
-          text = std::string(labelOf(e->agent)) + ": " +
-                 psychologyDimensionName(e->dimension) + " " +
-                 std::to_string(e->before) + " -> " + std::to_string(e->after);
-        } else if (const PhysicalConditionChanged *e =
-                       std::get_if<PhysicalConditionChanged>(&entry.event)) {
-          text = std::string(labelOf(e->agent)) + ": " +
-                 physicalDimensionName(e->dimension) + " " +
-                 std::to_string(e->before) + " -> " + std::to_string(e->after);
-        } else if (const RelationshipChanged *e =
-                       std::get_if<RelationshipChanged>(&entry.event)) {
-          // The holder is the agent feeling, the target the one felt
-          // toward — directed by construction, like the pair specs.
-          text = std::string(labelOf(e->holder)) + " -> " +
-                 labelOf(e->target) + ": " +
-                 relationshipDimensionName(e->dimension) + " " +
-                 std::to_string(e->before) + " -> " + std::to_string(e->after);
-        } else {
-          text = "<event>";
-        }
+        // The shared formatter (the play window's action log renders
+        // through it too): every collected type carries a line, and the
+        // M3 state family stays in this log (agentActionsOnly = false).
+        const std::string text =
+            formatTurnEvent(entry, labelById, nameByRoom,
+                            state.session.world() != nullptr
+                                ? &state.session.world()->actions()
+                                : nullptr,
+                            /*agentActionsOnly=*/false);
         ImGui::BulletText("t=%lds   %s",
                           static_cast<long>(entry.when.time_since_epoch()
                                                 .count()),

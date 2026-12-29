@@ -420,13 +420,16 @@ class ObservationCollector {
 ///
 /// Subscribes handlers for the turn-relevant catalogue types —
 /// \c MovementCompleted, \c MovementInterrupted, \c CharacterEnteredRoom,
-/// the objective lifecycle family (\c ObjectiveStarted,
-/// \c ObjectiveSuspended, \c ObjectiveResumed, \c ObjectiveCompleted,
-/// \c ObjectiveAbandoned, \c ObjectiveSelected), the plan-failure signal
-/// \c PlanFailed (SIM-090: the verdict evidence — a \c planFailed
-/// expectation reads this event, the runner's own evidence) and the M3
-/// state family (\c PsychologyChanged, \c PhysicalConditionChanged,
-/// \c RelationshipChanged) — appending each delivered
+/// the action-execution family (\c ActionStarted, \c ActionCompleted,
+/// \c ActionInterrupted, \c ActionFailed — the executor's own lifecycle,
+/// the play window's action log reads them), the objective lifecycle
+/// family (\c ObjectiveStarted, \c ObjectiveSuspended,
+/// \c ObjectiveResumed, \c ObjectiveCompleted, \c ObjectiveAbandoned,
+/// \c ObjectiveSelected), the plan-failure signal \c PlanFailed (SIM-090:
+/// the verdict evidence — a \c planFailed expectation reads this event,
+/// the runner's own evidence) and the M3 state family (\c
+/// PsychologyChanged, \c PhysicalConditionChanged, \c RelationshipChanged)
+/// — appending each delivered
 /// payload by value (the \c EventRecorder pattern). The session clears it per
 /// turn and reads it for display; the shell formats the entries with its
 /// label maps, so the library never formats UI text. Like
@@ -451,13 +454,14 @@ class TurnEventCollector {
   ///
   /// Call once per world, before the first resolve: from now on, every
   /// delivered \c MovementCompleted, \c MovementInterrupted,
-  /// \c CharacterEnteredRoom, objective lifecycle event (\c ObjectiveStarted
-  /// / \c Suspended / \c Resumed / \c Completed / \c Abandoned /
-  /// \c Selected), \c PlanFailed (SIM-090) or M3 state event (\c
-  /// PsychologyChanged / \c PhysicalConditionChanged / \c RelationshipChanged)
-  /// is appended to \c entries(). Subscribing
-  /// twice appends twice (the bus does not deduplicate), so the session
-  /// subscribes exactly once per world.
+  /// \c CharacterEnteredRoom, action-execution event (\c ActionStarted /
+  /// \c ActionCompleted / \c ActionInterrupted / \c ActionFailed),
+  /// objective lifecycle event (\c ObjectiveStarted / \c Suspended /
+  /// \c Resumed / \c Completed / \c Abandoned / \c Selected), \c PlanFailed
+  /// (SIM-090) or M3 state event (\c PsychologyChanged /
+  /// \c PhysicalConditionChanged / \c RelationshipChanged) is appended to
+  /// \c entries(). Subscribing twice appends twice (the bus does not
+  /// deduplicate), so the session subscribes exactly once per world.
   void subscribe(EventBus &bus);
 
   /// \brief Drop the collected entries (per turn; subscriptions stay).

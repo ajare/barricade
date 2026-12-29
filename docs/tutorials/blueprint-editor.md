@@ -1089,7 +1089,8 @@ mid-play. The button is enabled only with a file-backed scenario held
 
 You should see the modal **Play Scenario - scout-completes-move**: the
 header reads `turn 0 / 300`; the left column holds the map pane; the right
-column holds one card per placement; the run controls **Next turn**,
+column holds one card per placement; below the columns, the **action log**
+(a bordered strip, empty for now); the run controls **Next turn**,
 **Restart** and **Close** span the width below. The editor behind is
 blocked.
 
@@ -1141,6 +1142,25 @@ walks its route toward `east` (through the door); the card's **Identity**
 line moves with it — the card and the dot read the same live position and
 can never disagree. The pacing hint (`one press = one canonical turn; the
 verdicts arrive at the turn limit`) states the contract until the limit.
+
+**The action log.** Each stepped turn also appends to the strip below the
+columns — what each agent did, turn by turn, one line per event:
+
+```
+turn 2   scout-1: open door started
+turn 3   scout-1: open door completed
+turn 6   scout-1: arrived in east
+turn 6   scout-1: entered east
+```
+
+The log carries the agent-action families — action starts/completions/
+interruptions/failures, movement arrivals, room entries, the objective
+lifecycle and plan failures. The M3 state deltas (fear, condition,
+relationships) stay out — they are state changes, not actions (the Turn
+panel's log keeps them; the two logs render through the same formatter,
+so an event reads one way in every surface). The strip scrolls to the
+newest line on each step; scroll back any time between steps. **Restart**
+clears it with the run — a restarted run earns its lines by running.
 
 ### Step 12.4 — Issue an objective mid-play
 

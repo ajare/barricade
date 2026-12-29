@@ -232,6 +232,14 @@ void TurnEventCollector::subscribe(EventBus &bus) {
   subscribeTo<MovementCompleted>(bus);
   subscribeTo<MovementInterrupted>(bus);
   subscribeTo<CharacterEnteredRoom>(bus);
+  // The action-execution family: the executor's own lifecycle — what each
+  // agent started, finished, lost and failed this turn. The play window's
+  // action log reads them (the shell formats the payloads like the rest of
+  // the catalogue); the Turn panel's log carries them too.
+  subscribeTo<ActionStarted>(bus);
+  subscribeTo<ActionCompleted>(bus);
+  subscribeTo<ActionInterrupted>(bus);
+  subscribeTo<ActionFailed>(bus);
   // The objective lifecycle family (SIM-018–025 integration): the decision
   // log. Every type a decision-surface call can publish — issuance
   // (ObjectiveStarted), the decision record (ObjectiveSelected), endings

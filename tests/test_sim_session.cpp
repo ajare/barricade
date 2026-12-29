@@ -3865,6 +3865,60 @@ TEST_CASE("session: M3 delta writes publish into the turn log with correct "
   REQUIRE(sawFriendship);
 }
 
+TEST_CASE("session: the turn collector carries the action-execution family",
+          "[editor]") {
+  // The play window's action log reads the executor's own lifecycle —
+  // ActionStarted / ActionCompleted / ActionInterrupted / ActionFailed —
+  // so the collector subscribes them (the catalogue's rule: whatever the
+  // editor does, the log says so). The payloads are stored by value and
+  // the id is never resolved here, so the test publishes the four types
+  // straight onto the bus and checks the delivery round-trips intact.
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "x")));
+  const CharacterId actor = session.placements()[0].character;
+
+  ActionId actionId{};
+  REQUIRE(ok(session.world()
+                 ->actions()
+                 .add(ActionDefinition{ActionKind::kOpenDoor}, actionId)));
+
+  session.world()->events().publish(ActionStarted{actionId, actor});
+  session.world()->events().publish(ActionCompleted{actionId, actor});
+  session.world()->events().publish(
+      ActionInterrupted{actionId, actor, ActionInterruptReason::kExplicit});
+  session.world()->events().publish(
+      ActionFailed{actionId, actor, ActionFailureReason::kNoRoute});
+  session.stepPerception(); // Deliver the bus.
+
+  bool sawStarted = false;
+  bool sawCompleted = false;
+  bool sawInterrupted = false;
+  bool sawFailed = false;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const ActionStarted *e = std::get_if<ActionStarted>(&entry.event)) {
+      sawStarted = e->action == actionId && e->actor == actor;
+    } else if (const ActionCompleted *e =
+                   std::get_if<ActionCompleted>(&entry.event)) {
+      sawCompleted = e->action == actionId && e->actor == actor;
+    } else if (const ActionInterrupted *e =
+                   std::get_if<ActionInterrupted>(&entry.event)) {
+      sawInterrupted = e->action == actionId && e->actor == actor &&
+                       e->reason == ActionInterruptReason::kExplicit;
+    } else if (const ActionFailed *e =
+                   std::get_if<ActionFailed>(&entry.event)) {
+      sawFailed = e->action == actionId && e->actor == actor &&
+                  e->reason == ActionFailureReason::kNoRoute;
+    }
+  }
+  REQUIRE(sawStarted);
+  REQUIRE(sawCompleted);
+  REQUIRE(sawInterrupted);
+  REQUIRE(sawFailed);
+}
+
 TEST_CASE("session: the effective-range helper pins the detection weights "
           "and the neutral anchor",
           "[editor]") {

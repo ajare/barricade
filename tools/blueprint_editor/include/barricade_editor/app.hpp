@@ -412,6 +412,23 @@ struct AppState {
     /// The play session's turn count when the verdicts were evaluated. -1
     /// when never evaluated.
     int verdictsAtTurn = -1;
+
+    /// \brief One line of the play window's action log.
+    struct LogLine {
+      int turn = 0;    ///< The turn the event was delivered on.
+      std::string text; ///< The formatted line (the shell's formatter).
+    };
+    /// The play window's action log: what each agent did, turn by turn —
+    /// appended from the session's per-turn event log after every stepped
+    /// turn (the action-execution, movement, room-entry and objective
+    /// lifecycle families; the M3 state deltas stay out — they are not
+    /// actions), capped for readability (the editor is not a replay
+    /// recorder). Run-scoped: a restart (or a reopen) drops it with the
+    /// run, like the verdict cache.
+    std::vector<LogLine> log;
+    /// One-shot: the log strip scrolls to the newest line on the next draw
+    /// (the cardScrollPending pattern).
+    bool logScrollPending = false;
   };
   PlayState play;
 

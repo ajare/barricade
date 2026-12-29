@@ -1,0 +1,62 @@
+{
+  "assertions": [
+    {
+      "check": "objectiveOutcome",
+      "expect": "completed",
+      "instance": "agent-0",
+      "objective": "stay"
+    }
+  ],
+  "blueprint": {
+    "file": "test-map-1.blueprint.json"
+  },
+  "characters": [
+    {
+      "attributes": {
+        "agility": 50,
+        "awareness": 50,
+        "bravery": 50,
+        "intelligence": 50,
+        "leadership": 50,
+        "stealth": 50,
+        "strength": 50
+      },
+      "name": "Brave",
+      "personality": {
+        "caution": 0,
+        "emotionalStability": 0,
+        "riskPreference": 0,
+        "sociability": 0
+      }
+    }
+  ],
+  "format": "barricade.scenario",
+  "instances": [
+    {
+      "character": "Brave",
+      "name": "agent-0",
+      "objectives": [
+        {
+          "label": "stay",
+          "type": "stay"
+        }
+      ],
+      "position": [
+        5.380025863647461,
+        6.540855884552002
+      ],
+      "room": "room-0",
+      "state": {
+        "fatigue": 0,
+        "fear": 0,
+        "health": 100
+      }
+    }
+  ],
+  "name": "Basic check",
+  "run": {
+    "turnLimit": 300
+  },
+  "seed": 12345,
+  "version": 1
+}

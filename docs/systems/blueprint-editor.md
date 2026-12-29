@@ -1296,6 +1296,41 @@ limit and the verdicts, `issueObjective`'s insertion and refusal
 battery), and the suite is the regression gate: green before and after
 any play-window change.
 
+### Play window action log
+
+Below the two columns the play window carries a third surface: the
+**action log** — a fixed-height, bordered strip recording what each
+agent did, turn by turn (`turn 2   agent-0: open door started`).
+
+- **Source.** After every stepped turn the shell appends the session's
+  own per-turn event log (`SimSession::turnLog()`), formatted through
+  the same turn-event formatter the Turn panel's log renders with
+  (`formatTurnEvent`), tagged with the turn number. The lines accumulate
+  in `PlayState::log`, capped at 1000 (the oldest fall off the front —
+  the editor is not a replay recorder).
+- **Scope.** The agent-action families only: the action-execution
+  lifecycle (`ActionStarted` / `ActionCompleted` / `ActionInterrupted` /
+  `ActionFailed` — the executor's own events, now part of the
+  collector's catalogue), movement (`MovementCompleted` /
+  `MovementInterrupted`), room entry (`CharacterEnteredRoom`), the
+  objective lifecycle (started / suspended / resumed / completed /
+  abandoned / selected) and `PlanFailed`. The M3 state deltas
+  (`PsychologyChanged` / `PhysicalConditionChanged` /
+  `RelationshipChanged`) stay out — they are state changes, not actions;
+  the Turn panel's log keeps them.
+- **Lifecycle.** Run-scoped, like the verdict cache: **Restart** (and a
+  reopen) clears it — a restarted run earns its lines by running;
+  **Close** drops it with the session. Each append scrolls the strip to
+  the newest line (the one-shot pattern, as the card column's) — the
+  appends are user-initiated (the **Next turn** press), so following is
+  the expected behaviour; the view can be scrolled back between steps.
+- **Library side.** The collector extension — `TurnEventCollector` now
+  subscribes the four action types — is the first change the play
+  window's side made to `editor_lib` (the SIM-098…101 series shipped
+  none), covered by the `[editor]` suite (`tests/test_sim_session.cpp`:
+  *the turn collector carries the action-execution family*). The
+  invariants above are unchanged.
+
 ## Usage
 
 ```
