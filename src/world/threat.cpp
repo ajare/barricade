@@ -1,7 +1,8 @@
-// SIM-039: Threat definitions and runtime state implementation. See
-// threat.hpp for the definition/runtime split, the standalone-AgentState
-// location model, the spawn component set and the controlled operations'
-// contracts.
+// SIM-039: Threat definitions and runtime state implementation; SIM-040
+// (D6) replaced the fixed same-room senses attach with the authored
+// ThreatSenses mapping. See threat.hpp for the definition/runtime split,
+// the standalone-AgentState location model, the spawn component set and
+// the controlled operations' contracts.
 
 #include "barricade/world/threat.hpp"
 
@@ -18,6 +19,8 @@
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
+
+#include <cmath>
 
 namespace barricade {
 namespace {
@@ -48,7 +51,9 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
   // failed spawn mints no entity, fires no event and leaks no slot. The
   // catalog's variant makes the kind check structural: a character
   // definition id (or any unknown id) answers null here.
-  if (world.catalog().get<ThreatDefinition>(definition) == nullptr) {
+  const ThreatDefinition *authored =
+      world.catalog().get<ThreatDefinition>(definition);
+  if (authored == nullptr) {
     return Status::kFailure;
   }
   if (!isPlaceableIn(world, room, position)) {
@@ -84,12 +89,27 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
   // (SIM-043 drives it; the character-side write path is setLocation's, and
   // setThreatLocation is this kind's).
   world.entities().enttRegistry().emplace<MovementState>(entity);
-  // SIM-013 (R3): every threat is spawned with the same-room senses — the
-  // M1 capability set, attached here and never detached. The authored
-  // ThreatSenses are inert until SIM-040 wires them through (threat.hpp
-  // "Threat senses").
-  world.entities().enttRegistry().emplace<Senses>(
-      entity, Senses{{ObservationKind::kSameRoom}});
+  // SIM-013 (R3) + SIM-040 (D6): the runtime senses are mapped from the
+  // definition's authored ThreatSenses, fail-closed at the authoring
+  // boundary — a sense is wired iff its flag is true and its range is
+  // finite and positive; anything else means "no such sense" (the
+  // ThreatSenses doctrine), and the garbage never reaches a detection
+  // gate. The component is attached regardless (always present, never
+  // detached): a threat that authors no senses gets an empty Senses
+  // component — in the observer set, detecting nothing.
+  Senses senses;
+  const ThreatSenses &source = authored->properties.senses;
+  if (source.vision && std::isfinite(source.visionRange) &&
+      source.visionRange > 0.0f) {
+    senses.kinds.push_back(ObservationKind::kSameRoom);
+    senses.ranges[ObservationKind::kSameRoom] = source.visionRange;
+  }
+  if (source.hearing && std::isfinite(source.hearingRange) &&
+      source.hearingRange > 0.0f) {
+    senses.kinds.push_back(ObservationKind::kHearing);
+    senses.ranges[ObservationKind::kHearing] = source.hearingRange;
+  }
+  world.entities().enttRegistry().emplace<Senses>(entity, senses);
   // SIM-014: the empty KnowledgeBase is attached here and never detached
   // (the Senses/MovementState precedent). SIM-041 gives it threat content —
   // detected characters, last-known positions, heard disturbances — through

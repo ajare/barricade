@@ -72,13 +72,15 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   // MovementState is attached alongside the CharacterState and is never
   // detached — arrival, interruption and cancellation reset it to kIdle.
   // SIM-013 (R3): every character is spawned with the same-room senses —
-  // the M1 capability set, attached here and never detached; definition-
-  // level authoring of senses arrives with SIM-039/040.
+  // the M1 capability set, attached here and never detached. Characters
+  // attach no range entries: their vision gate reads the default
+  // kPerceptionRange (SIM-040 D1/D3 — definition-authored senses are the
+  // threats' authoring surface, ThreatSenses).
   world.entities().enttRegistry().emplace<CharacterState>(
       entity, CharacterState{definition, AgentState{room, position}});
   world.entities().enttRegistry().emplace<MovementState>(entity);
   world.entities().enttRegistry().emplace<Senses>(
-      entity, Senses{{ObservationKind::kSameRoom}});
+      entity, Senses{{ObservationKind::kSameRoom}, {}});
   // SIM-014: the empty KnowledgeBase is attached here and never detached
   // (the Senses/MovementState precedent). It is updated only by the
   // installed knowledge subscriber (installKnowledge) — perception

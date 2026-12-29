@@ -9,8 +9,10 @@
 // EntityId resolver signatures). Also covers the fail-safe query posture, the
 // character-family resolvers' fail-closed answers for threats, the
 // setThreatLocation kind guard both ways, definition lifetime and
-// determinism. ThreatDetected perception is SIM-040's and deliberately
-// untested here. See docs/proposals/sim-039-threat-definitions.md and
+// determinism. ThreatDetected emission and the authored-senses mapping are
+// SIM-040's and tested in test_threat_perception.cpp (the spawn-component
+// pin here covers the fail-closed empty mapping). See
+// docs/proposals/sim-039-threat-definitions.md and
 // docs/systems/threats.md.
 
 #include "barricade/world/threat.hpp"
@@ -189,14 +191,16 @@ TEST_CASE("spawnThreat: valid room/position yields a live threat", "[threat]") {
           fx.world.entities().enttRegistry()
               .try_get<AgentState>(enttHandle(id)));
 
-  // The M1 agent-infrastructure component set: same-room Senses (SIM-013
-  // R3 — the authored ThreatSenses stay inert until SIM-040 wires them) and
-  // the empty KnowledgeBase (SIM-014).
+  // The M1 agent-infrastructure component set: the Senses component —
+  // attached always, never detached — mapped from the definition's authored
+  // ThreatSenses (SIM-040 D6). The fixture's stalker authors no senses, so
+  // the mapping is fail-closed: empty kinds, empty ranges, the threat
+  // detects nothing. (The authored-mapping batteries live in
+  // test_threat_perception.cpp.) Plus the empty KnowledgeBase (SIM-014).
   const Senses *senses = findSenses(fx.world, id);
   REQUIRE(senses != nullptr);
-  REQUIRE(senses->kinds.size() == 1u);
-  REQUIRE(senses->has(ObservationKind::kSameRoom));
-  REQUIRE(senses->kinds.front() == ObservationKind::kSameRoom);
+  REQUIRE(senses->kinds.empty());
+  REQUIRE(senses->ranges.empty());
 
   const KnowledgeBase *knowledge = findKnowledge(fx.world, id);
   REQUIRE(knowledge != nullptr);
@@ -524,15 +528,17 @@ TEST_CASE("Variety is data: distinct authored definitions resolve distinctly",
   REQUIRE_FALSE(watcherDef->properties.senses.hearing);
   REQUIRE(watcherDef->properties.senses.hearingRange == 0.0f);
 
-  // D4's inertness, pinned against the exact data that could mislead:
-  // authored senses change nothing at runtime until SIM-040 wires them —
-  // the authored-senses threat's runtime Senses component is still the M1
-  // same-room set.
+  // SIM-040 D6: authored senses are wired at spawn — the runtime Senses
+  // component mirrors the definition's ThreatSenses (fail-closed per
+  // sense). The attacker authored vision (12 m) and hearing (6 m): both
+  // kinds are possessed, both ranges are the authored values.
   const Senses *attackerSenses = findSenses(fx.world, attackerId);
   REQUIRE(attackerSenses != nullptr);
-  REQUIRE(attackerSenses->kinds.size() == 1u);
+  REQUIRE(attackerSenses->kinds.size() == 2u);
   REQUIRE(attackerSenses->has(ObservationKind::kSameRoom));
-  REQUIRE(attackerSenses->kinds.front() == ObservationKind::kSameRoom);
+  REQUIRE(attackerSenses->has(ObservationKind::kHearing));
+  REQUIRE(attackerSenses->rangeFor(ObservationKind::kSameRoom) == 12.0f);
+  REQUIRE(attackerSenses->rangeFor(ObservationKind::kHearing) == 6.0f);
 
   // The runtime state resolves through the catalog, not through copied data:
   // both threats' definitions are exactly the catalog entries.
@@ -611,11 +617,13 @@ TEST_CASE("Resolver posture: character-family resolvers fail closed on "
   REQUIRE(findPsychologyState(fx.world, character) != nullptr);
   REQUIRE(findRelationshipMap(fx.world, character) != nullptr);
 
-  // The M1 senses ARE present on a threat: the same-room capability set
-  // (SIM-013 R3), resolved through the EntityId signature.
+  // The Senses component IS present on a threat (attached always, SIM-013
+  // R3) and resolves through the EntityId signature — but the fixture's
+  // stalker authors no senses, so the SIM-040 D6 mapping is fail-closed:
+  // empty kinds. Component presence is not capability possession.
   const Senses *senses = findSenses(fx.world, threat);
   REQUIRE(senses != nullptr);
-  REQUIRE(senses->has(ObservationKind::kSameRoom));
+  REQUIRE(senses->kinds.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -850,18 +858,22 @@ TEST_CASE("Determinism: mixed character/threat adds issue sequential ids",
 }
 
 // ---------------------------------------------------------------------------
-// Perceptual liveness (proposal D5's recorded consequence)
+// Perceptual liveness (SIM-039 proposal D5's recorded consequence,
+// authored-driven since SIM-040 D6)
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Perceptual liveness: a spawned threat is an M1 observer from day one",
+TEST_CASE("Perceptual liveness: an authored threat observes from spawn "
+          "through the shipped pipeline",
           "[threat]") {
   // The shipped perception and knowledge systems are component-based, not
   // kind-based: updatePerception collects every Senses holder, and the
   // ObservationMade handler writes every KnowledgeBase holder. So a threat
-  // with the spawn component set is a same-room observer through the
-  // existing pipeline — before SIM-040/041 exist. Every *acting* system
-  // stays character-guarded (that is SIM-043+'s territory); this test pins
-  // the observer side only.
+  // whose authored senses wired a capability (SIM-040 D6) is an observer
+  // through the existing pipeline from spawn. Every *acting* system stays
+  // character-guarded (that is SIM-043+'s territory); this test pins the
+  // observer side only. The fixture's neutral stalker authors no senses
+  // and observes nothing — the fail-closed half is pinned in the spawn
+  // and resolver-posture cases above and in test_threat_perception.cpp.
   Fixture fx;
   fx.world.environment().compile(fx.world.blueprint());
   // The ObservationMade -> KnowledgeBase handler is installed explicitly
@@ -870,11 +882,17 @@ TEST_CASE("Perceptual liveness: a spawned threat is an M1 observer from day one"
   // nothing and the KB stays empty.
   installKnowledge(fx.world);
 
+  ThreatProperties seeingProps;
+  seeingProps.senses.vision = true;
+  seeingProps.senses.visionRange = 10.0f;
+  const AgentDefinitionId seer =
+      addThreatDefinition(fx.world, "Seer", seeingProps);
+
   CharacterId hero;
   REQUIRE(spawnCharacter(fx.world, fx.guard, fx.roomA, Vec2{4.0f, 5.0f},
                          hero) == Status::kOk);
   ThreatId stalkerId;
-  REQUIRE(spawnThreat(fx.world, fx.stalker, fx.roomA, Vec2{6.0f, 5.0f},
+  REQUIRE(spawnThreat(fx.world, seer, fx.roomA, Vec2{6.0f, 5.0f},
                       stalkerId) == Status::kOk);
 
   updatePerception(fx.world);

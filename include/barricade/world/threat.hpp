@@ -55,8 +55,9 @@
 /// A threat spawns with the agent infrastructure M4 consumes: \c ThreatState
 /// (kind + definition reference), the standalone \c AgentState (location),
 /// the idle \c MovementState (SIM-012 R1 — always present, never detached),
-/// the same-room \c Senses (SIM-013 R3 — the M1 capability set; SIM-040
-/// wires the authored \c ThreatSenses through) and the empty \c KnowledgeBase
+/// the \c Senses mapped from the authored \c ThreatSenses (SIM-040 D6 —
+/// fail-closed per sense; a threat that authors no senses gets the empty
+/// component, attached and detecting nothing) and the empty \c KnowledgeBase
 /// (SIM-014 — always present, never detached; SIM-041 fills it). The
 /// character-family runtime components (\c PhysicalCondition, \c
 /// PsychologyState, \c RelationshipMap) are **not** attached: their modules'
@@ -72,17 +73,18 @@
 /// free functions taking \c WorldState& (SIM-003 access contract); no method
 /// runs the simulation. Perception, knowledge, objectives and actions belong
 /// to their own tickets' systems (SIM-040…045), not here. One consequence
-/// of the spawn component set is already live, though: the shipped M1
-/// perception and knowledge systems are component-based, not kind-based —
-/// a threat in a running simulation is a same-room observer from day one
-/// (\c ObservationMade flows, its \c KnowledgeBase fills and prunes through
-/// the existing pipeline; the \c Observation record shape was built with
-/// threats in mind — its observer/observed are \c EntityId's "that survive
-/// threats and world objects without change"). Every *acting* system
-/// (decision loop, movement, psychology) stays character-guarded until
-/// SIM-043+. SIM-040's threat perception (authored senses, ranges,
-/// detection) is still ahead — this is the M1 capability set doing what it
-/// always did.
+/// of the spawn component set is already live: the shipped M1 perception
+/// and knowledge systems are component-based, not kind-based — \c
+/// updatePerception collects every \c Senses holder and the \c
+/// ObservationMade handler writes every \c KnowledgeBase holder, so a
+/// threat whose authored senses wired any capability is an observer through
+/// the existing pipeline from spawn (\c ObservationMade flows, its \c
+/// KnowledgeBase fills and prunes; a threat that detects a character also
+/// emits \c ThreatDetected — SIM-040 D8; the \c Observation record shape
+/// was built with threats in mind — its observer/observed are \c EntityId's
+/// "that survive threats and world objects without change"). Every *acting*
+/// system (decision loop, movement, psychology) stays character-guarded
+/// until SIM-043+; detection remains detection (SIM-040 D9/D10).
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/status.hpp"
@@ -129,13 +131,15 @@ struct ThreatCapabilities {
 ///
 /// SIM-040's content ("vision, hearing hooks, detection range and target
 /// recognition... allow threat definitions to configure sensory
-/// capabilities"), shipped here as inert data because the ticket lists
-/// senses among SIM-039's definition content. **Nothing reads it yet**: the
-/// runtime \c Senses component carries the M1 same-room capability set until
-/// SIM-040 adds the observation kinds and wires these values through (the
-/// ranges' interpretation, validation against world geometry and the
-/// hearing/vision distinction are SIM-040's). Zero/false means "no such
-/// sense" — the fail-closed direction.
+/// capabilities"), shipped as data by SIM-039 and **read by \c spawnThreat
+/// since SIM-040** (D6): each sense is wired into the runtime \c Senses
+/// component iff its flag is true and its range is finite and positive —
+/// the mapping is fail-closed at the authoring boundary, and the garbage
+/// never reaches a detection gate. Vision feeds the \c kSameRoom rule's
+/// base range; hearing is the \c kHearing kind's radius (same-room, no
+/// sightline — the acoustic hook; full sound propagation is SIM-048's).
+/// Zero/false means "no such sense" — the fail-closed direction, enforced
+/// at spawn: a threat that authors nothing detects nothing.
 struct ThreatSenses {
   bool vision = false;        ///< The threat sees (SIM-040).
   float visionRange = 0.0f;   ///< Vision range in metres (SIM-040).
@@ -227,12 +231,13 @@ struct ThreatState {
 /// On success the entity is created through \c EntityRegistry (identity) and
 /// the spawn component set attaches through the \c enttRegistry() seam:
 /// \c ThreatState + the standalone \c AgentState (this module), the idle
-/// \c MovementState (SIM-012 R1), the same-room \c Senses (SIM-013 R3 — the
-/// M1 capability set; SIM-040 wires the authored \c ThreatSenses through)
-/// and the empty \c KnowledgeBase (SIM-014 — SIM-041 fills it). The
-/// character-family components are deliberately absent (this file's
-/// "Component set at spawn"). \c out receives the threat's id (the token's
-/// upcast to \c ThreatId is explicit — the raw values are identical).
+/// \c MovementState (SIM-012 R1), the \c Senses mapped from the authored
+/// \c ThreatSenses (SIM-040 D6 — fail-closed per sense; empty when
+/// nothing is authored) and the empty \c KnowledgeBase (SIM-014 — SIM-041
+/// fills it). The character-family components are deliberately absent
+/// (this file's "Component set at spawn"). \c out receives the threat's id
+/// (the token's upcast to \c ThreatId is explicit — the raw values are
+/// identical).
 ///
 /// \return \c Status::kOk on success; \c Status::kFailure on any invalid
 ///   input, with no state change.

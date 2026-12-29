@@ -663,7 +663,8 @@ TEST_CASE("Perception: the observables seam covers standalone AgentState "
   entt::entity handle{};
   REQUIRE(EntityRegistry::tokenToEntt(standalone, handle));
   registry.emplace<AgentState>(handle, AgentState{fx.room, {5.0f, 5.0f}});
-  registry.emplace<Senses>(handle, Senses{{ObservationKind::kSameRoom}});
+  registry.emplace<Senses>(
+      handle, Senses{{ObservationKind::kSameRoom}, {}});
 
   const std::vector<EntityId> observables = findObservables(world);
   REQUIRE(observables.size() == 1u);

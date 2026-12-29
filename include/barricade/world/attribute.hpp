@@ -237,8 +237,9 @@ constexpr float attributeFraction(AttributeValue value) noexcept {
 /// \brief The consumer-side normaliser: sanitise a hand-supplied fraction
 /// before a centred consumer formula reads it (SIM-036).
 ///
-/// The four public attribute-modifier functions (\c effectivePerceptionRange,
-/// \c movementSpeed, \c planningBoundsFor, \c exertionScale) take fractions
+/// The public attribute-modifier functions (\c effectivePerceptionRange,
+/// \c effectiveRangeFrom, \c movementSpeed, \c planningBoundsFor,
+/// \c exertionScale) take fractions
 /// as values — the same purity discipline as \c attributeFraction — so a
 /// caller can hand them anything. This is the one rule keeping that open
 /// door fail-closed:

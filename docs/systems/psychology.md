@@ -301,16 +301,19 @@ at `× 1.0f` exactly.
 ## The producer posture — what this is not
 
 SIM-033 ships the **channel**, not the producers. No perception→fear wiring
-exists: threat classification does not exist until SIM-039/040 (the
-`ThreatDetected` event has no production emitter — perception.md's posture
-is untouched), and the first-consumer rule says the channel lands with its
-first real producer, not before. Until then:
+exists yet: SIM-040 gave `ThreatDetected` its production emitter (the
+recognition channel — every threat→character detection emits it, every
+step), but the `accumulateFear` wiring stays deferred: the signal-magnitude
+policy is ruled nowhere (SIM-040 proposal D9), and the first-consumer rule
+says the channel lands with the ruling, not before. Until then:
 
 - **Scenario authors and tests drive `accumulateFear` directly** — the
   channel is the documented producer surface.
-- SIM-039/040 (threats) will classify danger and feed `accumulateFear`
-  with the classified magnitude; SIM-044 (attacks) raises fear through the
-  same channel when an agent is hurt.
+- SIM-040 (threats) **shipped the producer side**: danger is classified
+  (`ThreatState` × `CharacterState` at detection) and the event fires; the
+  magnitude ruling and the `accumulateFear` feed land with the ticket that
+  owns them (SIM-042 named, SIM-033 §3.8's cluster); SIM-044 (attacks)
+  raises fear through the same channel when an agent is hurt.
 - SIM-034 (group fear) **ships**: `updateGroupFear` propagates and reassures
   nearby characters' fear through the shipped rules and write path — it does
   not open a second write surface.
@@ -345,9 +348,11 @@ journal → identical state and event stream. No RNG, no clock.
   record carries the resolved context and the per-candidate relationship
   values. Fear's contribution stays visible through the damped risk raw —
   and now through the record's context field as well.
-- **SIM-039/040 (threats)**: the first production danger classification —
-  feeds `accumulateFear` with the classified magnitude; owns threat
-  perception.
+- **SIM-039/040 (threats)**: **shipped** — the first production danger
+  classification: SIM-040 gave `ThreatDetected` its emitter (every
+  threat-to-character detection fires it, every step) and owns threat
+  perception; the `accumulateFear` feed with the classified magnitude
+  lands with the magnitude ruling (SIM-042 named — SIM-040 proposal D9).
 - **SIM-044 (attacks)**: attacks raise fear through the same channel (and
   damage through condition's).
 - **SIM-069 (#72 — condition-driven objective selection)**: the decision

@@ -124,6 +124,16 @@ struct ActionFailed {
 };
 
 /// \brief A threat detected a character.
+///
+/// The recognition channel (SIM-040 D8): \c updatePerception publishes it
+/// beside the \c ObservationMade of every detection whose observer resolves
+/// through \c ThreatState and whose target through \c CharacterState — the
+/// kind checks are the payload's proof for the \c EntityId downcasts (only
+/// upcasts exist). Cadence: every detection, every step (repeated sightings
+/// re-emit; the fear model's "producers falling silent" semantics, SIM-033
+/// Q3). The fear wiring (\c accumulateFear) is deferred with a recorded
+/// rationale (SIM-040 D9) — the channel ends at the event until the
+/// magnitude ruling lands.
 struct ThreatDetected {
   ThreatId threat;   ///< The threat doing the detecting.
   CharacterId observer; ///< The character that was spotted.

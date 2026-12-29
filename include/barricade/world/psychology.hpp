@@ -50,14 +50,17 @@
 ///
 /// \par The producer question
 /// Fear producers arrive across M3. SIM-033 shipped the channel
-/// (\c accumulateFear) with scenario authors and tests as its drivers — no
-/// threat classification exists yet, and \c ThreatDetected has no emitter.
-/// SIM-034 adds the first automatic producer: \c updateGroupFear's social
-/// layer (group propagation and reassurance, below). The remaining automatic
-/// producers land where they belong — SIM-040/042's threat detection, SIM-044's
-/// attacks (the change map: SIM-033 proposal §3.8). This is the first-consumer
-/// rule applied exactly as SIM-032 applied it to authored starting
-/// condition.
+/// (\c accumulateFear) with scenario authors and tests as its drivers.
+/// SIM-034 added the first automatic producer: \c updateGroupFear's social
+/// layer (group propagation and reassurance, below). SIM-040 gave
+/// \c ThreatDetected its emitter — the recognition event fires on every
+/// threat-to-character detection — and shipped the first production danger
+/// classification, but the \c accumulateFear feed stays deferred: no
+/// signal-magnitude policy is ruled yet (SIM-040 proposal D9; the ruling
+/// lands with the objective ticket, SIM-042 named). The remaining automatic
+/// producer is SIM-044's attacks (the change map: SIM-033 proposal §3.8).
+/// This is the first-consumer rule applied exactly as SIM-032 applied it to
+/// authored starting condition.
 ///
 /// \par The decision seam
 /// \c fearFraction resolves the component's value to a [0, 1] fraction
@@ -71,8 +74,10 @@
 /// difference), which is why the modulation rides risk alone.
 ///
 /// \par Boundaries
-/// No perception→fear wiring (Q1/D14 — the observation-reading danger rule
-/// has no classification to read until SIM-039/040). Group effects ship as
+/// No perception→fear wiring yet (Q1/D14 — the classification now exists:
+/// SIM-040's \c ThreatDetected emitter fires per detection, but the fear
+/// feed waits for the magnitude ruling, SIM-040 proposal D9). Group effects
+/// ship as
 /// SIM-034's \c updateGroupFear (below); the system stays distinct from
 /// leadership (\c kLeadership, SIM-035/050) and relationships (SIM-035) — it
 /// reads neither. No fear in generation rules, planning or execution (SIM-037

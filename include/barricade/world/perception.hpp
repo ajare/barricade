@@ -7,8 +7,8 @@
 /// \par What this is
 /// The perception system's public surface: the \c ObservationKind capability
 /// enum, the \c Observation record, the per-agent \c Senses component, the
-/// observables seam (\c findObservables), the first detection rule
-/// (\c detectSameRoom) and the per-step system entry point
+/// observables seam (\c findObservables), the detection rules
+/// (\c detectSameRoom, \c detectHearing) and the per-step system entry point
 /// (\c updatePerception). Perception is the simulation's first step away
 /// from omniscience: agents never read world state through it — they
 /// receive \c Observation records, snapshots of what their senses admitted.
@@ -18,12 +18,13 @@
 /// capability an agent possesses (held in its \c Senses component), the
 /// detection rule that implements it (one free function per kind, dispatched
 /// fail-closed), and the \c reason recorded in the observation it produces
-/// (proposal R2). M1 ships exactly one kind, \c kSameRoom: same-room vision
-/// with a range limit and wall line-of-sight. Adding a kind is a two-place
+/// (proposal R2). M1 ships one kind, \c kSameRoom: same-room vision with a
+/// range limit and wall line-of-sight; SIM-040 adds \c kHearing: same-room
+/// acoustic detection by radius, no sightline. Adding a kind is a two-place
 /// change (enum member + \c kAllObservationKinds entry) plus its rule
 /// function; declaration order in the array is evaluation order, and R6
 /// makes that order the priority order (first kind wins per target per
-/// step).
+/// step — vision claims a target before hearing does).
 ///
 /// \par The pipeline
 /// \c updatePerception walks every entity that has \c Senses (observers are
@@ -61,17 +62,24 @@
 ///
 /// \par Scope boundaries
 /// M1: one observation kind, agents-only observables in practice, constant
-/// confidence, no knowledge storage, no cross-room sight, no senses beyond
-/// spawn-attached \c Senses. Threat-defined senses arrive with SIM-039/040;
-/// the observables seam (R1) and the kind-enum shape are the interfaces they
-/// reuse. See docs/systems/perception.md and
-/// docs/proposals/sim-013-basic-perception.md.
+/// confidence, no knowledge storage, no cross-room sight. SIM-040 added
+/// definition-authored senses: \c kHearing (same-room, radius-only) and the
+/// \c Senses range table (a per-kind authored base range — vision's
+/// \c kSameRoom gate reads it, defaulting to \c kPerceptionRange). Still
+/// out: cross-room detection of any kind, sound propagation and attenuation
+/// (SIM-048), lighting (SIM-054), graded confidence (SIM-030+). The
+/// observables seam (R1) and the kind-enum shape are the interfaces both
+/// waves reuse. See docs/systems/perception.md,
+/// docs/proposals/sim-013-basic-perception.md and
+/// docs/proposals/sim-040-threat-perception.md.
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/time.hpp"
 #include "barricade/core/vec2.hpp"
 
+#include <cmath>
 #include <iterator>
+#include <map>
 #include <vector>
 
 namespace barricade {
@@ -90,8 +98,17 @@ class WorldState; ///< Free functions below take it by reference only.
 /// and a kind missing from the array fails the static_assert below — no
 /// capability can be added silently.
 enum class ObservationKind {
-  kSameRoom, ///< Same-room vision: shared room, within \c kPerceptionRange,
-             ///< unobstructed line of sight (the room's walls block).
+  kSameRoom, ///< Same-room vision: shared room, within the observer's
+             ///< effective vision range, unobstructed line of sight (the
+             ///< room's walls block). The base range is the observer's
+             ///< \c Senses configuration for this kind, defaulting to \c
+             ///< kPerceptionRange (SIM-040 D1/D3).
+  kHearing, ///< Same-room hearing (SIM-040 D2): shared room, within the
+            ///< observer's authored hearing radius, **no line-of-sight
+            ///< requirement** — sound does not need a sightline. No acoustic
+            ///< model (cross-room, attenuation and noise are SIM-048's);
+            ///< the radius is the pure authored value (no attribute
+            ///< modulation — SIM-040 D5).
   kCount,    ///< Sentinel: the number of real kinds. Never possessed, never
              ///< evaluated — keeps kAllObservationKinds' completeness
              ///< compile-checked.
@@ -107,7 +124,7 @@ enum class ObservationKind {
 /// static_assert makes a forgotten entry a compile error, not a silent
 /// no-op.
 inline constexpr ObservationKind kAllObservationKinds[] = {
-    ObservationKind::kSameRoom};
+    ObservationKind::kSameRoom, ObservationKind::kHearing};
 
 static_assert(
     std::size(kAllObservationKinds) ==
@@ -153,23 +170,41 @@ inline constexpr float kAwarenessRangeWeight = 0.3f;
 /// that introduces noise — never a speculative read here.
 inline constexpr float kStealthVisibilityWeight = 0.3f;
 
-/// \brief The shared detection-range calculation (SIM-036 D6).
+/// \brief The shared detection-range calculation (SIM-036 D6, parameterised
+/// by SIM-040 D4).
 ///
-/// One function, two attributes — the ticket's "shared evaluation
-/// functions rather than scattered unrelated bonuses" taken literally for
-/// the detection domain: detection stays **one** range calculation with
-/// two inputs (observer awareness, observed stealth), never a stack of
-/// per-attribute bonuses. Each fraction is sanitised through
+/// One function, two attribute inputs, one authored base — the ticket's
+/// "shared evaluation functions rather than scattered unrelated bonuses"
+/// taken literally for the detection domain: detection stays **one** range
+/// calculation with two inputs (observer awareness, observed stealth) over
+/// a base range, never a stack of per-attribute bonuses. SIM-040 made the
+/// base a parameter so the authored \c ThreatSenses ranges feed the same
+/// calculation (\c detectSameRoom passes \c Senses::rangeFor's answer); the
+/// arithmetic order is unchanged, so the neutral case is preserved
+/// bit-for-bit at every base. Each fraction is sanitised through
 /// \c attributeFractionNormalised (non-finite → neutral: a NaN range
 /// would fail the gate **open** — \c separation > NaN is false for every
 /// target — so the normaliser's fail-closed branch matters here);
 /// finite out-of-range clamps to the bound.
 ///
 /// Pure and \c noexcept: no world, no geometry, no agent. At neutral/neutral
-/// the result is \c kPerceptionRange exactly (both terms \c × 1.0f), so
-/// pre-SIM-036 behaviour is the neutral case. The caller owns the gate's
-/// shape: the range test stays inclusive, and the non-finite-separation
-/// fail-closed gate is unchanged.
+/// the result is \c baseRange exactly (both terms \c × 1.0f), so the neutral
+/// anchor is a theorem about this function at any base. The caller owns the
+/// gate's shape: the range test stays inclusive, and the non-finite-
+/// separation fail-closed gate is unchanged.
+float effectiveRangeFrom(float baseRange, float awarenessFraction,
+                         float stealthFraction) noexcept;
+
+/// \brief The shared detection-range calculation at the default base
+/// (SIM-036 D6).
+///
+/// A thin delegation to \c effectiveRangeFrom with \c kPerceptionRange as
+/// the base — bit-identical to the pre-SIM-040 function (the arithmetic
+/// order is preserved), so every SIM-036 pin rides on unchanged and the
+/// neutral/neutral → \c kPerceptionRange guarantee is the base's. The
+/// vision rule reads its base through \c Senses::rangeFor (D1/D3); this
+/// name stays for the default-base callers and the pins that name the M1
+/// constant.
 float effectivePerceptionRange(float awarenessFraction,
                                float stealthFraction) noexcept;
 
@@ -221,16 +256,24 @@ struct Observation {
 ///
 /// The runtime component attached by \c spawnCharacter with
 /// \c { kSameRoom } for every character — the \c MovementState precedent
-/// (always present, never detached). The system's observer set is exactly
-/// "entities that have \c Senses": observers are those who have senses, not
-/// characters by type check. Definition-level authoring of senses is
-/// deferred to SIM-039/040; the component is the stable runtime interface
-/// either way, and leaves room for runtime limitations (SIM-032) to
-/// subtract capabilities without re-authoring definitions.
+/// (always present, never detached) — and by \c spawnThreat with the
+/// runtime senses mapped from the definition's authored \c ThreatSenses
+/// (SIM-040 D6; a threat that authors no senses gets the component with
+/// empty kinds — attached, never detached, and it detects nothing). The
+/// system's observer set is exactly "entities that have \c Senses":
+/// observers are those who have senses, not characters by type check.
 struct Senses {
   /// The kinds this agent can observe with. Iteration order is never
   /// significant: the system walks \c kAllObservationKinds and asks \c has.
   std::vector<ObservationKind> kinds;
+
+  /// The authored base range per kind, in metres (SIM-040 D3). One entry
+  /// per kind whose range is authored; absent kinds take \c rangeFor's
+  /// per-kind default. Characters attach no entries (default vision
+  /// range); threats attach the authored \c ThreatSenses ranges at spawn.
+  /// Closed-key: the key domain is \c ObservationKind, so adding a kind
+  /// with an authored radius is a data change, not a struct change.
+  std::map<ObservationKind, float> ranges;
 
   /// \brief True iff \c kind is among the possessed capabilities.
   bool has(ObservationKind kind) const noexcept {
@@ -240,6 +283,31 @@ struct Senses {
       }
     }
     return false;
+  }
+
+  /// \brief The base range this agent's \c kind gate uses, fail-closed
+  /// (SIM-040 D3).
+  ///
+  /// The one lookup the range gates read, and the fail-closed policy in one
+  /// place:
+  ///
+  /// - **absent entry** → the per-kind default: \c kSameRoom → \c
+  ///   kPerceptionRange (characters keep the M1 gate bit-for-bit); any
+  ///   other kind → 0.0f (a kind with no authored radius detects nothing —
+  ///   a default-wide ear would not be fail-closed);
+  /// - **present, finite** → the value, used as-is;
+  /// - **present, non-finite** → 0.0f. The range gate is \c separation >
+  ///   effectiveRange → skip; a non-finite effective range makes every
+  ///   comparison false and fails the gate **open** — garbage senses would
+  ///   detect everything. The sanitisation here keeps the gate shut no
+  ///   matter what the seam injected (the spawn mapping is the primary
+  ///   boundary; this is the second belt).
+  float rangeFor(ObservationKind kind) const noexcept {
+    const auto it = ranges.find(kind);
+    if (it == ranges.end()) {
+      return kind == ObservationKind::kSameRoom ? kPerceptionRange : 0.0f;
+    }
+    return std::isfinite(it->second) ? it->second : 0.0f;
   }
 };
 
@@ -296,16 +364,40 @@ bool hasLineOfSight(const WorldState &world, RoomId room, const Vec2 &from,
 /// The observer must resolve through
 /// \c findAgent; targets come from \c findObservables in ascending token
 /// order. A target is a candidate iff it is not the observer, shares the
-/// observer's room, lies within \c kPerceptionRange (inclusive), and the
-/// sightline is unobstructed (\c hasLineOfSight). Non-finite separations —
-/// reachable only by injecting positions through the entt seam, every
-/// public write path rejecting them — fail the range gate **closed**.
+/// observer's room, lies within the observer's effective vision range
+/// (inclusive — \c Senses::rangeFor's base through \c
+/// effectiveRangeFrom; SIM-040 D1/D4), and the sightline is unobstructed
+/// (\c hasLineOfSight). Non-finite separations — reachable only by
+/// injecting positions through the entt seam, every public write path
+/// rejecting them — fail the range gate **closed**.
 ///
 /// Output: candidate records with the geometry fields filled; \c time,
 /// \c confidence and \c reason carry their defaults until the system stamps
 /// them (R5).
 std::vector<Observation> detectSameRoom(const WorldState &world,
                                         EntityId observer);
+
+/// \brief The \c kHearing rule: candidates detected by same-room hearing
+/// (SIM-040 D2).
+///
+/// The acoustic hook, in R4's shape: pure, read-only, fail-safe, candidate
+/// records out. The observer must resolve through \c findAgent; its radius
+/// is \c Senses::rangeFor's answer for \c kHearing — the pure authored
+/// value, no attribute modulation (D5) — and a missing component, an
+/// absent/zero/non-finite radius answers **empty** (fail-closed: there is
+/// no default-wide ear). Targets come from \c findObservables in ascending
+/// token order. A target is a candidate iff it is not the observer, shares
+/// the observer's room, and lies within the radius (inclusive). **No line
+/// of sight test** — sound does not need a sightline; a wall around a
+/// corner does not muffle a room. No acoustic model (cross-room,
+/// attenuation, noise are SIM-048's). Non-finite separations fail the gate
+/// **closed**, as everywhere.
+///
+/// Output: candidate records with the geometry fields filled; \c time,
+/// \c confidence and \c reason carry their defaults until the system stamps
+/// them (R5).
+std::vector<Observation> detectHearing(const WorldState &world,
+                                       EntityId observer);
 
 // ---------------------------------------------------------------------------
 // The system
@@ -321,6 +413,19 @@ std::vector<Observation> detectSameRoom(const WorldState &world,
 /// that no earlier kind already claimed for that target (R6: first kind
 /// wins, one observation per observer/target pair per step) are stamped
 /// (R5) and published as \c ObservationMade.
+///
+/// **Recognition (SIM-040 D8)**: after each published \c ObservationMade,
+/// the system classifies the pair — when the observer resolves through
+/// \c ThreatState and the target through \c CharacterState, it also
+/// publishes \c ThreatDetected (the event's first real emitter; the kind
+/// checks are what justify the \c EntityId → \c ThreatId/\c CharacterId
+/// downcasts). The classification gates an **extra** event, never a
+/// detection: the observer set stays component-driven (R3), and the rules'
+/// target set stays the observables seam (D11). Cadence: every detection,
+/// every step — repeated sightings re-emit, matching the fear model's
+/// documented "producers falling silent" semantics (SIM-033 Q3). The fear
+/// wiring (\c accumulateFear) is deferred with a recorded rationale (SIM-040
+/// D9).
 ///
 /// The system **only reads** world state and publishes: it stores no
 /// knowledge (SIM-014's job), mutates no agent state, and consumes no

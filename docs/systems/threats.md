@@ -57,11 +57,14 @@ Threat *types* are authored data, never entities, and they live in the
     fail-closed direction (a threat that can do nothing until authored);
     the flags are *permissions, never obligations* — a system reading an
     unset flag degrades, it does not fail.
-  - `senses` — `ThreatSenses`: vision/hearing booleans + ranges. **Inert
-    until SIM-040**: `ObservationKind` has exactly one member today
-    (`kSameRoom`), and the ranges' interpretation, geometry validation and
-    the detection-vs-selection split are SIM-040's (the ticket lists senses
-    among SIM-039's definition *content*; the wiring is SIM-040's).
+  - `senses` — `ThreatSenses`: vision/hearing booleans + ranges. **Read by
+    `spawnThreat` since SIM-040** (proposal D6): a sense is wired into the
+    runtime `Senses` component iff its flag is true and its range is finite
+    and positive — the mapping is fail-closed at the authoring boundary,
+    and a threat that authors nothing detects nothing. Vision feeds the
+    `kSameRoom` rule's base range; hearing is the `kHearing` kind's radius
+    (same-room, no sightline). No geometry validation is needed: the
+    same-room rules bound the domain (SIM-040 D7).
   - *Behaviour configuration* has no member yet — the one-member-per-ticket
     doctrine (the `CharacterProperties` precedent: the struct gains exactly
     one member per content type, when its ticket lands) defers it to SIM-042,
@@ -125,7 +128,7 @@ always-present-never-detached discipline of the character spawn:
 | `ThreatState` | ✅ | kind marker + definition reference |
 | `AgentState` | ✅ | standalone location (the `findAgent` reserved shape) |
 | `MovementState` | ✅ | idle (SIM-012 R1); SIM-043 drives threat movement |
-| `Senses` | ✅ | `{kSameRoom}` — the M1 capability set (SIM-013 R3); SIM-040 wires the authored `ThreatSenses` through |
+| `Senses` | ✅ | mapped from the authored `ThreatSenses` at spawn (SIM-040 D6 — fail-closed per sense; empty when nothing is authored; always attached, never detached) |
 | `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041 — "give each threat a KnowledgeBase" — adds threat-specific content |
 
 The character-family runtime components are **deliberately absent**:
@@ -146,14 +149,18 @@ The character-family runtime components are **deliberately absent**:
 **Perceptually live from spawn.** The shipped M1 perception and knowledge
 systems are component-based, not kind-based: `updatePerception` collects
 every `Senses` holder, and the `ObservationMade` handler writes every
-`KnowledgeBase` holder. A threat in a running simulation is therefore a
-same-room observer from day one — observations flow into its
-`KnowledgeBase` through the existing pipeline (the `Observation` record
-shape was built with threats in mind: its observer/observed are `EntityId`s
-that "survive threats and world objects without change"). Every *acting*
-system (decision loop, movement, psychology) stays character-guarded until
-SIM-043+. SIM-040's threat perception (authored senses, ranges, detection)
-is still ahead — this is the M1 capability set doing what it always did.
+`KnowledgeBase` holder. A threat whose authored senses wired a capability
+(SIM-040) is therefore an observer through the existing pipeline from
+spawn — observations flow into its `KnowledgeBase`, and a threat that
+detects a character also emits `ThreatDetected` (the recognition channel;
+SIM-040 D8). The `Observation` record shape was built with threats in
+mind: its observer/observed are `EntityId`s that "survive threats and
+world objects without change". Every *acting* system (decision loop,
+movement, psychology) stays character-guarded until SIM-043+; detection
+remains detection — no selection, no pursuit. SIM-039's original
+"same-room observer from day one" consequence is now authored-driven: a
+threat that authors no senses observes nothing (the fail-closed half of
+the mapping).
 
 ## Resolvers: one signature, both kinds
 
@@ -179,11 +186,13 @@ validate-first battery are order-independent reads.
 
 ## Boundaries
 
-- **Behaviour is not here.** Perception (SIM-040 — threat-specific senses
-  and detection; the M1 same-room pipeline already observes threats, above),
-  knowledge content (SIM-041), objective generation (SIM-042), planning and
-  movement driving (SIM-043), attacks (SIM-044), hiding (SIM-045) are their
-  own systems; this module ships the data they read, nothing more.
+- **Behaviour is not here.** Perception ships as the module's data +
+  SIM-040's system-side wiring (authored `ThreatSenses` → runtime
+  `Senses`, `kHearing`, the `ThreatDetected` emitter —
+  [perception.md](perception.md)); knowledge content (SIM-041), objective
+  generation (SIM-042), planning and movement driving (SIM-043), attacks
+  (SIM-044), hiding (SIM-045) are their own systems; this module ships the
+  data they read, nothing more.
 - **No scenario/blueprint authoring yet.** SIM-038's D3 ("No threats slot")
   reserved nothing for threats in the scenario format — they enter as new
   executable constructs, and the fail-closed loader covers the interim.
