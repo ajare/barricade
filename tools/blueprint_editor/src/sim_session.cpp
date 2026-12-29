@@ -6,6 +6,7 @@
 #include "barricade/world/room.hpp"
 
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -530,11 +531,35 @@ scenario::LoadResult SimSession::loadScenario(const std::string &path) {
         static_cast<ConditionValue>(instance.state.health),
         static_cast<ConditionValue>(instance.state.fatigue)};
     placement.objectives = instance.objectives;
+    placement.fromScenario = true;
     placements_.push_back(std::move(placement));
   }
   // The world builds at the next apply — with the scenario's seed and the
   // whole cast re-applied from these specs (recompile discipline).
   return result;
+}
+
+/// The turn limit a freshly begun authoring session holds (SIM-092): the
+/// bundled scenarios' value — inside the loader's 1..1000000 range, so a
+/// from-scratch export round-trips without the author touching it.
+constexpr int kAuthoringDefaultTurnLimit = 300;
+
+void SimSession::beginScenarioAuthoring() {
+  // Authoring starts from nothing but the document: the world, the cast,
+  // the definitions, the relationships, the run evidence, the seed, the
+  // walk, the collector and the turn log all drop (SIM-092's rule — the
+  // geometry is the shell's buffer, not the session's, and survives).
+  reset();
+  scenario::ScenarioDocument document;
+  document.seed = kDefaultSimulationSeed;
+  document.turnLimit = kAuthoringDefaultTurnLimit;
+  scenario_ = document;
+  // The recorded-fidelity pairing loadScenario makes: the document's seed
+  // and the session's world seed move together.
+  worldSeed_ = document.seed;
+  // The tracker sizes to the (zero) instances, like the load path —
+  // apply re-sizes it for the fresh world as the cast arrives.
+  tracking_.emplace(document.instances.size());
 }
 
 void SimSession::reapplyPlacements(const EditBuffer &buffer) {
@@ -894,6 +919,15 @@ Status SimSession::setScenarioSeed(std::uint64_t seed) {
   if (!scenario_.has_value()) {
     return Status::kFailure; // Fail-safe: nothing touched.
   }
+  // The scenario format reads the seed back as a *signed* 64-bit integer,
+  // so a value above INT64_MAX would round-trip to a negative number and
+  // be rejected on load. Refuse it here rather than store a seed that
+  // cannot be reloaded (the widget surfaces the refusal).
+  constexpr std::uint64_t kMaxSeed =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  if (seed > kMaxSeed) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
   // The recorded-fidelity pairing loadScenario makes: the document's seed
   // and the session's world seed move together — the next apply builds the
   // world at the new seed (today's runs are seed-independent; SIM-038
@@ -914,6 +948,22 @@ Status SimSession::setScenarioTurnLimit(int turnLimit) {
     return Status::kFailure;
   }
   scenario_->turnLimit = turnLimit;
+  return Status::kOk;
+}
+
+Status SimSession::setScenarioName(std::string name) {
+  if (!scenario_.has_value()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  scenario_->name = std::move(name);
+  return Status::kOk;
+}
+
+Status SimSession::setScenarioNotes(std::string notes) {
+  if (!scenario_.has_value()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  scenario_->notes = std::move(notes);
   return Status::kOk;
 }
 
@@ -997,10 +1047,11 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
     if (placement.objectives.empty()) {
       // Belt-and-braces (house convention): the loader refuses an instance
       // that holds no objective ("must hold at least one objective").
-      // Today unreachable — the only zero-objective source (placeAgent)
-      // also leaves the room name empty, so the check above fires first —
-      // but the exported-file-always-loads guarantee should rest on this
-      // guard, not on the room check happening to catch it.
+      // placeAgent seeds a default "stay", so a hand-placed agent always
+      // holds at least one, and a scenario placement always carries the
+      // document's — the guard fires only if every objective is removed.
+      // The exported-file-always-loads guarantee should rest on this
+      // guard, not on another check happening to catch it.
       result.errors.push_back(
           where + ": no objectives (the format requires at least one)");
     }
@@ -1038,9 +1089,10 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
     // targeting its own instance — and the follow-target reference the
     // loader does not check but the runner's world-build enforces (an
     // unknown follow target errors the build, so the writer never emits
-    // one). The pairing and self-follow checks are belt-and-braces: the
-    // loader guarantees both at load, and no API edits a placement's
-    // objectives.
+    // one). addPlacementObjective validates the label and the pairing at
+    // authoring (SIM-093), so the label and pairing checks are now
+    // belt-and-braces nets; the follow-target check is the live one —
+    // removeAgent can dangle it.
     std::map<std::string, bool> labelSeen;
     for (const scenario::Objective &objective : placement.objectives) {
       scenario::Objective exported = objective;
@@ -1213,13 +1265,32 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
   if (!ok(s)) {
     return s; // Validation failure: nothing appended.
   }
-  // A manual placement: no room name (the index is authoritative) and no
-  // scenario objectives — the fields scenario loading fills (SIM-089).
+  // A manual placement: the room name is derived from the compiled
+  // blueprint (SIM-096). Export refuses an instance without a room name
+  // and the scenario loader matches instances to rooms by name, so a
+  // placement must carry the name the blueprint issued for that room —
+  // otherwise a from-scratch scenario could never export. Objectives are
+  // not loaded from a document here (scenario loading fills those,
+  // SIM-089); the placement instead starts with a default "stay"
+  // objective, so a hand-placed agent is never objective-less.
+  const RoomDefinition *roomDef =
+      report_.blueprint.room(report_.roomIds[bufferRoom]);
   placements_.push_back(AgentPlacement{
-      std::move(label), bufferRoom, std::string(), position, definition,
-      AgentStateSeed{}, std::vector<scenario::Objective>{},
+      std::move(label), bufferRoom,
+      roomDef != nullptr ? roomDef->name() : std::string(), position,
+      definition, AgentStateSeed{}, std::vector<scenario::Objective>{},
       std::vector<ObjectiveId>{}, character, true, std::string(),
-      std::string()});
+      std::string(), false});
+  // The default idle objective: a hand-placed agent starts holding a
+  // "stay" objective, so it is never objective-less — the scenario
+  // format's ≥1-objective rule, honored at the authoring layer. It joins
+  // the spec like any authored objective and is re-issued at the next
+  // compile; the id slot starts invalid (pass 1 resets it, pass 2 fills
+  // it). kStay pairs with a kNone target, so no resolution is needed.
+  placements_.back().objectives.push_back(scenario::Objective{
+      /*label=*/"stay", /*type=*/scenario::ObjectiveKind::kStay,
+      /*target=*/scenario::Target{}});
+  placements_.back().objectiveIds.push_back(invalidId<ObjectiveId>());
   // Apply the seed at initial spawn too (SIM-075): a no-op today — the
   // default seed equals the fresh-spawn component values (calm/healthy),
   // so every delta is zero and nothing publishes — but it keeps the
@@ -1229,6 +1300,40 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
   // PsychologyState::calm()/PhysicalCondition::healthy(), this is what
   // keeps spec and live honest without a recompile.
   applySeed(*world_, character, placements_.back().seed);
+  return Status::kOk;
+}
+
+Status SimSession::setPlacementLabel(std::size_t placementIndex,
+                                     std::string label) {
+  if (placementIndex >= placements_.size()) {
+    return Status::kFailure;
+  }
+  // Pure spec edit: the label is a display name read back for rendering
+  // (the agent list, the logs). No world contact, no recompile — the next
+  // frame's list reads the new label. Empty is allowed (the list renders
+  // it as "<agent>"), matching the diagnostic-label posture.
+  placements_[placementIndex].label = std::move(label);
+  return Status::kOk;
+}
+
+Status SimSession::setPlacementDefinition(std::size_t placementIndex,
+                                          std::size_t definition) {
+  if (placementIndex >= placements_.size()) {
+    return Status::kFailure;
+  }
+  // The same guard placeAgent applies to its definition argument: an
+  // authored index must exist and not be tombstoned; kNoCharacterDefinition
+  // (the shared Observer) is always allowed.
+  if (definition != kNoCharacterDefinition &&
+      (definition >= definitions_.size() ||
+       definitions_[definition].deleted)) {
+    return Status::kFailure;
+  }
+  // Pure spec edit: the live character keeps its spawn-time definition
+  // until the next apply re-spawns from the new one (the compile-bound
+  // discipline — the catalog is immutable per world). The use-count that
+  // guards definition deletion counts specs, so it follows automatically.
+  placements_[placementIndex].definition = definition;
   return Status::kOk;
 }
 
@@ -1260,6 +1365,193 @@ Status SimSession::seedState(std::size_t placementIndex,
   }
   placements_[placementIndex].seed = seed;
   applySeed(*world_, placement.character, seed);
+  return Status::kOk;
+}
+
+Status SimSession::addPlacementObjective(const EditBuffer &buffer,
+                                         std::size_t placementIndex,
+                                         scenario::Objective objective) {
+  if (placementIndex >= placements_.size()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  AgentPlacement &placement = placements_[placementIndex];
+
+  // Validation mirrors the loader (SIM-093's contract): the label
+  // non-empty and unique within the instance, the type from the closed
+  // four-kind vocabulary (the enum's declared range — a cast garbage
+  // value cannot ride), and the target paired with the type exactly
+  // (targetPairsWithType — the engine's ObjectiveTargetOf table). The
+  // UI cannot emit a mismatch; the check is defence in depth, and a
+  // rejection leaves the spec exactly as it was.
+  if (objective.label.empty()) {
+    return Status::kFailure;
+  }
+  for (const scenario::Objective &existing : placement.objectives) {
+    if (existing.label == objective.label) {
+      return Status::kFailure;
+    }
+  }
+  if (objective.type < scenario::ObjectiveKind::kMoveToLocation ||
+      objective.type > scenario::ObjectiveKind::kInvestigate) {
+    return Status::kFailure;
+  }
+  const bool paired =
+      (objective.type == scenario::ObjectiveKind::kMoveToLocation &&
+       objective.target.kind == scenario::TargetKind::kRoom) ||
+      (objective.type == scenario::ObjectiveKind::kFollow &&
+       objective.target.kind == scenario::TargetKind::kInstance) ||
+      (objective.type == scenario::ObjectiveKind::kStay &&
+       objective.target.kind == scenario::TargetKind::kNone) ||
+      (objective.type == scenario::ObjectiveKind::kInvestigate &&
+       objective.target.kind == scenario::TargetKind::kPoint);
+  if (!paired) {
+    return Status::kFailure;
+  }
+
+  // The spec is the source of truth: the objective joins it first —
+  // export writes instances[] from it, and every compile re-issues it.
+  placement.objectives.push_back(std::move(objective));
+
+  // The world mirror (SIM-093): a spawned placement's new objective
+  // inserts into the manager now, through the session's own issuance
+  // path — the same target resolution as pass 2, so the live set and
+  // the spec agree immediately. An unspawned placement is spec-only:
+  // the objective lands at the next compile, like the definition edits.
+  if (placement.spawned && placement.character.valid() && world_ != nullptr) {
+    // objectiveIds stays index-parallel (pass 1's discipline, applied at
+    // the edit): the new slot starts invalid and fills on success.
+    placement.objectiveIds.resize(placement.objectives.size(),
+                                  invalidId<ObjectiveId>());
+    const std::size_t slot = placement.objectives.size() - 1;
+    const scenario::Objective &authored = placement.objectives[slot];
+
+    // The room-name map and the label map, built exactly as pass 2
+    // builds them (first wins; the house resolution rule — the buffer
+    // permits duplicate names, the editor resolves the first).
+    std::map<std::string, std::size_t> roomIndexByName;
+    for (std::size_t i = 0; i < buffer.rooms().size(); ++i) {
+      roomIndexByName.emplace(buffer.rooms()[i].name, i);
+    }
+    std::map<std::string, CharacterId> characterByLabel;
+    for (const AgentPlacement &other : placements_) {
+      if (other.spawned && other.character.valid()) {
+        characterByLabel.emplace(other.label, other.character);
+      }
+    }
+
+    ObjectiveTarget target;
+    bool resolved = true;
+    switch (authored.target.kind) {
+    case scenario::TargetKind::kRoom: {
+      // The runner's roomByName held only rooms the world actually
+      // handed ids for; a skipped room reads as unknown here too.
+      const auto roomIt = roomIndexByName.find(authored.target.room);
+      const bool roomKnown =
+          roomIt != roomIndexByName.end() &&
+          roomIt->second < report_.roomIds.size() &&
+          report_.roomIds[roomIt->second].valid();
+      if (!roomKnown) {
+        flagObjectiveError(
+            placement, "objective \"" + authored.label +
+                           "\": unknown target room \"" +
+                           authored.target.room + "\"");
+        resolved = false;
+      } else {
+        target = RoomTarget{report_.roomIds[roomIt->second]};
+      }
+      break;
+    }
+    case scenario::TargetKind::kPoint:
+      target = PointTarget{
+          Vec2(static_cast<float>(authored.target.x),
+               static_cast<float>(authored.target.y))};
+      break;
+    case scenario::TargetKind::kInstance: {
+      const auto targetIt = characterByLabel.find(authored.target.instance);
+      if (targetIt == characterByLabel.end()) {
+        flagObjectiveError(
+            placement,
+            "objective \"" + authored.label + "\": unknown follow target \"" +
+                authored.target.instance + "\"");
+        resolved = false;
+      } else {
+        target = EntityTarget{targetIt->second};
+      }
+      break;
+    }
+    case scenario::TargetKind::kNone:
+      target = StayTarget{};
+      break;
+    }
+
+    if (resolved) {
+      ObjectiveDefinition definition;
+      definition.type = scenarioEngineType(authored.type);
+      ObjectiveId issued;
+      // The session's own issuance path — the player source, the runner's
+      // priority (the manager's capacity rule reads it: a full set
+      // refuses rather than evicting).
+      const ObjectiveInsertResult inserted = issueObjective(
+          placementIndex, definition, target, kPlayerOrderPriority, issued);
+      if (inserted != ObjectiveInsertResult::kInserted) {
+        // Keep-and-flag: the spec holds the objective, the flag names
+        // why it is not live. First failure wins (flagObjectiveError's
+        // rule); the remaining objectives still attempt at the next
+        // compile.
+        flagObjectiveError(placement,
+                           "objective \"" + authored.label +
+                               "\": insertion failed");
+      } else {
+        placement.objectiveIds[slot] = issued;
+      }
+    }
+  }
+  return Status::kOk;
+}
+
+Status SimSession::removePlacementObjective(std::size_t placementIndex,
+                                            std::size_t objectiveIndex) {
+  if (placementIndex >= placements_.size()) {
+    return Status::kFailure; // Fail-safe: nothing touched.
+  }
+  AgentPlacement &placement = placements_[placementIndex];
+  if (objectiveIndex >= placement.objectives.size()) {
+    return Status::kFailure;
+  }
+  const scenario::Objective removed = placement.objectives[objectiveIndex];
+
+  // The world mirror: abandon the issued holding (kExplicit — the
+  // holder, the session, ended it deliberately; the manager erases the
+  // holding). Best-effort: an id the manager no longer holds (a refused
+  // issuance's invalid token, a dead owner) has nothing to remove — the
+  // spec drop is authoritative, and the next compile re-issues from the
+  // spec either way.
+  if (placement.spawned && placement.character.valid() && world_ != nullptr &&
+      objectiveIndex < placement.objectiveIds.size() &&
+      placement.objectiveIds[objectiveIndex].valid()) {
+    world_->objectives().abandonObjective(
+        *world_, placement.objectiveIds[objectiveIndex],
+        ObjectiveAbandonReason::kExplicit);
+  }
+
+  placement.objectives.erase(placement.objectives.begin() +
+                             static_cast<std::ptrdiff_t>(objectiveIndex));
+  if (objectiveIndex < placement.objectiveIds.size()) {
+    placement.objectiveIds.erase(placement.objectiveIds.begin() +
+                                 static_cast<std::ptrdiff_t>(objectiveIndex));
+  }
+
+  // The flag is a compile record: clear it when it named the removed
+  // objective (every flag site's message starts "objective \"<label>\":"),
+  // or when nothing is held anymore (the struct's documented invariant).
+  const std::string named = "objective \"" + removed.label + "\":";
+  if (!placement.objectiveError.empty() &&
+      placement.objectiveError.compare(0, named.size(), named) == 0) {
+    placement.objectiveError.clear();
+  }
+  if (placement.objectives.empty()) {
+    placement.objectiveError.clear();
+  }
   return Status::kOk;
 }
 
@@ -1374,7 +1666,7 @@ void SimSession::onRoomRemoved(std::size_t removedRoomIndex) {
     // placement's discipline. A scenario placement whose room was removed
     // flags ("unknown room") at the next apply instead of dropping: no
     // piece of the scenario's cast vanishes silently.
-    if (!placement.roomName.empty()) {
+    if (placement.fromScenario) {
       oldToNew[i] = kept.size();
       kept.push_back(std::move(placement));
       continue;

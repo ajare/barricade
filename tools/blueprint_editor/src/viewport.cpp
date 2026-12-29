@@ -486,6 +486,7 @@ void renderViewportPanel(AppState &state) {
             state.selectedRoom = room;
             state.selectedDoor = -1;
             state.selectedWall = -1;
+            state.selectedAgent = -1;
           } else {
             in.mode = ViewportInteraction::kNone;
           }
@@ -545,6 +546,12 @@ void renderViewportPanel(AppState &state) {
       int agent = -1;
       if (agentAt(mouse, agent)) {
         state.selectedAgent = state.selectedAgent == agent ? -1 : agent;
+        if (state.selectedAgent >= 0) {
+          // Mutually exclusive: selecting an agent clears any geometry pick.
+          state.selectedRoom = -1;
+          state.selectedDoor = -1;
+          state.selectedWall = -1;
+        }
         state.statusMessage =
             state.selectedAgent >= 0
                 ? "agent " + std::to_string(agent) + " selected"
@@ -567,6 +574,11 @@ void renderViewportPanel(AppState &state) {
             if (ok(placed)) {
               state.selectedAgent =
                   static_cast<int>(state.session.placements().size()) - 1;
+              // Mutually exclusive: placing auto-selects the agent, clearing
+              // any geometry pick.
+              state.selectedRoom = -1;
+              state.selectedDoor = -1;
+              state.selectedWall = -1;
               state.statusMessage =
                   "agent placed in room " + std::to_string(room);
               if (definition != kNoCharacterDefinition) {
@@ -603,6 +615,7 @@ void renderViewportPanel(AppState &state) {
         if (wall >= 0) {
           state.selectedRoom = -1;
           state.selectedDoor = -1;
+          state.selectedAgent = -1;
           state.statusMessage = "wall " + std::to_string(wall) + " selected";
         } else {
           // No wall near: fall back to room picking, exactly as the
@@ -611,6 +624,7 @@ void renderViewportPanel(AppState &state) {
           state.selectedRoom = picked;
           if (picked >= 0) {
             state.selectedDoor = -1;
+            state.selectedAgent = -1;
             state.statusMessage =
                 "room " + std::to_string(picked) + " selected";
           } else {
@@ -650,6 +664,7 @@ void renderViewportPanel(AppState &state) {
             state.selectedDoor =
                 static_cast<int>(state.buffer.doorCount()) - 1;
             state.selectedWall = -1;
+            state.selectedAgent = -1;
             state.bufferDirty = true;
             state.fileDirty = true;
           }
@@ -660,6 +675,7 @@ void renderViewportPanel(AppState &state) {
           if (picked >= 0) {
             state.selectedDoor = -1;
             state.selectedWall = -1;
+            state.selectedAgent = -1;
           }
         }
       }
@@ -872,8 +888,32 @@ void renderViewportPanel(AppState &state) {
                             kRoomOutlineSelected);
       }
 
-      // Compiled door markers, coloured by live status.
-      for (const DoorRuntime &door : state.env().doorsRuntime()) {
+      // The selected door is a buffer index; in this view it maps to a
+      // runtime door through the last compile's report, and only while the
+      // mapping is fresh (the same discipline as the Inspector's status
+      // toggle). A stale or skipped selection has no runtime door to
+      // highlight — the stale walls and the Inspector explain that state.
+      int runtimeSelected = -1;
+      if (state.selectedDoor >= 0 && state.compiled && !state.bufferDirty) {
+        const std::size_t bd = static_cast<std::size_t>(state.selectedDoor);
+        if (bd < state.report().doorRuntimeIndices.size()) {
+          const std::size_t ri = state.report().doorRuntimeIndices[bd];
+          if (ri != kNoRuntimeIndex && ri < state.env().doorsRuntime().size()) {
+            runtimeSelected = static_cast<int>(ri);
+          }
+        }
+      }
+
+      // Compiled door markers, coloured by live status. The selected door
+      // is skipped here and drawn last in the selection colour, mirroring
+      // the selected-wall treatment.
+      const std::vector<DoorRuntime> &runtimeDoors =
+          state.env().doorsRuntime();
+      for (std::size_t i = 0; i < runtimeDoors.size(); ++i) {
+        if (static_cast<int>(i) == runtimeSelected) {
+          continue;
+        }
+        const DoorRuntime &door = runtimeDoors[i];
         if (door.wallIndex >= walls.size()) {
           continue; // Defensive; compile keeps indices in range.
         }
@@ -888,6 +928,23 @@ void renderViewportPanel(AppState &state) {
         dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
                     color, 5.0f);
         dl->AddCircleFilled(worldToScreen(point), 3.5f, color);
+      }
+      if (runtimeSelected >= 0) {
+        const DoorRuntime &door =
+            runtimeDoors[static_cast<std::size_t>(runtimeSelected)];
+        if (door.wallIndex < walls.size()) {
+          const WallRuntime &wall = walls[door.wallIndex];
+          const Vec2 point = wall.start + (wall.end - wall.start) * door.wallT;
+          const Vec2 dirRaw = wall.end - wall.start;
+          const float dirLen = length(dirRaw);
+          const Vec2 dir =
+              dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
+          const Vec2 half = dir * (door.width * 0.5f);
+          dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
+                      kRoomOutlineSelected, 7.0f);
+          dl->AddCircleFilled(worldToScreen(point), 5.0f,
+                              kRoomOutlineSelected);
+        }
       }
 
       // Path tool (Runtime view only): ring the doors the last query used
@@ -995,8 +1052,12 @@ void renderViewportPanel(AppState &state) {
     // door's position, sized to its width. Buffer doors carry no runtime
     // status, so they use the authored colour; the Runtime view colours
     // doors by live status. Geometry mirrors the runtime door markers so
-    // the two views read consistently.
+    // the two views read consistently. The selected door is skipped here
+    // and drawn last, highlighted.
     for (std::size_t d = 0; d < state.buffer.doorCount(); ++d) {
+      if (static_cast<int>(d) == state.selectedDoor) {
+        continue;
+      }
       const DoorEntry &door = state.buffer.doors()[d];
       if (!state.buffer.hasRoom(door.roomIndex)) {
         continue; // Defensive: door outliving its room.
@@ -1017,6 +1078,35 @@ void renderViewportPanel(AppState &state) {
       dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
                   kDoorColor, 5.0f);
       dl->AddCircleFilled(worldToScreen(point), 3.5f, kDoorColor);
+    }
+
+    // Selected authored door: redrawn last in the selection colour, thicker
+    // with a larger centre dot, so the viewport shows which door is selected
+    // (mirrors the selected-wall treatment). Placement auto-selects the new
+    // door, so this also confirms a placement immediately.
+    if (state.selectedDoor >= 0 &&
+        static_cast<std::size_t>(state.selectedDoor) <
+            state.buffer.doorCount()) {
+      const DoorEntry &door =
+          state.buffer.doors()[static_cast<std::size_t>(state.selectedDoor)];
+      if (state.buffer.hasRoom(door.roomIndex)) {
+        const RoomEntry &room = state.buffer.rooms()[door.roomIndex];
+        const std::size_t n = room.vertices.size();
+        if (n != 0 && door.edgeIndex < n) {
+          const Vec2 a = room.vertices[door.edgeIndex];
+          const Vec2 b = room.vertices[(door.edgeIndex + 1) % n];
+          const Vec2 point = a + (b - a) * door.t;
+          const Vec2 dirRaw = b - a;
+          const float dirLen = length(dirRaw);
+          const Vec2 dir =
+              dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
+          const Vec2 half = dir * (door.width * 0.5f);
+          dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
+                      kRoomOutlineSelected, 7.0f);
+          dl->AddCircleFilled(worldToScreen(point), 5.0f,
+                              kRoomOutlineSelected);
+        }
+      }
     }
   }
 

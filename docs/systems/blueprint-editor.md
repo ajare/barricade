@@ -341,18 +341,18 @@ seed, never clamped (validate-once, the definition-side posture).
 return to their spec positions — the fresh-run model, kept honest. The
 Agents section of the Perception panel shows **seed vs. live** for the
 selected agent (the spec-vs-live pattern the positions established,
-extended) and edits the seed through three bounded sliders (disabled for
-`[not placed]` agents — a seed needs a placed agent). Sliders **commit on
-release**: the drag moves the draft alone, and `seedState` fires once when
-the drag ends — one gesture, one seed write, one `PsychologyChanged` /
-`PhysicalConditionChanged` per axis that moved (the turn log shows exactly
-that, not the drag's intermediate values; SIM-077's events made the
-difference visible). Fear decays from the next turn (the recovery tick runs
-inside `stepTurn`).
+extended) — read-only; the seed editor is the Inspector's **Seed**
+subtree, three bounded sliders (disabled for `[not placed]` agents — a
+seed needs a placed agent). Sliders **commit on release**: the drag moves
+the draft alone, and `seedState` fires once when the drag ends — one
+gesture, one seed write, one `PsychologyChanged` / `PhysicalConditionChanged`
+per axis that moved (the turn log shows exactly that, not the drag's
+intermediate values; SIM-077's events made the difference visible). Fear
+decays from the next turn (the recovery tick runs inside `stepTurn`).
 
 ### Authored relationships (SIM-076)
 
-The **Relationships** section of the Perception panel authors **directed
+The Inspector's **Relationships** subtree authors **directed
 relationships** between placed agents — the five dimensions (friendship,
 trust, loyalty, hostility, dependency), 0–100 each, **asymmetric by
 construction**: A→B need not equal B→A, because each direction is the
@@ -382,13 +382,14 @@ survivor's live map is cleaned by the `installRelationships` subscriber at
 the next resolve (the D1 eventual-consistency the knowledge view shows).
 **Every recompile re-applies** the pairs, like seeds — the fresh-run model,
 kept honest; specs whose endpoint is unspawned skip and resume once it
-spawns again. The panel shows the selection's authored pairs with their
-**live** read-back values — an unmaterialised pair reads *(unset)* (absence
-is neutral), and an unspawned endpoint shows the spec's value marked
-*(unplaced)*, so a non-zero author never reads as lost — and edits through
-a target picker plus five bounded sliders and an explicit **Apply** — the
-draft syncs from the specs on selection/target change and snaps back
-honestly on any rejection. Relationships ship with no producers yet
+spawns again. The Perception panel's **Relationships (selected agent)**
+section is the read-only readback: the selection's authored pairs with
+their **live** read-back values — an unmaterialised pair reads *(unset)*
+(absence is neutral), and an unspawned endpoint shows the spec's value
+marked *(unplaced)*, so a non-zero author never reads as lost. Authoring
+happens in the Inspector's **Relationships** subtree — a target picker plus
+five bounded sliders and an explicit **Apply** — the draft syncs from the
+specs on selection/target change and snaps back honestly on any rejection. Relationships ship with no producers yet
 (SIM-049/050's billing), so seeding is the only way they move — and the
 SIM-036/037 `relationshipAffinityPull` consumes them from here.
 
@@ -490,8 +491,10 @@ influence rule, the same-room half not drawn** (the circle is the footprint
 of the rule, shown whether or not the selected agent currently carries
 fear). Each observation of the latest turn draws a sight-line from
 observer to observed.
-A dockable **Perception** panel lists the agents (select/delete, with a
-spec-vs-live and movement-status readout), its knowledge, the latest turn's
+A dockable **Perception** panel lists the agents (select, with a
+spec-vs-live and movement-status readout; the per-agent editing — name,
+character, seed, relationships — and **Delete selected agent** live in the
+Inspector), its knowledge, the latest turn's
 observations, and the latest turn's **turn log** — arrivals, interruptions,
 room entries, the objective lifecycle (starts,
 suspends, resumes, completions, abandons, decision records) and the M3
@@ -902,7 +905,9 @@ of the exported text means the writer emitted exactly the schema's fields.
 
 The gates refuse fail-closed, in the status bar, before the dialog: no loaded
 scenario (the format's objectives, assertions and turn limit are
-scenario-side content — the manual-placement workflow cannot fill them), no
+scenario-side content — the manual-placement workflow cannot fill them, but a
+from-scratch session holds one: see [Scenario authoring from
+scratch](#scenario-authoring-from-scratch-sim-096)), no
 open blueprint file (save the blueprint first — the scenario references the
 open document's file), a dirty buffer (the on-disk blueprint would not match
 the session, and the scenario and its blueprint are one self-contained test).
@@ -939,6 +944,77 @@ verdicts; the authored brave-vs-timid pair exports to a valid
 the M2 engine still cannot produce that verdict end-to-end, SIM-090's
 finding, unchanged); the refusal battery; and the mutators' validation.
 
+### Scenario authoring from scratch (SIM-096)
+
+Before SIM-096 a scenario could only enter the editor from disk
+(**Open Scenario**) — the editor could edit, run and export a scenario, but
+could not start one. SIM-096 adds the from-scratch door and proves the whole
+path end to end: **New Scenario → save blueprint → place + define +
+objectives + seed + assertions → Save Scenario → the file joins the CTest
+suite**.
+
+**The door.** **File → New Scenario** keeps the edit buffer, paths and dirty
+flags — the map survives New Scenario (the agreed rule: everything but
+geometry) — and resets everything else: the compiled world, the selections,
+the drafts, the path tool, the decision view and the verdict cache. It then
+calls `beginScenarioAuthoring()`, which holds a fresh empty scenario: no
+instances, no definitions, the default seed and the authoring turn limit
+(300). The confirm popup fires only when the session has content, and the
+status bar reads "new scenario (the map is kept)". Because the session now
+holds a scenario, the export's first gate (`!scenario_.has_value()`) passes —
+the format's scenario-side requirements (objectives, assertions, turn limit)
+become the author's job to fill.
+
+**The forced ordering.** The session's contract fixes the sequence (the
+from-scratch round-trip test pins it):
+
+1. **New Scenario** — hold the empty scenario (the map may stay).
+2. **Metadata** — the name, notes, seed and turn limit, on the **Scenario**
+   panel's inputs (validate-once: the turn limit's 1..1000000 is the
+   loader's range; the seed rides any `uint64`).
+3. **Save Blueprint first.** The scenario references the blueprint by path,
+   so the file must exist before the export resolves the reference — the
+   export refuses with no open blueprint file ("no blueprint file - save the
+   blueprint first").
+4. **Define the cast before placing it.** `addCharacterDefinition` adds the
+   definition to the session, and **Apply & compile** registers it into the
+   world (`definitionIds_`) — the ordering the session's contract demands:
+   the definition must be registered before `placeAgent` can spawn from it.
+5. **Place the agents.** The Place agent tool spawns from the selected
+   authored definition (none selected places from the shared Observer), and
+   the placement carries its room name from the compiled blueprint — SIM-096
+   derives it from the compiled world rather than guessing. The Inspector's
+   character picker re-binds an agent to a definition, and the pick lands at
+   the next Apply & compile (the catalog is immutable per world).
+6. **Author the objectives.** The **Objectives** panel authors each agent's
+   holdings (`addPlacementObjective`); an assertion may only name an
+   objective a placement actually holds.
+7. **Seed the state** (`seedState`) and **add the assertions** on the
+   **Scenario** panel — an instance, one of its objective holdings, and the
+   expected outcome picked by the author, never guessed.
+8. **Save Scenario** — the gates, then the dialog.
+
+**The export's minimums.** The from-scratch path must fill what the format
+requires: at least one character definition, one instance, one objective and
+one assertion; the blueprint file must exist and resolve; every assertion
+must name a held objective; the seed and turn limit must be in range. The
+refusal battery covers each — including the dangling-assertion case the
+Objectives panel exposes: removing the objective an assertion names refuses
+the export ("holds no objective labelled …").
+
+**The round-trip proof.** `tests/test_sim_session.cpp` carries two `[editor]`
+cases. "scenario: from-scratch authoring round-trips end to end" walks the
+whole sequence — two rooms joined by a door, an agent placed in the west
+room, a move-east objective, a completed-move assertion — then exports,
+saves, reloads to an identical document and session, and re-runs the verdicts
+twice from the reloaded session: identical both times (the test pins the
+verdicts' structure and determinism, not a particular outcome — the
+expectation rides the author's choice). And "scenario: removing the
+objective an assertion names refuses the export" pins the dangling-assertion
+refusal. A saved scenario joins the CTest suite by copying it into
+`tests/scenarios/` and re-running cmake — the glob is evaluated at configure
+time.
+
 ## Usage
 
 ```
@@ -955,13 +1031,16 @@ error, not a silent fallthrough.
 
 ### Panels
 
-One window, eleven dockable panels (drag/float freely; the layout is applied
+One window, twelve dockable panels (drag/float freely; the layout is applied
 once and never reapplied): **Blueprint** (toolbar + room/door tree),
-**Viewport** (DrawList rendering), **Inspector** (selection + errors),
+**Viewport** (DrawList rendering),
+**Inspector** (the selection's editing surface — agents: name/character,
+seed, relationships, delete; rooms/doors/walls: name, vertices, door `t`/
+width/status; + validation errors),
 **Paths** (the path tool: endpoint pickers + waypoint readout; the route
 itself draws in the viewport's Runtime view only),
-**Perception** (agent list + orders + observation and turn logs +
-knowledge), **Decision** (wants + the decision probe + planner + action
+**Perception** (agent list + read-only seed/relationship readbacks + orders
++ observation and turn logs + knowledge), **Decision** (wants + the decision probe + planner + action
 vocabulary; tabbed with Perception; hidden until the turn walk reaches the
 Objectives system), **Turn** (the scheduler's turn
 lifecycle, phase by phase; tabbed with Perception and Decision),
@@ -973,22 +1052,30 @@ assertions and the seed/turn-limit inputs; tabbed with the simulation views),
 relationships, authored properties; tabbed with the simulation views;
 inspection only, never gated),
 **Characters** (authored character definitions — the cast Place agent places
-from; tabbed with the simulation views), **Status** (counts, dirty flags,
-last message).
+from; tabbed with the simulation views),
+**Objectives** (the selected agent's objective holdings and the authoring
+form — add and remove, driven by the selection; tabbed with the simulation
+views; not gated on compiling — the specs land at the next compile, and
+authoring happens before any run, like Characters), **Status** (counts,
+dirty flags, last message).
 
 ### Menu bar
 
-**File** — **New** (confirm popup when there is unsaved work), **Open
-Blueprint** and **Save Blueprint**, which present the platform's native file
-dialog (NFD) filtered to `*.blueprint.json`. The dialog defaults to the
-current file's folder (and file name for Save); opening over unsaved work
-keeps the confirm-when-unsaved guard. **Open Scenario** loads a scenario file
+**File** — **New** (confirm popup when there is unsaved work), **New
+Scenario** (the from-scratch door, [Scenario authoring from
+scratch](#scenario-authoring-from-scratch-sim-096): the confirm popup only
+when the session has content, then the session's scenario hold is replaced by
+a fresh empty one — the map survives, the agreed rule being everything but
+geometry), **Open Blueprint** and **Save Blueprint**, which present the
+platform's native file dialog (NFD) filtered to `*.blueprint.json`. The
+dialog defaults to the current file's folder (and file name for Save);
+opening over unsaved work keeps the confirm-when-unsaved guard. **Open Scenario** loads a scenario file
 ([Scenario loading](#scenario-loading-sim-089)): the dialog is filtered to
-`*.json`, which blueprints also match — picking one by mistake is the
-loader's refusal, in the status bar (the fail-closed posture makes the loose
-filter safe). **Save Scenario** ([Scenario export](#scenario-export-sim-091))
+`*.scenario.json` — blueprints and plain `.json` files stay out of the
+listing. **Save Scenario** ([Scenario export](#scenario-export-sim-091))
 exports the session's authored content back into the format — the dialog
-defaults to the open blueprint's folder and stem; the gates refuse fail-closed
+defaults to the open blueprint's folder and stem, with the `.scenario.json`
+suffix appended to a name that lacks it; the gates refuse fail-closed
 (no scenario, no blueprint file, dirty buffer), in the status bar, before the
 dialog. The dialog runs outside the imgui frame — it blocks in the
 platform's own modal loop. **View** — three checkable
@@ -1032,8 +1119,8 @@ panel's selected definition, or the shared Observer when none is selected) ·
 canonical turn — the scheduler's full lifecycle, resolved; it *completes an
 in-progress Turn-panel walk* rather than starting a second driver on the
 same world). Both observation actions are gated on a clean compile
-(`compiled && !bufferDirty`). (New / Open Blueprint / Save Blueprint / Open
-Scenario / Save Scenario live in the File menu.)
+(`compiled && !bufferDirty`). (New / New Scenario / Open Blueprint / Save
+Blueprint / Open Scenario / Save Scenario live in the File menu.)
 
 The Inspector shows the current selection: per-room vertex count and name;
 per-door edge/`t`/width plus Open/Close on the compiled environment
@@ -1134,7 +1221,11 @@ writes `dump(2)` plus a trailing newline; floats go out as doubles.
   detail from an interrupted follow's exhausted bounded replan), and
   perception stepping against SIM-013's own geometry
   (same-room detection, the room and range gates, concave occlusion,
-  determinism). Links `editor_lib` only — no imgui, no GL.
+  determinism), and the scenario workflow (SIM-089–091 — fail-closed
+  loading, the run to the turn limit and the verdicts, the export
+  round-trip and refusal battery; the objective-holding mutators; SIM-096 —
+  the from-scratch authoring round-trip and the dangling-assertion
+  refusal). Links `editor_lib` only — no imgui, no GL.
 - `tests/test_editor_turns.cpp` (tag `[editor]`) — the simulation view's
   library logic (proposal
   `blueprint-editor-turns-and-orders.md` §7): canonical turns advancing

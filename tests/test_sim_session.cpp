@@ -5548,3 +5548,475 @@ TEST_CASE("scenario: the authoring mutators validate, and their edits ride "
   REQUIRE(exported.document.assertions[0].expect ==
           scenario::Outcome::kCompleted);
 }
+
+TEST_CASE("scenario: authoring begins from a fresh empty document the "
+          "metadata mutators land on",
+          "[editor]") {
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  const std::string blueprint =
+      (std::filesystem::path(BARRICADE_FIXTURE_DIR) / "two_rooms_door.json")
+          .string();
+
+  // Fail-safe without a document: the metadata mutators refuse, nothing
+  // touched.
+  {
+    SimSession fresh;
+    REQUIRE(fresh.setScenarioName("ghost") == Status::kFailure);
+    REQUIRE(fresh.setScenarioNotes("ghost") == Status::kFailure);
+  }
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+  REQUIRE(session.scenario() != nullptr);
+  REQUIRE_FALSE(session.placements().empty());
+
+  // Authoring begins: the loaded scenario and its cast drop; a fresh
+  // empty document is held with the session's defaults.
+  session.beginScenarioAuthoring();
+  REQUIRE(session.scenario() != nullptr);
+  REQUIRE(session.scenario()->name.empty());
+  REQUIRE(session.scenario()->notes.empty());
+  REQUIRE(session.scenario()->seed == kDefaultSimulationSeed);
+  REQUIRE(session.scenario()->turnLimit == 300);
+  REQUIRE(session.scenario()->characters.empty());
+  REQUIRE(session.scenario()->instances.empty());
+  REQUIRE(session.scenario()->assertions.empty());
+  REQUIRE(session.placements().empty());
+
+  // The metadata mutators land on the fresh document.
+  REQUIRE(session.setScenarioName("my scenario") == Status::kOk);
+  REQUIRE(session.scenario()->name == "my scenario");
+  REQUIRE(session.setScenarioNotes("a from-scratch run") == Status::kOk);
+  REQUIRE(session.scenario()->notes == "a from-scratch run");
+
+  // The export reads the held document: the gate passes (no "no loaded
+  // scenario" refusal), the format's requirements still bind on the
+  // empty cast, the default turn limit rides in range, and the authored
+  // metadata rides the refusal's payload.
+  const ScenarioExportResult exported =
+      session.exportScenario("/tmp/never-written.json", blueprint);
+  REQUIRE_FALSE(exported.ok());
+  bool sawCharacter = false, sawInstance = false, sawAssertion = false,
+       sawNoScenario = false, sawTurnLimit = false;
+  for (const std::string &error : exported.errors) {
+    sawCharacter =
+        sawCharacter || error.find("at least one character") != std::string::npos;
+    sawInstance =
+        sawInstance || error.find("at least one instance") != std::string::npos;
+    sawAssertion =
+        sawAssertion || error.find("at least one assertion") != std::string::npos;
+    sawNoScenario =
+        sawNoScenario || error.find("no loaded scenario") != std::string::npos;
+    sawTurnLimit =
+        sawTurnLimit || error.find("out of range") != std::string::npos;
+  }
+  REQUIRE(sawCharacter);
+  REQUIRE(sawInstance);
+  REQUIRE(sawAssertion);
+  REQUIRE_FALSE(sawNoScenario); // The held document satisfies the gate.
+  REQUIRE_FALSE(sawTurnLimit);  // The 300 default is loader-valid.
+  REQUIRE(exported.document.name == "my scenario");
+  REQUIRE(exported.document.notes == "a from-scratch run");
+  REQUIRE(exported.document.seed == kDefaultSimulationSeed);
+  REQUIRE(exported.document.turnLimit == 300);
+
+  // Reset drops the authored document: the mutators refuse again.
+  session.reset();
+  REQUIRE(session.scenario() == nullptr);
+  REQUIRE(session.setScenarioName("ghost") == Status::kFailure);
+}
+
+TEST_CASE("session: the objective mutators validate against the loader's "
+          "contract and author the spec",
+          "[editor]") {
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+  // Unspawned (no world yet): the spec-only surface.
+  REQUIRE(session.placements().size() == 1);
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[0].objectives.size() == 1);
+
+  // Out-of-range placements refuse.
+  const scenario::Objective probe{"probe", scenario::ObjectiveKind::kStay,
+                                  scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 99, probe) ==
+          Status::kFailure);
+
+  // The label: non-empty, unique within the instance.
+  const scenario::Objective emptyLabel{"", scenario::ObjectiveKind::kStay,
+                                       scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, emptyLabel) ==
+          Status::kFailure);
+  const scenario::Objective dupe{"move-east", scenario::ObjectiveKind::kStay,
+                                 scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, dupe) ==
+          Status::kFailure);
+  REQUIRE(session.placements()[0].objectives.size() == 1); // Nothing appended.
+
+  // The type: the closed four-kind vocabulary (a cast garbage cannot ride).
+  const scenario::Objective garbage{"garbage",
+                                    static_cast<scenario::ObjectiveKind>(9),
+                                    scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, garbage) ==
+          Status::kFailure);
+
+  // The pairing: targetPairsWithType, mirrored exactly (moveToLocation
+  // takes a room; a kNone target is unpaired).
+  const scenario::Objective mismatch{"mismatch",
+                                     scenario::ObjectiveKind::kMoveToLocation,
+                                     scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, mismatch) ==
+          Status::kFailure);
+  REQUIRE(session.placements()[0].objectives.size() == 1);
+
+  // The valid authoring joins the spec — unspawned, so spec-only: the
+  // objective lands at the next compile (no mirror, no id slots).
+  const scenario::Objective hold{"hold", scenario::ObjectiveKind::kStay,
+                                 scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hold) ==
+          Status::kOk);
+  REQUIRE(session.placements()[0].objectives.size() == 2);
+  REQUIRE(session.placements()[0].objectives[1].label == "hold");
+  REQUIRE(session.placements()[0].objectiveIds.empty());
+
+  // Out-of-range objective indexes refuse on removal, nothing removed.
+  REQUIRE(session.removePlacementObjective(99, 0) == Status::kFailure);
+  REQUIRE(session.removePlacementObjective(0, 99) == Status::kFailure);
+  REQUIRE(session.placements()[0].objectives.size() == 2);
+}
+
+TEST_CASE("scenario: an authored objective mirrors the spawned world, and "
+          "removal unwinds it",
+          "[editor]") {
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.holdings(0)->heldCount() == 1);
+
+  // A valid authoring inserts into the manager now: the spec and the live
+  // set agree immediately, and the issued id lands in the index-parallel
+  // slot.
+  const scenario::Objective headEast{
+      "head-east", scenario::ObjectiveKind::kMoveToLocation,
+      scenario::Target{.kind = scenario::TargetKind::kRoom, .room = "west"}};
+  REQUIRE(session.addPlacementObjective(buffer, 0, headEast) == Status::kOk);
+  REQUIRE(session.placements()[0].objectives.size() == 2);
+  REQUIRE(session.placements()[0].objectiveIds.size() == 2);
+  REQUIRE(session.placements()[0].objectiveIds[1].valid());
+  REQUIRE(session.holdings(0)->heldCount() == 2);
+  REQUIRE(session.placements()[0].objectiveError.empty());
+
+  // An unknown-room target keeps and flags: the spec holds it, the flag
+  // names it, the id slot stays invalid, and the rest of the set stands.
+  const scenario::Objective ghost{
+      "ghost-room", scenario::ObjectiveKind::kMoveToLocation,
+      scenario::Target{.kind = scenario::TargetKind::kRoom, .room = "nowhere"}};
+  REQUIRE(session.addPlacementObjective(buffer, 0, ghost) == Status::kOk);
+  REQUIRE(session.placements()[0].objectives.size() == 3);
+  REQUIRE_FALSE(session.placements()[0].objectiveIds[2].valid());
+  REQUIRE(session.holdings(0)->heldCount() == 2); // The rest of the set stands.
+  REQUIRE(session.placements()[0].objectiveError.find("unknown target room") !=
+          std::string::npos);
+
+  // A valid authoring still inserts while the flag stands (first failure
+  // wins — the flag keeps naming the unknown-room objective).
+  const scenario::Objective overlook{
+      "overlook", scenario::ObjectiveKind::kInvestigate,
+      scenario::Target{.kind = scenario::TargetKind::kPoint, .x = 12.0,
+                       .y = 3.0}};
+  REQUIRE(session.addPlacementObjective(buffer, 0, overlook) == Status::kOk);
+  REQUIRE(session.placements()[0].objectiveIds[3].valid());
+  REQUIRE(session.holdings(0)->heldCount() == 3);
+  REQUIRE(session.placements()[0].objectiveError.find("ghost-room") !=
+          std::string::npos);
+
+  // Removal unwinds: the flagged spec entry leaves (and the flag with it —
+  // it named the removed objective); the un-issued id had no holding.
+  REQUIRE(session.removePlacementObjective(0, 2) == Status::kOk);
+  REQUIRE(session.placements()[0].objectives.size() == 3);
+  REQUIRE(session.placements()[0].objectiveIds.size() == 3);
+  REQUIRE(session.placements()[0].objectiveError.empty());
+  REQUIRE(session.holdings(0)->heldCount() == 3);
+
+  // Removing an issued holding abandons it — the manager's set shrinks.
+  REQUIRE(session.removePlacementObjective(0, 0) == Status::kOk); // move-east.
+  REQUIRE(session.placements()[0].objectives.size() == 2);
+  REQUIRE(session.holdings(0)->heldCount() == 2);
+
+  // Emptying the spec: the flag's documented invariant (holds none — the
+  // record empties with it), and the manager's set empties too —
+  // erase-on-empty makes a holding-less set not exist in storage, so
+  // findSet answers null ("holds nothing" and "no entry" are the same
+  // fact).
+  REQUIRE(session.removePlacementObjective(0, 0) == Status::kOk); // head-east.
+  REQUIRE(session.removePlacementObjective(0, 0) == Status::kOk); // overlook.
+  REQUIRE(session.placements()[0].objectives.empty());
+  REQUIRE(session.placements()[0].objectiveError.empty());
+  REQUIRE(session.holdings(0) == nullptr);
+}
+
+TEST_CASE("scenario: an unspawned authoring lands at the next compile",
+          "[editor]") {
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+  // Unspawned: no world yet — the authoring is spec-only.
+  REQUIRE_FALSE(session.placements()[0].spawned);
+  const scenario::Objective look{
+      "look", scenario::ObjectiveKind::kInvestigate,
+      scenario::Target{.kind = scenario::TargetKind::kPoint, .x = 15.0,
+                       .y = 5.0}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, look) ==
+          Status::kOk);
+  REQUIRE(session.placements()[0].objectives.size() == 2);
+  REQUIRE(session.placements()[0].objectiveIds.empty()); // No mirror.
+
+  EditBuffer buffer;
+  REQUIRE(loadBlueprintFile(session.scenario()->blueprintPath, buffer).ok);
+  session.apply(buffer);
+  REQUIRE(session.placements()[0].spawned);
+  // The compile re-issued both objectives from the spec — the fresh-run
+  // model, the authored one indistinguishable from the loaded one.
+  REQUIRE(session.holdings(0)->heldCount() == 2);
+  REQUIRE(session.placements()[0].objectiveIds.size() == 2);
+  REQUIRE(session.placements()[0].objectiveIds[0].valid());
+  REQUIRE(session.placements()[0].objectiveIds[1].valid());
+  REQUIRE(session.placements()[0].objectiveError.empty());
+}
+
+TEST_CASE("scenario: removing the followed instance refuses the export's "
+          "dangling follow",
+          "[editor]") {
+  const std::filesystem::path temp = scenarioTempPath("dangling-follow");
+  nlohmann::json document = completedMoveJson();
+  const std::string followed =
+      document["instances"][0]["name"].get<std::string>();
+
+  // A second instance that follows the first.
+  nlohmann::json buddy = nlohmann::json::object();
+  buddy["name"] = "buddy";
+  buddy["character"] = document["instances"][0]["character"];
+  buddy["room"] = document["instances"][0]["room"];
+  buddy["position"] = {1.0, 1.0};
+  buddy["state"] = document["instances"][0]["state"];
+  buddy["objectives"] = nlohmann::json::array();
+  buddy["objectives"].push_back({{"label", "stick"},
+                                 {"type", "follow"},
+                                 {"target", {{"instance", followed}}}});
+  document["instances"].push_back(buddy);
+  writeScenario(document, temp);
+
+  SimSession session;
+  REQUIRE(session.loadScenario(temp.string()).ok());
+  REQUIRE(session.placements().size() == 2);
+
+  // The followed placement goes; the following spec keeps its reference —
+  // the held-document posture (the document does not edit on removal).
+  REQUIRE(session.removeAgent(0) == Status::kOk);
+  REQUIRE(session.placements().size() == 1);
+  REQUIRE(session.placements()[0].label == "buddy");
+
+  // The export refuses the dangling follow — and the assertion that named
+  // the removed instance (both reachable through removeAgent; the export
+  // never emits a scenario the suite cannot run).
+  const ScenarioExportResult exported = session.exportScenario(
+      "/tmp/never-written.json", session.scenario()->blueprintPath);
+  REQUIRE_FALSE(exported.ok());
+  bool sawFollow = false, sawAssertion = false;
+  for (const std::string &error : exported.errors) {
+    sawFollow =
+        sawFollow || error.find("unknown follow target") != std::string::npos;
+    sawAssertion =
+        sawAssertion || error.find("matches no placement") != std::string::npos;
+  }
+  REQUIRE(sawFollow);
+  REQUIRE(sawAssertion);
+
+  std::filesystem::remove(temp);
+}
+
+TEST_CASE("scenario: from-scratch authoring round-trips end to end",
+          "[editor]") {
+  // SIM-096's whole path: New Scenario → save blueprint → place + define +
+  // objectives + seed + assertions → Save Scenario → the file reloads to
+  // an identical document and cast, and the reloaded cast runs to
+  // bit-identical verdicts.
+  SimSession session;
+  session.beginScenarioAuthoring();
+  REQUIRE(session.scenario() != nullptr);
+  REQUIRE(session.scenario()->instances.empty());
+  REQUIRE(session.characterDefinitions().empty());
+
+  // The author's metadata.
+  REQUIRE(session.setScenarioName("from-scratch-roundtrip") == Status::kOk);
+  REQUIRE(session.setScenarioNotes("authored end to end (SIM-096)") ==
+          Status::kOk);
+  REQUIRE(session.setScenarioSeed(7) == Status::kOk);
+  REQUIRE(session.setScenarioTurnLimit(300) == Status::kOk);
+
+  // A two-room blueprint (west + east, a door on the shared edge), saved
+  // first — the scenario references the blueprint by path, so the file
+  // must exist before the export resolves the reference.
+  EditBuffer buffer;
+  buffer.addRoom("west", square(0, 0, 10, 10));
+  buffer.addRoom("east", square(10, 0, 10, 10));
+  REQUIRE(buffer.addDoor(0, 1, 0.5f, 1.0f).ok);
+  const std::filesystem::path blueprintPath =
+      scenarioTempPath("from-scratch-blueprint");
+  std::string message;
+  REQUIRE(saveBlueprintFile(blueprintPath.string(), buffer, message));
+
+  // Define the character, then compile: apply registers the definition
+  // into the fresh world (definitionIds_), so placeAgent can spawn from
+  // it — the ordering the session's contract demands.
+  const std::array<AttributeValue, kAttributeCount> neutralAttributes{
+      {50, 50, 50, 50, 50, 50, 50}};
+  const std::array<PersonalityTendency, kPersonalityTraitCount>
+      neutralTraits{{0, 0, 0, 0}};
+  const std::optional<std::size_t> scout =
+      session.addCharacterDefinition("scout", neutralAttributes,
+                                     neutralTraits);
+  REQUIRE(scout.has_value());
+  session.apply(buffer);
+
+  // Place the agent in west on the authored definition: the placement
+  // carries the room name the blueprint issued (SIM-096's fix), so the
+  // export can name its room.
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "scout-1", *scout)));
+  REQUIRE(session.placements()[0].roomName == "west");
+
+  // The objective: move to east.
+  scenario::Target moveTarget;
+  moveTarget.kind = scenario::TargetKind::kRoom;
+  moveTarget.room = "east";
+  const scenario::Objective moveEast{"move-east",
+                                     scenario::ObjectiveKind::kMoveToLocation,
+                                     moveTarget};
+  REQUIRE(session.addPlacementObjective(buffer, 0, moveEast) ==
+          Status::kOk);
+
+  // The seeded state (a mild, non-default seed — the spec carries it).
+  AgentStateSeed seed;
+  seed.fear = 20;
+  seed.health = 80;
+  seed.fatigue = 5;
+  REQUIRE(session.seedState(0, seed) == Status::kOk);
+
+  // The assertion (the placement now holds the objective it names).
+  REQUIRE(session.addScenarioAssertion({"scout-1", "move-east",
+                                        scenario::Outcome::kCompleted}) ==
+          Status::kOk);
+
+  // Save Scenario.
+  const std::filesystem::path savePath =
+      scenarioTempPath("from-scratch-scenario");
+  const ScenarioExportResult exported =
+      session.exportScenario(savePath.string(), blueprintPath.string());
+  REQUIRE(exported.ok());
+  REQUIRE(saveScenarioFile(savePath.string(), exported.document, message));
+
+  // The blueprint reference rides relative (the D6 inverse); the loader
+  // resolves it back to the absolute blueprint. Normalize the authored
+  // document the same way so the comparison is on equal footing.
+  scenario::ScenarioDocument authored = exported.document;
+  authored.blueprintPath =
+      (std::filesystem::absolute(savePath).parent_path() /
+       authored.blueprintPath)
+          .lexically_normal()
+          .string();
+
+  const scenario::LoadResult reloaded =
+      scenario::loadScenarioFile(savePath.string());
+  REQUIRE(reloaded.ok());
+  requireSameScenarioDocument(authored, reloaded.document);
+
+  // The reloaded session reflects the same cast.
+  SimSession again;
+  REQUIRE(again.loadScenario(savePath.string()).ok());
+  requireSameSessionCast(session, again);
+
+  // The reloaded cast runs the same run — and a fresh reload of the same
+  // file runs it to bit-identical verdicts (the determinism the authoring
+  // workflow promises).
+  EditBuffer runBuffer;
+  REQUIRE(loadBlueprintFile(again.scenario()->blueprintPath, runBuffer).ok);
+  again.apply(runBuffer);
+  REQUIRE(again.runScenarioToLimit() == Status::kOk);
+  const std::vector<scenario::AssertionResult> verdicts =
+      again.evaluateScenario();
+  REQUIRE(verdicts.size() == 1);
+  REQUIRE(verdicts[0].instance == "scout-1");
+  REQUIRE(verdicts[0].objective == "move-east");
+  REQUIRE(verdicts[0].expect == scenario::Outcome::kCompleted);
+
+  SimSession twice;
+  REQUIRE(twice.loadScenario(savePath.string()).ok());
+  EditBuffer twiceBuffer;
+  REQUIRE(loadBlueprintFile(twice.scenario()->blueprintPath, twiceBuffer).ok);
+  twice.apply(twiceBuffer);
+  REQUIRE(twice.runScenarioToLimit() == Status::kOk);
+  const std::vector<scenario::AssertionResult> verdictsTwice =
+      twice.evaluateScenario();
+  REQUIRE(verdictsTwice.size() == verdicts.size());
+  for (std::size_t i = 0; i < verdicts.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(verdicts[i].instance == verdictsTwice[i].instance);
+    REQUIRE(verdicts[i].objective == verdictsTwice[i].objective);
+    REQUIRE(verdicts[i].expect == verdictsTwice[i].expect);
+    REQUIRE(verdicts[i].passed == verdictsTwice[i].passed);
+    REQUIRE(verdicts[i].detail == verdictsTwice[i].detail);
+  }
+
+  std::filesystem::remove(savePath);
+  std::filesystem::remove(blueprintPath);
+}
+
+TEST_CASE("scenario: removing the objective an assertion names refuses the "
+          "export",
+          "[editor]") {
+  // The held-document posture (SIM-089): removing an objective does not
+  // edit the held document's assertion list, so the assertion dangles —
+  // the export refuses rather than emit a scenario the loader rejects.
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+  const std::string blueprint =
+      (std::filesystem::path(BARRICADE_FIXTURE_DIR) / "two_rooms_door.json")
+          .string();
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+  REQUIRE(session.placements()[0].objectives.size() == 1); // move-east.
+  REQUIRE(session.scenario()->assertions.size() == 1);     // names it.
+
+  // The objective leaves the spec; the assertion (held document) does not.
+  REQUIRE(session.removePlacementObjective(0, 0) == Status::kOk);
+  REQUIRE(session.placements()[0].objectives.empty());
+  REQUIRE(session.scenario()->assertions.size() == 1); // Still held.
+
+  const ScenarioExportResult exported =
+      session.exportScenario("/tmp/never-written.json", blueprint);
+  REQUIRE_FALSE(exported.ok());
+  bool sawDangling = false;
+  for (const std::string &error : exported.errors) {
+    sawDangling |=
+        error.find("holds no objective labelled") != std::string::npos;
+  }
+  REQUIRE(sawDangling);
+}

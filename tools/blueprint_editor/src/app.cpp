@@ -75,6 +75,7 @@ constexpr const char *kWindowTurn = "Turn";
 constexpr const char *kWindowScenario = "Scenario";
 constexpr const char *kWindowState = "State";
 constexpr const char *kWindowCharacters = "Characters";
+constexpr const char *kWindowObjectives = "Objectives";
 constexpr const char *kWindowStatus = "Status";
 
 // Phase-4 index of the Objectives system (generatePersonalObjectives) in
@@ -258,6 +259,48 @@ void resetScenarioVerdicts(AppState &state) {
   state.scenarioVerdictsAtTurn = -1;
 }
 
+/// \brief True when the session holds content worth confirming before
+/// New Scenario drops it (SIM-094): placed agents, authored definitions,
+/// relationships, a held scenario (loaded or freshly authored), or a run
+/// in progress. A fresh editor holds nothing and starts immediately.
+bool sessionHasContent(const AppState &state) {
+  return !state.session.placements().empty() ||
+         !state.session.characterDefinitions().empty() ||
+         !state.session.relationships().empty() ||
+         state.session.scenario() != nullptr || state.session.turnCount() > 0;
+}
+
+/// \brief Start authoring a fresh scenario (SIM-094): Discard & new minus
+/// the buffer lines — the open document (the map) survives with its path
+/// and dirty flags, everything session-side dies, and a fresh empty
+/// scenario document is held (SIM-092's authoring door).
+///
+/// The world dies with the session: the geometry needs Apply & compile
+/// again before the run/verdict surfaces come back.
+void newScenarioSession(AppState &state) {
+  // Kept: buffer, pathInput, fileDirty, bufferDirty — the map survives
+  // New Scenario (the agreed rule: everything but geometry).
+  state.compiled = false;
+  state.selectedRoom = -1;
+  state.selectedDoor = -1;
+  state.selectedWall = -1;
+  state.selectedAgent = -1;
+  state.selectedDefinition = -1;
+  state.seedDraftOwner = -1;
+  state.objDraftOwner = -1; // Nor the objectives draft.
+  resetRelationshipDraft(state); // Nor the pair draft's picks.
+  resetScenarioDraft(state);     // Nor the scenario draft's picks.
+  state.placeAgentMode = false;
+  // The session-side death — plus the fresh document:
+  // beginScenarioAuthoring resets everything else and holds an empty
+  // scenario to author onto.
+  state.session.beginScenarioAuthoring();
+  resetPathTool(state);
+  resetDecisionView(state);     // Nor decision picks or snapshots.
+  resetScenarioVerdicts(state); // Nor the verdict cache.
+  state.statusMessage = "new scenario (the map is kept)";
+}
+
 /// \brief The compile message shown after Apply & compile (proposal §5:
 /// the status bar says recompiling resets door statuses).
 std::string compileSummary(const RebuildReport &report,
@@ -381,14 +424,19 @@ void loadFile(AppState &state, const std::string &path) {
   state.selectedWall = -1;
   state.selectedAgent = -1;
   state.seedDraftOwner = -1; // The seed draft follows the selection.
+  state.objDraftOwner = -1; // Nor the objectives draft.
   resetRelationshipDraft(state); // Nor the pair draft's picks.
   resetScenarioDraft(state); // Nor the scenario draft's picks.
   state.placeAgentMode = false;
-  state.session.reset(); // Agents are transient; a load drops the runtime world.
+  // A load initialises a fresh scenario, not just a dropped world:
+  // beginScenarioAuthoring resets the session (like reset()) and holds an
+  // empty scenario document, so the loaded map is immediately an authoring
+  // surface and Save Scenario's "no scenario loaded" gate stays quiet.
+  state.session.beginScenarioAuthoring();
   resetPathTool(state);
   resetDecisionView(state); // The new document's picks and snapshots.
-  resetScenarioVerdicts(state); // Nor the verdict cache (the session reset
-                                // dropped the scenario and its evidence).
+  resetScenarioVerdicts(state); // Nor the verdict cache (the fresh authoring
+                                // hold carries no prior run evidence).
   state.pathInput = path;
   state.statusMessage = "loaded " + path + " (" +
                         std::to_string(state.buffer.roomCount()) + " room(s), " +
@@ -445,18 +493,26 @@ std::string ensureBlueprintExtension(const std::string &path) {
 }
 
 /// \brief \c path with the scenario extension appended when its file name
-/// carries none (SIM-091).
+/// does not already end in it (SIM-091; the .scenario.json convention).
 ///
 /// The save dialog can hand back a bare name — typed by the user, or a
-/// platform quirk — and scenario files live at \c *.json (the shipped
-/// suite's convention), so an extension-less name is completed to
-/// \c <name>.json. A name that already carries an extension is returned
-/// unchanged: it names a file the user chose explicitly, and rewriting it
-/// would only confuse (the same rule as ensureBlueprintExtension).
+/// platform quirk — and scenario files live at \c *.scenario.json (the
+/// convention the open and save dialogs filter on), so a name not ending
+/// in the suffix is completed to \c <name>.scenario.json: every export
+/// lands inside the convention the next open lists. A name that already
+/// ends with the suffix is returned unchanged. This differs from
+/// ensureBlueprintExtension, which never rewrites a name carrying any
+/// extension: the scenario rule is the suffix itself, so a typed
+/// \c zombies.json becomes \c zombies.json.scenario.json rather than
+/// escaping the convention.
 std::string ensureScenarioExtension(const std::string &path) {
+  const std::string scenarioSuffix = ".scenario.json";
   const std::string name = baseNameOf(path);
-  const bool hasExtension = name.find('.', 1) != std::string::npos;
-  return hasExtension ? path : path + ".json";
+  const bool hasSuffix = name.size() >= scenarioSuffix.size() &&
+                         name.compare(name.size() - scenarioSuffix.size(),
+                                      scenarioSuffix.size(), scenarioSuffix) ==
+                             0;
+  return hasSuffix ? path : path + scenarioSuffix;
 }
 
 /// \brief Parent-window handle for the native dialogs: the GLFW window's
@@ -474,6 +530,20 @@ nfdwindowhandle_t dialogParent(GLFWwindow *window) {
 /// the dialog section (it uses the dialog section's path helpers); the
 /// dialog branch raises it.
 void loadScenarioFile(AppState &state, const std::string &path);
+
+/// \brief Raise the message dialog explaining why an operation was refused.
+///
+/// The refusal's visible counterpart to the status bar's quiet line: a
+/// modal the user must acknowledge, listing every issue. The gates refuse
+/// fail-closed, but a status-bar line is easy to miss — this dialog is
+/// not. The flag is consumed by drawModals on the next imgui frame (the
+/// caller runs outside the frame, like the confirm popup).
+void raiseMessageDialog(AppState &state, const std::string &title,
+                        const std::vector<std::string> &lines) {
+  state.messageTitle = title;
+  state.messageLines = lines;
+  state.openMessageRequest = true;
+}
 
 /// \brief Run the file dialog requested by File > Open Blueprint /
 /// File > Save Blueprint / File > Open Scenario / File > Save Scenario.
@@ -534,14 +604,14 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
 
   if (action == AppState::FileDialog::kScenario) {
     const std::string defaultPath = directoryOf(state.scenarioPathInput);
-    // Scenario files carry the .json extension; blueprints carry
-    // .blueprint.json, so both match a "json" filter — picking a
-    // blueprint by mistake is the loader's refusal, in the status bar
-    // (the fail-closed posture makes the loose filter safe). No
-    // extension completion: a bare name that names no file fails closed
-    // in the loader, honestly.
+    // Scenario files carry the .scenario.json extension; the filter
+    // narrows the dialog to *.scenario.json (nfd specs are bare,
+    // comma-separated extensions — each backend prefixes "*."), so
+    // blueprints (*.blueprint.json) and plain .json files stay out of
+    // the listing. No extension completion on the open side: a bare
+    // name that names no file fails closed in the loader, honestly.
     const nfdfilteritem_t scenarioFilter[] = {
-        {"Scenario files", "json"}};
+        {"Scenario files", "scenario.json"}};
     nfdnchar_t *raw = nullptr;
     const nfdresult_t result = NFD::OpenDialog(
         raw, scenarioFilter, 1,
@@ -573,13 +643,21 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
     // SIM-091: the authoring workflow's exit — the session's authored
     // content becomes a scenario file, and it joins the CTest suite on
     // the next cmake run (the glob is configure-time — scenarios.md says
-    // so). The gates refuse fail-closed, in the status bar, *before* the
-    // dialog: no point asking where to save an export that cannot happen.
+    // so). The gates refuse fail-closed, *before* the native dialog — in
+    // both the status bar and a message dialog that lists every issue: no
+    // point asking where to save an export that cannot happen.
     if (state.session.scenario() == nullptr) {
       state.statusMessage =
           "scenario export refused: no scenario loaded - File > Open "
           "Scenario first (the format's objectives, assertions and turn "
           "limit are scenario-side content)";
+      raiseMessageDialog(
+          state, "Cannot save scenario",
+          {"No scenario is loaded. A scenario file carries scenario-side "
+           "content - objectives, assertions and a turn limit - that a "
+           "from-scratch session does not have.",
+           "Open a scenario first (File > Open Scenario), or save your "
+           "map with File > Save Blueprint."});
       return;
     }
     if (state.pathInput.empty()) {
@@ -588,6 +666,12 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
       state.statusMessage =
           "scenario export refused: no open blueprint file - save the "
           "blueprint first";
+      raiseMessageDialog(
+          state, "Cannot save scenario",
+          {"The blueprint has not been saved to disk. The scenario "
+           "references the open blueprint's file, so there is nothing for "
+           "it to point at yet.",
+           "Save the blueprint first (File > Save Blueprint)."});
       return;
     }
     if (state.fileDirty) {
@@ -597,6 +681,11 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
       state.statusMessage =
           "scenario export refused: the blueprint has unsaved changes - "
           "save the blueprint first";
+      raiseMessageDialog(
+          state, "Cannot save scenario",
+          {"The blueprint has unsaved changes. The scenario references the "
+           "saved file, which would not match your session.",
+           "Save the blueprint first (File > Save Blueprint)."});
       return;
     }
     // The dialog defaults to the blueprint's folder — the natural home of
@@ -611,22 +700,22 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
       defaultName.erase(defaultName.size() - blueprintSuffix.size());
     }
     defaultName = ensureScenarioExtension(defaultName);
-    // A non-standard blueprint name (one without the .blueprint.json
-    // suffix) would otherwise derive a scenario default equal to the
-    // blueprint's own name — the dialog would default to overwriting the
-    // blueprint. Append the scenario's own suffix instead (the standard
-    // convention is unaffected: its stem already differs).
+    // ensureScenarioExtension leaves a name ending in .scenario.json
+    // alone, so a blueprint already named that way would otherwise derive
+    // a scenario default equal to the blueprint's own name — the dialog
+    // would default to overwriting the blueprint. Insert the scenario's
+    // own infix instead (the standard convention is unaffected: its stem
+    // already differs).
     if (defaultName == baseNameOf(state.pathInput)) {
       const std::string::size_type dot = defaultName.find_last_of('.');
       defaultName =
           defaultName.substr(0, dot) + "-scenario" + defaultName.substr(dot);
     }
-    // Scenario files carry the .json extension; blueprints carry
-    // .blueprint.json, so both match a "json" filter (the open dialog's
-    // loose-filter note: the fail-closed loader makes it safe — here the
-    // filter only narrows the listing, the name rides as typed).
+    // The same *.scenario.json filter as the open dialog: the listing
+    // shows only scenarios. The name rides as typed, with the suffix
+    // completed on the chosen path below.
     const nfdfilteritem_t scenarioFilter[] = {
-        {"Scenario files", "json"}};
+        {"Scenario files", "scenario.json"}};
     nfdnchar_t *raw = nullptr;
     const nfdresult_t result = NFD::SaveDialog(
         raw, scenarioFilter, 1,
@@ -642,7 +731,10 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
       return;
     }
     const NFD::UniquePathN path(raw);
-    const std::string chosen = path.get();
+    // A name saved without the scenario's own suffix is completed with
+    // it (ensureScenarioExtension): every export lands at
+    // *.scenario.json, the convention the open dialog lists.
+    const std::string chosen = ensureScenarioExtension(path.get());
     // The export itself: the session's authored content becomes the
     // format's document — fail-closed, the refusals being the format's
     // requirements the session's content cannot fill — and the blueprint
@@ -653,11 +745,20 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
     if (!exported.ok()) {
       state.statusMessage =
           "scenario export refused: " + joinErrors(exported.errors);
+      // The session's content cannot fill the format's requirements (e.g. a
+      // placement with no objectives, or relationships the format carries
+      // no room for). Each refusal reason becomes a dialog line so the
+      // user sees every issue, not just the status bar's joined summary.
+      raiseMessageDialog(state, "Cannot save scenario", exported.errors);
       return;
     }
     std::string message;
     if (!saveScenarioFile(chosen, exported.document, message)) {
       state.statusMessage = "scenario save failed: " + message;
+      raiseMessageDialog(state, "Cannot save scenario",
+                         {"The scenario could not be written to the chosen "
+                          "file.",
+                          message});
       return;
     }
     state.statusMessage = "scenario saved: " + chosen +
@@ -737,6 +838,7 @@ void loadScenarioFile(AppState &state, const std::string &path) {
   // leaves the list empty, where the bounds-checked accessor fails safe).
   state.selectedDefinition = -1;
   state.seedDraftOwner = -1; // The seed draft follows the selection.
+  state.objDraftOwner = -1; // Nor the objectives draft.
   resetRelationshipDraft(state); // Nor the pair draft's picks.
   resetScenarioDraft(state); // Nor the scenario draft's picks.
   state.placeAgentMode = false;
@@ -827,6 +929,17 @@ void drawMenuBar(AppState &state) {
       state.confirmAction = AppState::ConfirmAction::kNew;
       state.openConfirmRequest = true;
     }
+    // SIM-094: the creation-side door — a fresh scenario document with
+    // the map kept. A fresh editor starts immediately; a session with
+    // content worth losing asks first.
+    if (ImGui::MenuItem("New Scenario")) {
+      if (sessionHasContent(state)) {
+        state.confirmAction = AppState::ConfirmAction::kNewScenario;
+        state.openConfirmRequest = true;
+      } else {
+        newScenarioSession(state);
+      }
+    }
     if (ImGui::MenuItem("Open Blueprint")) {
       state.pendingFileDialog = AppState::FileDialog::kOpen;
     }
@@ -879,6 +992,7 @@ void drawToolbar(AppState &state) {
     state.selectedRoom = static_cast<int>(index);
     state.selectedDoor = -1;
     state.selectedWall = -1;
+    state.selectedAgent = -1;
     state.bufferDirty = true;
     state.fileDirty = true;
     state.statusMessage = "room added (5×5, centred in view)";
@@ -945,6 +1059,7 @@ void drawBlueprintTree(AppState &state) {
         state.selectedRoom = static_cast<int>(r);
         state.selectedDoor = -1;
         state.selectedWall = -1;
+        state.selectedAgent = -1;
       }
       if (!room.valid) {
         // Keep the row readable even without hovering: tint via text.
@@ -959,6 +1074,7 @@ void drawBlueprintTree(AppState &state) {
           state.selectedDoor = -1;
           state.selectedAgent = -1; // Placement indices shifted or dropped.
           state.seedDraftOwner = -1; // Nor the seed draft's owner.
+          state.objDraftOwner = -1; // Nor the objectives draft.
           resetRelationshipDraft(state); // Nor the pair draft's picks.
           resetScenarioDraft(state); // Nor the scenario draft's picks.
           resetPathTool(state); // Removal re-indexes rooms: endpoints would
@@ -994,6 +1110,7 @@ void drawBlueprintTree(AppState &state) {
         state.selectedDoor = static_cast<int>(d);
         state.selectedRoom = -1;
         state.selectedWall = -1;
+        state.selectedAgent = -1;
       }
       if (ImGui::BeginPopupContextItem()) {
         bool removed = false;
@@ -1200,9 +1317,16 @@ void drawInspector(AppState &state) {
   const bool hasWall =
       state.compiled && state.selectedWall >= 0 &&
       static_cast<std::size_t>(state.selectedWall) < state.env().walls().size();
+  // The selected agent (a placement index): the Inspector doubles as the
+  // agent's editor — its name and character. Selections are mutually
+  // exclusive, so the agent shows instead of (not beside) any geometry pick.
+  const bool hasAgent =
+      state.selectedAgent >= 0 &&
+      static_cast<std::size_t>(state.selectedAgent) <
+          state.session.placements().size();
 
-  if (!hasRoom && !hasDoor && !hasWall) {
-    ImGui::TextDisabled("Select a room, door, or wall.");
+  if (!hasAgent && !hasRoom && !hasDoor && !hasWall) {
+    ImGui::TextDisabled("Select a room, door, wall, or agent.");
     ImGui::Spacing();
     ImGui::TextWrapped(
         "Left-drag vertices to move them; right-click an edge to insert a "
@@ -1210,8 +1334,327 @@ void drawInspector(AppState &state) {
         "place a door. Wheel zooms, right-drag pans, F fits.");
     ImGui::Spacing();
     ImGui::TextWrapped("In the Runtime view, click a wall or a room to "
-                       "inspect it.");
+                       "inspect it; in the Agents list, click an agent to "
+                       "edit its name and character.");
     return;
+  }
+
+  if (hasAgent) {
+    const std::size_t agentIndex =
+        static_cast<std::size_t>(state.selectedAgent);
+    const AgentPlacement &agent = state.session.placements()[agentIndex];
+
+    char header[200];
+    if (agent.label.empty()) {
+      std::snprintf(header, sizeof(header), "Agent %zu", agentIndex);
+    } else {
+      std::snprintf(header, sizeof(header), "%s (Agent %zu)",
+                    agent.label.c_str(), agentIndex);
+    }
+    // Stable node ID (hashed from the first argument) with a dynamic
+    // header: TreeNodeEx(header, ...) would re-hash the node on every
+    // keystroke — changing the Name field's ID and dropping its focus
+    // after the first character.
+    if (ImGui::TreeNodeEx("agentTree", ImGuiTreeNodeFlags_DefaultOpen,
+                          "%s", header)) {
+      // The agent's name (its diagnostic label). Write-through, exactly
+      // like the room name below: imgui needs a buffer with slack, and the
+      // label is display-only — the agent list reads it on the next frame,
+      // so no recompile and no dirty flag (placements are session state).
+      char nameBuf[128];
+      std::snprintf(nameBuf, sizeof(nameBuf), "%s", agent.label.c_str());
+      ImGui::SetNextItemWidth(128);
+      if (ImGui::InputText("Name##agent", nameBuf, IM_ARRAYSIZE(nameBuf))) {
+        state.session.setPlacementLabel(agentIndex, nameBuf);
+      }
+
+      // The character definition this agent spawns from. "Observer
+      // (shared)" is kNoCharacterDefinition; the rest are the live
+      // (non-tombstoned) authored definitions, by name. The placement
+      // carries the session index, so the pick lands at the next Apply &
+      // compile — the live character keeps its spawn-time definition until
+      // then (the catalog is immutable per world).
+      const std::vector<CharacterDefinitionSpec> &defs =
+          state.session.characterDefinitions();
+      std::vector<std::string> optionNames;
+      std::vector<std::size_t> optionDefinitions;
+      optionNames.emplace_back("Observer (shared)");
+      optionDefinitions.push_back(kNoCharacterDefinition);
+      for (std::size_t d = 0; d < defs.size(); ++d) {
+        if (!defs[d].deleted) {
+          optionNames.push_back(defs[d].name);
+          optionDefinitions.push_back(d);
+        }
+      }
+      int currentOption = 0;
+      for (std::size_t i = 0; i < optionDefinitions.size(); ++i) {
+        if (optionDefinitions[i] == agent.definition) {
+          currentOption = static_cast<int>(i);
+          break;
+        }
+      }
+      std::vector<const char *> previews;
+      previews.reserve(optionNames.size());
+      for (const std::string &optionName : optionNames) {
+        previews.push_back(optionName.c_str());
+      }
+      ImGui::SetNextItemWidth(128);
+      if (ImGui::Combo("Character##agent", &currentOption, previews.data(),
+                       static_cast<int>(previews.size()))) {
+        const Status status = state.session.setPlacementDefinition(
+            agentIndex,
+            optionDefinitions[static_cast<std::size_t>(currentOption)]);
+        state.statusMessage = ok(status)
+            ? "character changed - respawns at the next Apply & compile"
+            : "character change refused";
+      }
+
+      // --- Seed (starting state) ---------------------------------------------
+      // The seed editor moved here from the Perception panel: the Inspector
+      // is the editing surface, Perception keeps the read-only spec-vs-live
+      // readout. Committed via SimSession::seedState (the controlled write
+      // paths only, applied live) **on slider release** — one authoring
+      // gesture, one seed write, one event (SIM-077 made the events
+      // visible). Re-applied at every recompile: agents return to their
+      // seed values like they return to their spec positions.
+      if (ImGui::TreeNodeEx("Seed", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Draft sync: the sliders own the draft ints; synced from the spec
+        // when the selection changes.
+        if (state.seedDraftOwner != state.selectedAgent) {
+          state.seedDraftOwner = state.selectedAgent;
+          state.seedDraftFear = static_cast<int>(agent.seed.fear);
+          state.seedDraftHealth = static_cast<int>(agent.seed.health);
+          state.seedDraftFatigue = static_cast<int>(agent.seed.fatigue);
+        }
+        if (agent.spawned) {
+          ImGui::SetNextItemWidth(160.0f);
+          ImGui::SliderInt("Fear", &state.seedDraftFear, 0, 100);
+          const bool fearActive = ImGui::IsItemActive();
+          ImGui::SetNextItemWidth(160.0f);
+          ImGui::SliderInt("Health", &state.seedDraftHealth, 0, 100);
+          const bool healthActive = ImGui::IsItemActive();
+          ImGui::SetNextItemWidth(160.0f);
+          ImGui::SliderInt("Fatigue", &state.seedDraftFatigue, 0, 100);
+          const bool fatigueActive = ImGui::IsItemActive();
+          const AgentStateSeed draftSeed{
+              static_cast<PsychologyValue>(state.seedDraftFear),
+              static_cast<ConditionValue>(state.seedDraftHealth),
+              static_cast<ConditionValue>(state.seedDraftFatigue)};
+          // Commit-on-release: while a slider is being dragged (active),
+          // the draft moves alone — no world contact, no event. When the
+          // drag ends the seed fires once with the final value: one
+          // gesture, one delta, one event per axis that moved. Keyboard
+          // edits never make the item active, so they still commit per
+          // key press — one event per key, as before.
+          if (!(fearActive || healthActive || fatigueActive) &&
+              !(draftSeed.fear == agent.seed.fear &&
+                draftSeed.health == agent.seed.health &&
+                draftSeed.fatigue == agent.seed.fatigue)) {
+            if (ok(state.session.seedState(agentIndex, draftSeed))) {
+              state.statusMessage = "seed applied - re-seeds at every compile";
+            } else {
+              // Unreachable with bounded sliders; snap back honestly anyway.
+              // The message stays cause-neutral: seedState fails on an
+              // invalid index too, not just on out-of-range values.
+              state.seedDraftFear = static_cast<int>(agent.seed.fear);
+              state.seedDraftHealth = static_cast<int>(agent.seed.health);
+              state.seedDraftFatigue = static_cast<int>(agent.seed.fatigue);
+              state.statusMessage = "seed not applied - invalid index or value";
+            }
+          }
+        } else {
+          // The library's contract: seeds need a placed agent — unspawned
+          // placements refuse them (the spec stays untouched).
+          ImGui::TextDisabled(
+              "(not placed - fix the room, recompile, then seed)");
+        }
+        ImGui::TreePop();
+      }
+
+      // --- Relationships (authoring) -----------------------------------------
+      // The target picker and the five dimension inputs, moved here from
+      // the Perception panel (which keeps the read-only authored-pairs
+      // readback). Draft + explicit Apply (five dimensions per pair is a
+      // batch edit); written through via SimSession::setRelationship (the
+      // module's single write path, applied live) and re-applied at every
+      // recompile like seeds.
+      if (ImGui::TreeNodeEx("Relationships", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!agent.spawned || !agent.character.valid() ||
+            state.session.world() == nullptr) {
+          // The library's contract: pairs need both sides placed —
+          // unspawned endpoints refuse without world contact (SIM-075's
+          // strict contract): fix the room, recompile, then author.
+          ImGui::TextDisabled(
+              "(not placed - fix the room, recompile, then author)");
+        } else {
+          const auto &placements = state.session.placements();
+          auto agentLabelOf =
+              [&placements](std::size_t index) -> const char * {
+            if (index >= placements.size()) {
+              return "?";
+            }
+            const AgentPlacement &p = placements[index];
+            return p.label.empty() ? "<agent>" : p.label.c_str();
+          };
+
+          // The pick, validated at use time: out of range, the selection
+          // itself, or an unspawned placement read as unset (removals
+          // reset the pick outright; this is the belt-and-braces).
+          int chosenTarget = -1;
+          if (state.relDraftTarget >= 0 &&
+              state.relDraftTarget < static_cast<int>(placements.size()) &&
+              state.relDraftTarget != state.selectedAgent &&
+              placements[static_cast<std::size_t>(state.relDraftTarget)]
+                  .spawned &&
+              placements[static_cast<std::size_t>(state.relDraftTarget)]
+                  .character.valid()) {
+            chosenTarget = state.relDraftTarget;
+          }
+          char targetPreview[192];
+          std::snprintf(targetPreview, sizeof(targetPreview), "%s",
+                        chosenTarget >= 0
+                            ? agentLabelOf(
+                                  static_cast<std::size_t>(chosenTarget))
+                            : "(choose target)");
+          if (ImGui::BeginCombo("Target##agentRel", targetPreview)) {
+            // Every other placed agent: the library's strict contract needs
+            // both endpoints placed, so unspawned placements are not offered
+            // (and a self-pair never is).
+            for (std::size_t i = 0; i < placements.size(); ++i) {
+              if (static_cast<int>(i) == state.selectedAgent) {
+                continue;
+              }
+              const AgentPlacement &p = placements[i];
+              if (!p.spawned || !p.character.valid()) {
+                continue;
+              }
+              const bool itemSelected =
+                  chosenTarget >= 0 &&
+                  static_cast<int>(i) == chosenTarget;
+              // The id carries the index: duplicate labels (the viewport's
+              // "agent-N" names repeat across delete/place cycles) would
+              // otherwise collide in the combo and make the second
+              // unreliable to pick. The display shows the label alone.
+              char itemLabel[192];
+              std::snprintf(itemLabel, sizeof(itemLabel), "%s##rel%zu",
+                            agentLabelOf(i), i);
+              if (ImGui::Selectable(itemLabel, itemSelected)) {
+                state.relDraftTarget = static_cast<int>(i);
+              }
+              if (itemSelected) {
+                ImGui::SetItemDefaultFocus();
+              }
+            }
+            ImGui::EndCombo();
+          }
+
+          if (chosenTarget >= 0) {
+            // Draft sync: the widgets own the draft ints; synced from the
+            // session's specs when the selection or the target pick changes
+            // (the seed draft's lesson: a stale draft must never write onto
+            // a different agent's pair). Specs, not live values — what the
+            // user is authoring.
+            if (state.relDraftAgentOwner != state.selectedAgent ||
+                state.relDraftTargetOwner != chosenTarget) {
+              state.relDraftAgentOwner = state.selectedAgent;
+              state.relDraftTargetOwner = chosenTarget;
+              state.relDraftValues.fill(0);
+              for (const RelationshipSpec &spec :
+                   state.session.relationships()) {
+                if (static_cast<int>(spec.fromPlacement) ==
+                        state.selectedAgent &&
+                    static_cast<int>(spec.toPlacement) == chosenTarget) {
+                  state.relDraftValues[static_cast<std::size_t>(
+                      spec.dimension)] = static_cast<int>(spec.value);
+                }
+              }
+            }
+            for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+              ImGui::SetNextItemWidth(160.0f);
+              ImGui::SliderInt(
+                  relationshipDimensionName(kAllRelationshipDimensions[d]),
+                  &state.relDraftValues[d], 0, 100);
+            }
+            if (ImGui::Button("Apply relationship##agentRel")) {
+              // One write per dimension, through the module's single write
+              // path: applied live, re-applied at every recompile. The batch
+              // is atomic in practice: every call's validity depends only on
+              // the placements and the world, which the batch itself does
+              // not disturb — with bounded sliders and a validated target all
+              // five succeed or none fails (and a per-call refusal leaves
+              // that spec untouched).
+              bool allOk = true;
+              for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+                if (!ok(state.session.setRelationship(
+                        agentIndex,
+                        static_cast<std::size_t>(chosenTarget),
+                        kAllRelationshipDimensions[d],
+                        static_cast<RelationshipValue>(
+                            state.relDraftValues[d])))) {
+                  allOk = false;
+                }
+              }
+              if (allOk) {
+                state.statusMessage =
+                    "relationship applied - re-applies at every compile";
+              } else {
+                // Unreachable with bounded sliders and a validated target;
+                // force the next frame's resync (snap back to the specs) and
+                // say so honestly (the seed editor's posture).
+                state.relDraftAgentOwner = -1;
+                state.relDraftTargetOwner = -1;
+                state.statusMessage =
+                    "relationship not applied - invalid index or value";
+              }
+            }
+          } else {
+            ImGui::TextDisabled("(choose a placed target above)");
+          }
+        }
+        ImGui::TreePop();
+      }
+
+      // Read-only context: where this agent stands and which room it
+      // occupies (the spec's values — present whether or not it spawned).
+      char row[128];
+      std::snprintf(row, sizeof(row), "Position: (%.2f, %.2f)",
+                    static_cast<double>(agent.position.x),
+                    static_cast<double>(agent.position.y));
+      ImGui::TextDisabled("%s", row);
+      if (agent.bufferRoom < state.buffer.rooms().size()) {
+        std::snprintf(row, sizeof(row), "Room: %s",
+                      state.buffer.rooms()[agent.bufferRoom].name.c_str());
+      } else {
+        std::snprintf(row, sizeof(row), "Room: %zu (missing)",
+                      agent.bufferRoom);
+      }
+      ImGui::TextDisabled("%s", row);
+      if (!agent.spawned) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f),
+                           "Not placed in the current world.");
+      }
+
+      // The destructive action, next to the rest of the agent's editing
+      // surface (moved here from the Perception panel): removes the
+      // placement and drops every draft keyed to the freed index.
+      if (ImGui::Button("Delete selected agent")) {
+        state.session.removeAgent(agentIndex);
+        state.selectedAgent = -1;
+        state.seedDraftOwner = -1; // The freed index is reusable; drop the draft.
+        state.objDraftOwner = -1; // Nor the objectives draft.
+        resetRelationshipDraft(state); // Nor the pair draft's picks.
+        resetScenarioDraft(state); // Nor the scenario draft's picks (the
+                                   // freed index is reusable).
+        // The destroy event is queued, not delivered: other agents' beliefs
+        // about it clear at the next resolve (the next turn) — D1's
+        // eventual-consistency semantics, visible right here. The
+        // relationship cleanup subscriber acts on the destroy at the next
+        // resolve too: the survivor's maps go clean with the knowledge.
+        state.statusMessage =
+            "agent removed - knowledge of it clears on the next turn";
+      }
+      ImGui::TreePop();
+    }
   }
 
   if (hasRoom) {
@@ -1221,13 +1664,20 @@ void drawInspector(AppState &state) {
     char header[64];
     std::snprintf(header, sizeof(header), "Room %zu", r);
     if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen)) {
-      // Sized from the value: a fixed buffer would truncate long names
-      // and drop the tail on the first keystroke.
-      std::vector<char> nameBuf(room.name.size() + 1);
-      std::memcpy(nameBuf.data(), room.name.data(), room.name.size() + 1);
-      ImGui::SetNextItemWidth(-1);
-      if (ImGui::InputText("Name##room", nameBuf.data(), nameBuf.size())) {
-        state.buffer.renameRoom(r, nameBuf.data());
+      // A fixed buffer with slack (the definition field's pattern). imgui
+      // caps insertions at the buffer it is given (STB_TEXTEDIT_INSERTCHARS:
+      // avail = BufCapacity - 1 - TextLen), so a buffer sized to the current
+      // name has zero slack: every keystroke is silently cancelled, and once
+      // emptied the field can never accept input again. While focused imgui
+      // ignores this buffer and edits its internal copy, writing back on
+      // every edit; renameRoom fires on Enter/deactivate. Names over the cap
+      // are truncated (diagnostic labels; the definition field accepts the
+      // same limit).
+      char nameBuf[128];
+      std::snprintf(nameBuf, sizeof(nameBuf), "%s", room.name.c_str());
+      ImGui::SetNextItemWidth(128);
+      if (ImGui::InputText("Name##room", nameBuf, IM_ARRAYSIZE(nameBuf))) {
+        state.buffer.renameRoom(r, nameBuf);
       }
 
       ImGui::Text("Vertices: %zu", room.vertices.size());
@@ -1253,6 +1703,7 @@ void drawInspector(AppState &state) {
         state.selectedDoor = -1;
         state.selectedAgent = -1; // Placement indices shifted or dropped.
         state.seedDraftOwner = -1; // Nor the seed draft's owner.
+        state.objDraftOwner = -1; // Nor the objectives draft.
         resetRelationshipDraft(state); // Nor the pair draft's picks.
         resetScenarioDraft(state); // Nor the scenario draft's picks.
         resetPathTool(state); // See the tree's Remove room: indices shift.
@@ -1278,7 +1729,7 @@ void drawInspector(AppState &state) {
                           "only width is editable.");
       ImGui::Text("t = %.4f", static_cast<double>(door.t));
 
-      ImGui::SetNextItemWidth(-1);
+      ImGui::SetNextItemWidth(128);
       float width = door.width;
       if (ImGui::DragFloat("Width##door", &width, 0.05f, 0.0f, 0.0f, "%.2f")) {
         state.buffer.setDoorWidth(d, width);
@@ -1318,6 +1769,22 @@ void drawInspector(AppState &state) {
       } else if (state.compiled && state.bufferDirty) {
         ImGui::TextDisabled(
             "Stale - Apply & compile to refresh door status.");
+      } else if (state.compiled) {
+        // A clean compile exists, but this door has no runtime mapping:
+        // the rebuild skipped it (its room was skipped, or its edge is no
+        // longer shared / its position duplicates another door). The
+        // report carries the specific reason, prefixed with the door's
+        // identity ("door <d> ..."), so surface it instead of claiming
+        // the world was never compiled.
+        ImGui::TextDisabled("Skipped at the last compile - no runtime "
+                            "mapping for this door.");
+        const std::string prefix = "door " + std::to_string(d) + " ";
+        for (const std::string &msg : state.report().messages) {
+          if (msg.compare(0, prefix.size(), prefix) == 0) {
+            ImGui::TextWrapped("%s", msg.c_str());
+            break;
+          }
+        }
       } else {
         ImGui::TextDisabled("Not compiled - Apply & compile to toggle status.");
       }
@@ -1437,6 +1904,15 @@ void drawModals(AppState &state) {
         ImGui::CloseCurrentPopup();
         loadScenarioFile(state, path);
       }
+    } else if (state.confirmAction ==
+               AppState::ConfirmAction::kNewScenario) {
+      ImGui::Text("Discard the session and start a new scenario? "
+                  "The map (rooms and doors) is kept.");
+      if (ImGui::Button("Discard & author", ImVec2(140, 0))) {
+        newScenarioSession(state);
+        state.confirmAction = AppState::ConfirmAction::kNone;
+        ImGui::CloseCurrentPopup();
+      }
     } else {
       ImGui::Text("Discard unsaved changes and start a new session?");
       if (ImGui::Button("Discard & new", ImVec2(140, 0))) {
@@ -1450,6 +1926,7 @@ void drawModals(AppState &state) {
         state.selectedAgent = -1;
         state.selectedDefinition = -1;
         state.seedDraftOwner = -1;
+        state.objDraftOwner = -1; // Nor the objectives draft.
         resetRelationshipDraft(state); // Nor the pair draft's picks.
         resetScenarioDraft(state); // Nor the scenario draft's picks.
         state.placeAgentMode = false;
@@ -1467,6 +1944,31 @@ void drawModals(AppState &state) {
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(110, 0))) {
       state.confirmAction = AppState::ConfirmAction::kNone;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  // Message dialog: the visible explanation for a refused operation (Save
+  // Scenario's gates and export errors). Opened one-shot via
+  // openMessageRequest, mirroring the confirm popup. TextWrapped needs a
+  // width to wrap at — imgui warns it "won't work on an auto-resizing
+  // window" — so the width is pinned (440) and the height auto-fits
+  // (SetNextWindowSize's 0.0f means "auto-fit that axis").
+  if (state.openMessageRequest) {
+    ImGui::OpenPopup("Message");
+    state.openMessageRequest = false;
+  }
+  ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_Always);
+  if (ImGui::BeginPopupModal("Message", nullptr, 0)) {
+    ImGui::TextUnformatted(state.messageTitle.c_str());
+    ImGui::Separator();
+    ImGui::Spacing();
+    for (const std::string &line : state.messageLines) {
+      ImGui::TextWrapped("%s", line.c_str());
+      ImGui::Spacing();
+    }
+    if (ImGui::Button("OK", ImVec2(110, 0))) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
@@ -2177,11 +2679,18 @@ void drawPerceptionPanel(AppState &state) {
                     p.spawned ? "" : "  [not placed]");
       if (ImGui::Selectable(label, selected)) {
         state.selectedAgent = selected ? -1 : static_cast<int>(i);
+        if (state.selectedAgent >= 0) {
+          // Mutually exclusive: selecting an agent clears any geometry pick.
+          state.selectedRoom = -1;
+          state.selectedDoor = -1;
+          state.selectedWall = -1;
+        }
         // Any selection change forces a draft resync: the seed draft must
         // never outlive the placement it was synced to — placement indices
         // are reused by remove/place cycles, and a stale draft would write
         // the old agent's seed onto the new one.
         state.seedDraftOwner = -1;
+        state.objDraftOwner = -1; // Nor the objectives draft.
         // Nor the decision probe's snapshots (SIM-084): they describe the
         // agent that was selected when the pipeline ran — the staged Score
         // resolves that agent's decision context, so a probe surviving a
@@ -2249,24 +2758,13 @@ void drawPerceptionPanel(AppState &state) {
       }
       // --- Starting runtime state (SIM-075) ----------------------------------
       // Seed vs. live: the spec-vs-live pattern the positions established,
-      // extended to fear/health/fatigue. Seeds need a placed agent —
-      // unspawned placements refuse them (the library's contract). Edited
-      // here and committed via SimSession::seedState (the controlled write
-      // paths only, applied live) **on slider release** — one authoring
-      // gesture, one seed write, one event (SIM-077 made the events
-      // visible, and the write-through this replaced logged every drag
-      // frame's intermediate value). Re-applied at every recompile:
+      // extended to fear/health/fatigue. Read-only here: the seed editor
+      // lives in the Inspector, committed via SimSession::seedState on
+      // slider release — one authoring gesture, one seed write, one event
+      // (SIM-077 made the events visible), re-applied at every recompile:
       // agents return to their seed values like they return to their spec
       // positions.
       {
-        // Draft sync: the sliders own the draft ints; synced from the spec
-        // when the selection changes.
-        if (state.seedDraftOwner != state.selectedAgent) {
-          state.seedDraftOwner = state.selectedAgent;
-          state.seedDraftFear = static_cast<int>(sel.seed.fear);
-          state.seedDraftHealth = static_cast<int>(sel.seed.health);
-          state.seedDraftFatigue = static_cast<int>(sel.seed.fatigue);
-        }
         ImGui::TextDisabled("    seed: fear %d · health %d · fatigue %d",
                             static_cast<int>(sel.seed.fear),
                             static_cast<int>(sel.seed.health),
@@ -2285,67 +2783,6 @@ void drawPerceptionPanel(AppState &state) {
                 static_cast<int>(cond->get(PhysicalDimension::kFatigue)));
           }
         }
-        if (sel.spawned) {
-          ImGui::SetNextItemWidth(160.0f);
-          ImGui::SliderInt("Fear", &state.seedDraftFear, 0, 100);
-          const bool fearActive = ImGui::IsItemActive();
-          ImGui::SetNextItemWidth(160.0f);
-          ImGui::SliderInt("Health", &state.seedDraftHealth, 0, 100);
-          const bool healthActive = ImGui::IsItemActive();
-          ImGui::SetNextItemWidth(160.0f);
-          ImGui::SliderInt("Fatigue", &state.seedDraftFatigue, 0, 100);
-          const bool fatigueActive = ImGui::IsItemActive();
-          const AgentStateSeed draftSeed{
-              static_cast<PsychologyValue>(state.seedDraftFear),
-              static_cast<ConditionValue>(state.seedDraftHealth),
-              static_cast<ConditionValue>(state.seedDraftFatigue)};
-          // Commit-on-release: while a slider is being dragged (active),
-          // the draft moves alone — no world contact, no event. When the
-          // drag ends the seed fires once with the final value: one
-          // gesture, one delta, one event per axis that moved. Keyboard
-          // edits never make the item active, so they still commit per
-          // key press — one event per key, as before.
-          if (!(fearActive || healthActive || fatigueActive) &&
-              !(draftSeed.fear == sel.seed.fear &&
-                draftSeed.health == sel.seed.health &&
-                draftSeed.fatigue == sel.seed.fatigue)) {
-            if (ok(state.session.seedState(
-                    static_cast<std::size_t>(state.selectedAgent),
-                    draftSeed))) {
-              // The live readout above shows the new values from the next
-              // frame; fear decays from the next turn (the recovery tick).
-              state.statusMessage = "seed applied - re-seeds at every compile";
-            } else {
-              // Unreachable with bounded sliders; snap back honestly anyway.
-              // The message stays cause-neutral: seedState fails on an
-              // invalid index too, not just on out-of-range values.
-              state.seedDraftFear = static_cast<int>(sel.seed.fear);
-              state.seedDraftHealth = static_cast<int>(sel.seed.health);
-              state.seedDraftFatigue = static_cast<int>(sel.seed.fatigue);
-              state.statusMessage = "seed not applied - invalid index or value";
-            }
-          }
-        } else {
-          // The library's contract: seeds need a placed agent — unspawned
-          // placements refuse them (the spec stays untouched).
-          ImGui::TextDisabled(
-              "    (not placed - fix the room, recompile, then seed)");
-        }
-      }
-      if (ImGui::Button("Delete selected agent")) {
-        state.session.removeAgent(static_cast<std::size_t>(state.selectedAgent));
-        state.selectedAgent = -1;
-        state.seedDraftOwner = -1; // The freed index is reusable; drop the draft.
-        resetRelationshipDraft(state); // Nor the pair draft's picks.
-        resetScenarioDraft(state); // Nor the scenario draft's picks (the
-                                   // freed index is reusable).
-        // The destroy event is queued, not delivered: other agents' beliefs
-        // about it clear at the next resolve (the next turn) — D1's
-        // eventual-consistency semantics, visible right here. The
-        // relationship cleanup subscriber acts on the destroy at the next
-        // resolve too: the survivor's maps go clean with the knowledge.
-        state.statusMessage =
-            "agent removed - knowledge of it clears on the next turn";
       }
     }
     ImGui::TreePop();
@@ -2437,121 +2874,6 @@ void drawPerceptionPanel(AppState &state) {
         }
         if (!anyPair) {
           ImGui::TextDisabled("(no authored pairs involving this agent)");
-        }
-
-        // The editor: a target picker and the five dimension inputs.
-        ImGui::Separator();
-        // The pick, validated at use time: out of range, the selection
-        // itself, or an unspawned placement read as unset (removals reset
-        // the pick outright; this is the belt-and-braces).
-        int chosenTarget = -1;
-        if (state.relDraftTarget >= 0 &&
-            state.relDraftTarget < static_cast<int>(placements.size()) &&
-            state.relDraftTarget != state.selectedAgent &&
-            placements[static_cast<std::size_t>(state.relDraftTarget)]
-                .spawned &&
-            placements[static_cast<std::size_t>(state.relDraftTarget)]
-                .character.valid()) {
-          chosenTarget = state.relDraftTarget;
-        }
-        char targetPreview[192];
-        std::snprintf(targetPreview, sizeof(targetPreview), "%s",
-                      chosenTarget >= 0
-                          ? agentLabelOf(static_cast<std::size_t>(chosenTarget))
-                          : "(choose target)");
-        if (ImGui::BeginCombo("Target##relationships", targetPreview)) {
-          // Every other placed agent: the library's strict contract needs
-          // both endpoints placed, so unspawned placements are not offered
-          // (and a self-pair never is).
-          for (std::size_t i = 0; i < placements.size(); ++i) {
-            if (static_cast<int>(i) == state.selectedAgent) {
-              continue;
-            }
-            const AgentPlacement &p = placements[i];
-            if (!p.spawned || !p.character.valid()) {
-              continue;
-            }
-            const bool itemSelected =
-                chosenTarget >= 0 &&
-                static_cast<int>(i) == chosenTarget;
-            // The id carries the index: duplicate labels (the viewport's
-            // "agent-N" names repeat across delete/place cycles) would
-            // otherwise collide in the combo and make the second
-            // unreliable to pick. The display shows the label alone.
-            char itemLabel[192];
-            std::snprintf(itemLabel, sizeof(itemLabel), "%s##rel%zu",
-                          agentLabelOf(i), i);
-            if (ImGui::Selectable(itemLabel, itemSelected)) {
-              state.relDraftTarget = static_cast<int>(i);
-            }
-            if (itemSelected) {
-              ImGui::SetItemDefaultFocus();
-            }
-          }
-          ImGui::EndCombo();
-        }
-
-        if (chosenTarget >= 0) {
-          // Draft sync: the widgets own the draft ints; synced from the
-          // session's specs when the selection or the target pick changes
-          // (the seed draft's lesson: a stale draft must never write onto
-          // a different agent's pair). Specs, not live values — what the
-          // user is authoring.
-          if (state.relDraftAgentOwner != state.selectedAgent ||
-              state.relDraftTargetOwner != chosenTarget) {
-            state.relDraftAgentOwner = state.selectedAgent;
-            state.relDraftTargetOwner = chosenTarget;
-            state.relDraftValues.fill(0);
-            for (const RelationshipSpec &spec :
-                 state.session.relationships()) {
-              if (static_cast<int>(spec.fromPlacement) ==
-                      state.selectedAgent &&
-                  static_cast<int>(spec.toPlacement) == chosenTarget) {
-                state.relDraftValues[static_cast<std::size_t>(
-                    spec.dimension)] = static_cast<int>(spec.value);
-              }
-            }
-          }
-          for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
-            ImGui::SetNextItemWidth(160.0f);
-            ImGui::SliderInt(
-                relationshipDimensionName(kAllRelationshipDimensions[d]),
-                &state.relDraftValues[d], 0, 100);
-          }
-          if (ImGui::Button("Apply relationship##relationships")) {
-            // One write per dimension, through the module's single write
-            // path: applied live, re-applied at every recompile. The batch
-            // is atomic in practice: every call's validity depends only on
-            // the placements and the world, which the batch itself does
-            // not disturb — with bounded sliders and a validated target all
-            // five succeed or none fails (and a per-call refusal leaves
-            // that spec untouched).
-            bool allOk = true;
-            for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
-              if (!ok(state.session.setRelationship(
-                      selIndex,
-                      static_cast<std::size_t>(chosenTarget),
-                      kAllRelationshipDimensions[d],
-                      static_cast<RelationshipValue>(
-                          state.relDraftValues[d])))) {
-                allOk = false;
-              }
-            }
-            if (allOk) {
-              state.statusMessage =
-                  "relationship applied - re-applies at every compile";
-            } else {
-              // Unreachable with bounded sliders and a validated target;
-              // force the next frame's resync (snap back to the specs) and
-              // say so honestly (the seed block's posture).
-              state.relDraftAgentOwner = -1;
-              state.relDraftTargetOwner = -1;
-              state.statusMessage =
-                  "relationship not applied - invalid index or value";
-            }
-          }
-        } else {
-          ImGui::TextDisabled("(choose a placed target above)");
         }
       }
     }
@@ -3094,8 +3416,9 @@ void drawTurnPanel(AppState &state) {
 void drawScenarioPanel(AppState &state) {
   const scenario::ScenarioDocument *doc = state.session.scenario();
   if (doc == nullptr) {
-    ImGui::TextDisabled("no scenario loaded - File > Open Scenario loads one\n"
-                        "(the run and verdict surfaces follow the load).");
+    ImGui::TextDisabled("no scenario held - File > New Scenario starts "
+                        "authoring one\n(File > Open Scenario loads one; the "
+                        "run and verdict surfaces follow the hold).");
     return;
   }
 
@@ -3174,176 +3497,211 @@ void drawScenarioPanel(AppState &state) {
   // and every successful edit resets the verdict cache: the cached verdicts
   // describe the run these edits changed. Not gated on canAct: authoring is
   // document-level (the specs exist whether or not the world compiled).
+  // The panel splits the two kinds of field into their own trees: Scenario
+  // holds the document-level fields (one value for the whole run — the seed
+  // is not per-assertion), Assertions holds the per-assertion fields (the
+  // add form and the authored list).
   ImGui::Separator();
-  if (ImGui::TreeNodeEx("Authoring (assertions, seed, turn limit)", 0)) {
-    // Seed and turn limit: the inputs draw from the session every frame, so
-    // a rejected value snaps back to the session's own (validate-once — the
-    // mutator refuses, never clamps).
-    std::uint64_t seedInput = doc->seed;
-    if (ImGui::InputScalar("Seed", ImGuiDataType_U64, &seedInput, nullptr,
-                           nullptr, "%llu")) {
-      if (session.setScenarioSeed(seedInput) == Status::kOk) {
-        resetScenarioVerdicts(state);
-        state.statusMessage =
-            "scenario seed set to " + std::to_string(seedInput);
+  if (ImGui::TreeNodeEx("Authoring", 0)) {
+    // The scenario-level fields: the document's own metadata and run knobs.
+    if (ImGui::TreeNodeEx("Scenario (name, notes, seed, turn limit)",
+                          ImGuiTreeNodeFlags_DefaultOpen)) {
+      // Name and notes (SIM-092's mutators): the document's metadata,
+      // authored in place — the header's title and the export's fields
+      // follow live. The inputs draw from the session every frame and write
+      // on every edit; neither mutator can fail while a document is held,
+      // and neither changes the run, so no verdict reset and no status
+      // spam.
+      char nameBuf[256];
+      std::snprintf(nameBuf, sizeof(nameBuf), "%s", doc->name.c_str());
+      if (ImGui::InputText("Name##scenarioAuthoring", nameBuf,
+                           sizeof(nameBuf))) {
+        session.setScenarioName(nameBuf);
       }
-      // setScenarioSeed cannot fail past the panel's scenario gate — the
-      // snap-back is the belt-and-braces.
-    }
-    int turnLimitInput = doc->turnLimit;
-    if (ImGui::InputInt("Turn limit", &turnLimitInput)) {
-      if (session.setScenarioTurnLimit(turnLimitInput) == Status::kOk) {
-        resetScenarioVerdicts(state);
-        state.statusMessage = "scenario turn limit set to " +
-                              std::to_string(turnLimitInput);
-      } else {
-        state.statusMessage = "turn limit must be 1..1000000 - keeping " +
-                              std::to_string(doc->turnLimit);
+      char notesBuf[1024];
+      std::snprintf(notesBuf, sizeof(notesBuf), "%s", doc->notes.c_str());
+      if (ImGui::InputTextMultiline("Notes##scenarioAuthoring", notesBuf,
+                                    sizeof(notesBuf), ImVec2(0, 60))) {
+        session.setScenarioNotes(notesBuf);
       }
-    }
-
-    // The add-assertion form: pick an instance (a placement), one of its
-    // objectives (the holdings the writer binds), the expected outcome —
-    // the author's choice, the editor never guesses it.
-    const std::vector<AgentPlacement> &placements = session.placements();
-    // Bounds-checked picks: a removal re-indexes or drops (the removal
-    // sites drop the picks outright — this is the belt-and-braces).
-    const bool instanceValid =
-        state.scenarioDraftInstance >= 0 &&
-        static_cast<std::size_t>(state.scenarioDraftInstance) <
-            placements.size();
-    const std::string instancePreview =
-        instanceValid
-            ? (placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
-                       .label.empty()
-                   ? std::string("(no label)")
-                   : placements[static_cast<std::size_t>(
-                                       state.scenarioDraftInstance)]
-                         .label)
-            : std::string("(pick an instance)");
-    if (ImGui::BeginCombo("Instance##scenarioAuthoring",
-                          instancePreview.c_str())) {
-      for (std::size_t p = 0; p < placements.size(); ++p) {
-        const std::string label =
-            placements[p].label.empty() ? std::string("(no label)")
-                                        : placements[p].label;
-        const bool selected =
-            instanceValid && p == static_cast<std::size_t>(
-                                      state.scenarioDraftInstance);
-        if (ImGui::Selectable(label.c_str(), selected)) {
-          state.scenarioDraftInstance = static_cast<int>(p);
-          state.scenarioDraftObjective = -1; // The pick follows the instance.
+      // Seed and turn limit: the inputs draw from the session every frame, so
+      // a rejected value snaps back to the session's own (validate-once — the
+      // mutator refuses, never clamps). The seed is the scenario's own: one
+      // value seeds the whole run every assertion is judged against.
+      std::uint64_t seedInput = doc->seed;
+      if (ImGui::InputScalar("Seed", ImGuiDataType_U64, &seedInput, nullptr,
+                             nullptr, "%llu")) {
+        if (session.setScenarioSeed(seedInput) == Status::kOk) {
+          resetScenarioVerdicts(state);
+          state.statusMessage =
+              "scenario seed set to " + std::to_string(seedInput);
+        } else {
+          // The mutator refuses a seed above the signed 64-bit range (the
+          // loader reads it back signed); the value snaps back to the
+          // session's own.
+          state.statusMessage =
+              "seed must fit a signed 64-bit integer (max 9223372036854775807)";
         }
       }
-      ImGui::EndCombo();
-    }
-    const std::vector<scenario::Objective> *holdings =
-        instanceValid
-            ? &placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
-                  .objectives
-            : nullptr;
-    const bool objectiveValid =
-        holdings != nullptr && state.scenarioDraftObjective >= 0 &&
-        static_cast<std::size_t>(state.scenarioDraftObjective) <
-            holdings->size();
-    std::string objectivePreview = "(pick an objective)";
-    if (objectiveValid) {
-      objectivePreview =
-          (*holdings)[static_cast<std::size_t>(state.scenarioDraftObjective)]
-              .label;
-      if (objectivePreview.empty()) {
-        objectivePreview = "(no label)";
+      int turnLimitInput = doc->turnLimit;
+      if (ImGui::InputInt("Turn limit", &turnLimitInput)) {
+        if (session.setScenarioTurnLimit(turnLimitInput) == Status::kOk) {
+          resetScenarioVerdicts(state);
+          state.statusMessage = "scenario turn limit set to " +
+                                std::to_string(turnLimitInput);
+        } else {
+          state.statusMessage = "turn limit must be 1..1000000 - keeping " +
+                                std::to_string(doc->turnLimit);
+        }
       }
+      ImGui::TreePop();
     }
-    if (ImGui::BeginCombo("Objective##scenarioAuthoring",
-                          objectivePreview.c_str())) {
-      if (holdings != nullptr) {
-        for (std::size_t o = 0; o < holdings->size(); ++o) {
+    // The per-assertion fields: the add form and the authored list.
+    if (ImGui::TreeNodeEx("Assertions", ImGuiTreeNodeFlags_DefaultOpen)) {
+      // The add-assertion form: pick an instance (a placement), one of its
+      // objectives (the holdings the writer binds), the expected outcome —
+      // the author's choice, the editor never guesses it.
+      const std::vector<AgentPlacement> &placements = session.placements();
+      // Bounds-checked picks: a removal re-indexes or drops (the removal
+      // sites drop the picks outright — this is the belt-and-braces).
+      const bool instanceValid =
+          state.scenarioDraftInstance >= 0 &&
+          static_cast<std::size_t>(state.scenarioDraftInstance) <
+              placements.size();
+      const std::string instancePreview =
+          instanceValid
+              ? (placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
+                         .label.empty()
+                     ? std::string("(no label)")
+                     : placements[static_cast<std::size_t>(
+                                         state.scenarioDraftInstance)]
+                           .label)
+              : std::string("(pick an instance)");
+      if (ImGui::BeginCombo("Instance##scenarioAuthoring",
+                            instancePreview.c_str())) {
+        for (std::size_t p = 0; p < placements.size(); ++p) {
           const std::string label =
-              (*holdings)[o].label.empty() ? std::string("(no label)")
-                                           : (*holdings)[o].label;
-          const bool selected = objectiveValid &&
-                                o == static_cast<std::size_t>(
-                                         state.scenarioDraftObjective);
+              placements[p].label.empty() ? std::string("(no label)")
+                                          : placements[p].label;
+          const bool selected =
+              instanceValid && p == static_cast<std::size_t>(
+                                        state.scenarioDraftInstance);
           if (ImGui::Selectable(label.c_str(), selected)) {
-            state.scenarioDraftObjective = static_cast<int>(o);
+            state.scenarioDraftInstance = static_cast<int>(p);
+            state.scenarioDraftObjective = -1; // The pick follows the instance.
+          }
+        }
+        ImGui::EndCombo();
+      }
+      const std::vector<scenario::Objective> *holdings =
+          instanceValid
+              ? &placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
+                    .objectives
+              : nullptr;
+      const bool objectiveValid =
+          holdings != nullptr && state.scenarioDraftObjective >= 0 &&
+          static_cast<std::size_t>(state.scenarioDraftObjective) <
+              holdings->size();
+      std::string objectivePreview = "(pick an objective)";
+      if (objectiveValid) {
+        objectivePreview =
+            (*holdings)[static_cast<std::size_t>(state.scenarioDraftObjective)]
+                .label;
+        if (objectivePreview.empty()) {
+          objectivePreview = "(no label)";
+        }
+      }
+      if (ImGui::BeginCombo("Objective##scenarioAuthoring",
+                            objectivePreview.c_str())) {
+        if (holdings != nullptr) {
+          for (std::size_t o = 0; o < holdings->size(); ++o) {
+            const std::string label =
+                (*holdings)[o].label.empty() ? std::string("(no label)")
+                                             : (*holdings)[o].label;
+            const bool selected = objectiveValid &&
+                                  o == static_cast<std::size_t>(
+                                           state.scenarioDraftObjective);
+            if (ImGui::Selectable(label.c_str(), selected)) {
+              state.scenarioDraftObjective = static_cast<int>(o);
+            }
+          }
+        }
+        ImGui::EndCombo();
+      }
+      const std::string expectPreview =
+          scenarioOutcomeName(static_cast<scenario::Outcome>(
+              state.scenarioDraftExpect));
+      if (ImGui::BeginCombo("Expect##scenarioAuthoring", expectPreview.c_str())) {
+        // The range runs to the format's last outcome enumerator. The
+        // vocabulary is the loader's closed table, pinned by the format's
+        // drift guard (tests/test_scenario_format.cpp): a future enumerator
+        // needs a loader change first, which the drift guard fails on — the
+        // wiring work would surface this loop in the same pass.
+        for (int e = 0; e <= static_cast<int>(scenario::Outcome::kNoPlan); ++e) {
+          if (ImGui::Selectable(scenarioOutcomeName(
+                                    static_cast<scenario::Outcome>(e)),
+                                state.scenarioDraftExpect == e)) {
+            state.scenarioDraftExpect = e;
+          }
+        }
+        ImGui::EndCombo();
+      }
+      if (!instanceValid || !objectiveValid) {
+        ImGui::BeginDisabled();
+      }
+      if (ImGui::Button("Add assertion")) {
+        scenario::Assertion assertion;
+        assertion.instance =
+            placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
+                .label;
+        assertion.objective =
+            (*holdings)[static_cast<std::size_t>(state.scenarioDraftObjective)]
+                .label;
+        assertion.expect = static_cast<scenario::Outcome>(
+            state.scenarioDraftExpect);
+        if (session.addScenarioAssertion(assertion) == Status::kOk) {
+          resetScenarioVerdicts(state); // The cache describes the old list.
+          state.statusMessage = "assertion added: " + assertion.instance +
+                                " / " + assertion.objective + " - expect " +
+                                scenarioOutcomeName(assertion.expect);
+        } else {
+          state.statusMessage =
+              "assertion refused: the references do not resolve - pick again";
+        }
+      }
+      if (!instanceValid || !objectiveValid) {
+        ImGui::EndDisabled();
+      }
+
+      // The authored list, with the document's own references (a dangling
+      // one after an agent removal rides as authored — the export refuses
+      // it, the honest read).
+      ImGui::Separator();
+      // Draw from a snapshot: a Remove click mutates the session's list, and
+      // erasing mid-iteration would shift the rows not yet drawn (a
+      // one-frame skip). At most one button lands per frame, so the
+      // snapshot's indices stay the session's indices for this pass.
+      const std::vector<scenario::Assertion> drawn = doc->assertions;
+      for (std::size_t a = 0; a < drawn.size(); ++a) {
+        const scenario::Assertion &assertion = drawn[a];
+        ImGui::Text("%s / %s   ·   expect %s", assertion.instance.c_str(),
+                    assertion.objective.c_str(),
+                    scenarioOutcomeName(assertion.expect));
+        ImGui::SameLine();
+        const std::string removeLabel =
+            "Remove##scenarioAssert" + std::to_string(a);
+        if (ImGui::Button(removeLabel.c_str())) {
+          if (session.removeScenarioAssertion(a) == Status::kOk) {
+            resetScenarioVerdicts(state);
+            state.statusMessage = "assertion removed";
           }
         }
       }
-      ImGui::EndCombo();
-    }
-    const std::string expectPreview =
-        scenarioOutcomeName(static_cast<scenario::Outcome>(
-            state.scenarioDraftExpect));
-    if (ImGui::BeginCombo("Expect##scenarioAuthoring", expectPreview.c_str())) {
-      // The range runs to the format's last outcome enumerator. The
-      // vocabulary is the loader's closed table, pinned by the format's
-      // drift guard (tests/test_scenario_format.cpp): a future enumerator
-      // needs a loader change first, which the drift guard fails on — the
-      // wiring work would surface this loop in the same pass.
-      for (int e = 0; e <= static_cast<int>(scenario::Outcome::kNoPlan); ++e) {
-        if (ImGui::Selectable(scenarioOutcomeName(
-                                  static_cast<scenario::Outcome>(e)),
-                              state.scenarioDraftExpect == e)) {
-          state.scenarioDraftExpect = e;
-        }
+      if (doc->assertions.empty()) {
+        ImGui::TextDisabled("(no assertions - add one above; the format "
+                            "requires at least one)");
       }
-      ImGui::EndCombo();
-    }
-    if (!instanceValid || !objectiveValid) {
-      ImGui::BeginDisabled();
-    }
-    if (ImGui::Button("Add assertion")) {
-      scenario::Assertion assertion;
-      assertion.instance =
-          placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
-              .label;
-      assertion.objective =
-          (*holdings)[static_cast<std::size_t>(state.scenarioDraftObjective)]
-              .label;
-      assertion.expect = static_cast<scenario::Outcome>(
-          state.scenarioDraftExpect);
-      if (session.addScenarioAssertion(assertion) == Status::kOk) {
-        resetScenarioVerdicts(state); // The cache describes the old list.
-        state.statusMessage = "assertion added: " + assertion.instance +
-                              " / " + assertion.objective + " - expect " +
-                              scenarioOutcomeName(assertion.expect);
-      } else {
-        state.statusMessage =
-            "assertion refused: the references do not resolve - pick again";
-      }
-    }
-    if (!instanceValid || !objectiveValid) {
-      ImGui::EndDisabled();
-    }
-
-    // The authored list, with the document's own references (a dangling
-    // one after an agent removal rides as authored — the export refuses
-    // it, the honest read).
-    ImGui::Separator();
-    // Draw from a snapshot: a Remove click mutates the session's list, and
-    // erasing mid-iteration would shift the rows not yet drawn (a
-    // one-frame skip). At most one button lands per frame, so the
-    // snapshot's indices stay the session's indices for this pass.
-    const std::vector<scenario::Assertion> drawn = doc->assertions;
-    for (std::size_t a = 0; a < drawn.size(); ++a) {
-      const scenario::Assertion &assertion = drawn[a];
-      ImGui::Text("%s / %s   ·   expect %s", assertion.instance.c_str(),
-                  assertion.objective.c_str(),
-                  scenarioOutcomeName(assertion.expect));
-      ImGui::SameLine();
-      const std::string removeLabel =
-          "Remove##scenarioAssert" + std::to_string(a);
-      if (ImGui::Button(removeLabel.c_str())) {
-        if (session.removeScenarioAssertion(a) == Status::kOk) {
-          resetScenarioVerdicts(state);
-          state.statusMessage = "assertion removed";
-        }
-      }
-    }
-    if (doc->assertions.empty()) {
-      ImGui::TextDisabled("(no assertions - add one above; the format "
-                          "requires at least one)");
+      ImGui::TreePop();
     }
     ImGui::TreePop();
   }
@@ -3433,6 +3791,338 @@ void drawScenarioPanel(AppState &state) {
       }
     }
     ImGui::TreePop();
+  }
+}
+
+// The closed four-kind vocabulary, in the enum's declared order and the
+// format's own strings (the loader's objective types — SIM-095's type
+// combo and the holdings rows' type readout).
+constexpr scenario::ObjectiveKind kObjectiveTypeKinds[] = {
+    scenario::ObjectiveKind::kMoveToLocation,
+    scenario::ObjectiveKind::kFollow,
+    scenario::ObjectiveKind::kStay,
+    scenario::ObjectiveKind::kInvestigate};
+constexpr const char *kObjectiveTypeLabels[] = {
+    "moveToLocation", "follow", "stay", "investigate"};
+
+/// \brief The format's string for an objective type; "<unknown>" outside
+/// the closed four-kind range (a spec can only carry a validated type —
+/// the loader and the mutator both refuse — but honesty is cheap).
+const char *objectiveTypeLabel(scenario::ObjectiveKind kind) {
+  if (kind < scenario::ObjectiveKind::kMoveToLocation ||
+      kind > scenario::ObjectiveKind::kInvestigate) {
+    return "<unknown>";
+  }
+  return kObjectiveTypeLabels[static_cast<int>(kind)];
+}
+
+/// \brief The Objectives panel (SIM-095): the authoring surface for
+/// objective holdings — the selected agent's objectives and the form that
+/// authors new ones.
+///
+/// A twelfth panel, driven by the existing selection; not gated on
+/// compiling — authoring happens before any run, like the Characters
+/// panel. The holdings list reads the session's specs every frame (the
+/// panel never caches); the add form's draft lives in AppState with the
+/// seed/relationship draft's owner-stamp discipline (reset on selection
+/// change, never clobbering an edit in flight). Refusals surface in the
+/// status bar and the message dialog (the Save Scenario pattern).
+void drawObjectivesPanel(AppState &state) {
+  const auto &placements = state.session.placements();
+  const bool hasSelection =
+      state.selectedAgent >= 0 &&
+      state.selectedAgent < static_cast<int>(placements.size());
+  if (!hasSelection) {
+    ImGui::Text("Objectives   ·   no agent selected");
+    ImGui::TextDisabled("select an agent to author its objectives\n"
+                        "(pick an agent in the Perception panel's Agents\n"
+                        "list - authoring happens before any run)");
+    return;
+  }
+
+  const std::size_t selIndex = static_cast<std::size_t>(state.selectedAgent);
+  const AgentPlacement &sel = placements[selIndex];
+  ImGui::Text("Objectives   ·   %s",
+              sel.label.empty() ? "<agent>" : sel.label.c_str());
+
+  // --- Holdings list ---------------------------------------------------------
+  // The session's specs, read every frame — the panel never caches. Each
+  // row: label · type · target, the insertion state where it matters, and
+  // the Remove button.
+  if (sel.objectives.empty()) {
+    ImGui::TextDisabled("(no objectives - the form below authors one)");
+  } else {
+    for (std::size_t i = 0; i < sel.objectives.size(); ++i) {
+      const scenario::Objective &obj = sel.objectives[i];
+      ImGui::PushID(static_cast<int>(i));
+
+      // The Remove button leads the row; the description follows and
+      // wraps within the remaining width (the panel is narrow).
+      bool removed = false;
+      if (ImGui::SmallButton("Remove")) {
+        if (ok(state.session.removePlacementObjective(selIndex, i))) {
+          state.statusMessage = "objective removed";
+        } else {
+          // Unreachable through the widgets (the index comes from the
+          // list just drawn) — but it surfaces like every refusal.
+          state.statusMessage = "objective not removed - the mutator refused";
+          raiseMessageDialog(state, "Objective not removed",
+                             {"The mutator refused the removal - the index "
+                              "is out of range (the list changed under it?)."});
+        }
+        removed = true;
+      }
+      if (removed) {
+        ImGui::PopID();
+        break; // The list re-renders from the session next frame.
+      }
+      ImGui::SameLine();
+
+      std::string desc = obj.label;
+      desc += " · ";
+      desc += objectiveTypeLabel(obj.type);
+      desc += " · ";
+      switch (obj.target.kind) {
+      case scenario::TargetKind::kRoom:
+        desc += "room ";
+        desc += obj.target.room;
+        break;
+      case scenario::TargetKind::kInstance:
+        desc += obj.target.instance;
+        break;
+      case scenario::TargetKind::kPoint: {
+        char point[48];
+        std::snprintf(point, sizeof(point), "(%.1f, %.1f)", obj.target.x,
+                      obj.target.y);
+        desc += point;
+        break;
+      }
+      default:
+        desc += "-"; // stay carries no target.
+        break;
+      }
+      // The insertion state: pending compile while the placement is
+      // unspawned (the spec lands at the next apply); inserted/flagged
+      // once it has spawned (the index-parallel id is the record).
+      if (!sel.spawned) {
+        desc += "  ·  pending compile";
+      } else if (i < sel.objectiveIds.size() && sel.objectiveIds[i].valid()) {
+        desc += "  ·  inserted";
+      } else {
+        desc += "  ·  flagged";
+      }
+      ImGui::TextWrapped("%s", desc.c_str());
+      ImGui::PopID();
+    }
+  }
+
+  // The keep-and-flag made visible: the first insertion failure, when the
+  // placement spawned and one objective was refused (SIM-093's
+  // objectiveError). The placement stays spawned — the flag names the
+  // failure, never drops it.
+  if (!sel.objectiveError.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.38f, 1.0f));
+    ImGui::TextWrapped("%s", sel.objectiveError.c_str());
+    ImGui::PopStyleColor();
+  }
+
+  // --- Add form ---------------------------------------------------------------
+  // Draft sync (the seed/relationship draft pattern): the owner stamp
+  // differs from the selection → reset to defaults. An edit in flight
+  // (stamp matches) is never clobbered; a new selection shows the new
+  // agent's holdings (above, read live) and a fresh form.
+  if (state.objDraftOwner != state.selectedAgent) {
+    state.objDraftOwner = state.selectedAgent;
+    state.objDraftLabel.clear();
+    state.objDraftType = 0; // kMoveToLocation — the enum's first.
+    state.objDraftRoom.clear();
+    state.objDraftInstance = -1;
+    state.objDraftX = 0.0;
+    state.objDraftY = 0.0;
+  }
+
+  char labelBuf[128];
+  std::snprintf(labelBuf, sizeof(labelBuf), "%s",
+                state.objDraftLabel.c_str());
+  if (ImGui::InputText("Label##objectives", labelBuf, sizeof(labelBuf))) {
+    state.objDraftLabel = labelBuf;
+  }
+
+  const int typeIdx =
+      (state.objDraftType >= 0 &&
+       state.objDraftType < static_cast<int>(IM_ARRAYSIZE(kObjectiveTypeLabels)))
+          ? state.objDraftType
+          : 0;
+  if (ImGui::BeginCombo("Type##objectives", kObjectiveTypeLabels[typeIdx])) {
+    for (int t = 0; t < static_cast<int>(IM_ARRAYSIZE(kObjectiveTypeLabels));
+         ++t) {
+      if (ImGui::Selectable(kObjectiveTypeLabels[t], t == typeIdx)) {
+        state.objDraftType = t;
+      }
+    }
+    ImGui::EndCombo();
+  }
+
+  // The target widget, switched by type: room combo / instance combo /
+  // x·y inputs / nothing.
+  switch (kObjectiveTypeKinds[typeIdx]) {
+  case scenario::ObjectiveKind::kMoveToLocation: {
+    if (state.buffer.rooms().empty()) {
+      ImGui::TextDisabled("(no rooms in the buffer)");
+    } else {
+      const std::string roomPreview = state.objDraftRoom.empty()
+                                           ? std::string("(pick a room)")
+                                           : state.objDraftRoom;
+      if (ImGui::BeginCombo("Room##objectiveTarget", roomPreview.c_str())) {
+        for (const RoomEntry &room : state.buffer.rooms()) {
+          const bool selected =
+              !room.name.empty() && room.name == state.objDraftRoom;
+          if (ImGui::Selectable(room.name.empty() ? "(no name)"
+                                                  : room.name.c_str(),
+                                selected)) {
+            state.objDraftRoom = room.name;
+          }
+        }
+        ImGui::EndCombo();
+      }
+    }
+    break;
+  }
+  case scenario::ObjectiveKind::kFollow: {
+    if (placements.size() <= 1) {
+      ImGui::TextDisabled("(no other agents to follow)");
+    } else {
+      std::string instancePreview = "(pick an instance)";
+      if (state.objDraftInstance >= 0 &&
+          static_cast<std::size_t>(state.objDraftInstance) <
+              placements.size()) {
+        const std::string &label =
+            placements[static_cast<std::size_t>(state.objDraftInstance)].label;
+        instancePreview = label.empty() ? "(no label)" : label;
+      }
+      if (ImGui::BeginCombo("Instance##objectiveTarget",
+                            instancePreview.c_str())) {
+        for (std::size_t p = 0; p < placements.size(); ++p) {
+          if (p == selIndex) {
+            continue; // Self-follow: the combo never offers it.
+          }
+          const std::string &label = placements[p].label;
+          const bool selected =
+              state.objDraftInstance >= 0 &&
+              static_cast<std::size_t>(state.objDraftInstance) == p;
+          if (ImGui::Selectable(label.empty() ? "(no label)" : label.c_str(),
+                                selected)) {
+            state.objDraftInstance = static_cast<int>(p);
+          }
+        }
+        ImGui::EndCombo();
+      }
+    }
+    break;
+  }
+  case scenario::ObjectiveKind::kInvestigate: {
+    ImGui::SetNextItemWidth(120.0f);
+    ImGui::InputDouble("X##objectivePoint", &state.objDraftX, 0.0, 0.0,
+                       "%.2f");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120.0f);
+    ImGui::InputDouble("Y##objectivePoint", &state.objDraftY, 0.0, 0.0,
+                       "%.2f");
+    break;
+  }
+  case scenario::ObjectiveKind::kStay:
+    ImGui::TextDisabled("(stay carries no target)");
+    break;
+  }
+
+  if (ImGui::Button("Add objective")) {
+    const scenario::ObjectiveKind kind = kObjectiveTypeKinds[typeIdx];
+    const bool instancePicked =
+        state.objDraftInstance >= 0 &&
+        static_cast<std::size_t>(state.objDraftInstance) < placements.size();
+
+    // Resolve the refusal reason panel-side, for the message: the mutator
+    // is the authority (it re-validates everything), but it answers with
+    // a bare Status, so the panel mirrors the two checks the UI can
+    // actually reach (empty/duplicate label) and guards the incomplete
+    // picks before building the objective. (The mutator would accept an
+    // unset room/instance — it validates the pairing, not the value —
+    // and the unset target would flag at the mirror or dangle at export;
+    // the panel asks for the pick instead.)
+    std::string refusal;
+    if (kind == scenario::ObjectiveKind::kFollow && !instancePicked) {
+      refusal = "A follow objective targets another agent - pick the "
+                "instance in the list above.";
+    } else if (kind == scenario::ObjectiveKind::kMoveToLocation &&
+               state.objDraftRoom.empty()) {
+      refusal = "A moveToLocation objective targets a room - pick the room "
+                "in the list above.";
+    } else if (state.objDraftLabel.empty()) {
+      refusal = "The label is empty - objective labels must be non-empty "
+                "and unique within the instance.";
+    } else {
+      for (const scenario::Objective &existing : sel.objectives) {
+        if (existing.label == state.objDraftLabel) {
+          refusal = "An objective labelled \"" + state.objDraftLabel +
+                    "\" already exists - labels must be unique within the "
+                    "instance.";
+          break;
+        }
+      }
+    }
+
+    if (!refusal.empty()) {
+      state.statusMessage = "objective not added";
+      raiseMessageDialog(state, "Objective not added", {refusal});
+    } else {
+      scenario::Objective objective;
+      objective.label = state.objDraftLabel;
+      objective.type = kind;
+      switch (kind) {
+      case scenario::ObjectiveKind::kMoveToLocation:
+        objective.target.kind = scenario::TargetKind::kRoom;
+        objective.target.room = state.objDraftRoom;
+        break;
+      case scenario::ObjectiveKind::kFollow:
+        objective.target.kind = scenario::TargetKind::kInstance;
+        objective.target.instance =
+            placements[static_cast<std::size_t>(state.objDraftInstance)].label;
+        break;
+      case scenario::ObjectiveKind::kStay:
+        objective.target.kind = scenario::TargetKind::kNone;
+        break;
+      case scenario::ObjectiveKind::kInvestigate:
+        objective.target.kind = scenario::TargetKind::kPoint;
+        objective.target.x = state.objDraftX;
+        objective.target.y = state.objDraftY;
+        break;
+      }
+      if (ok(state.session.addPlacementObjective(state.buffer, selIndex,
+                                                 objective))) {
+        // The insertion state, read back from the session: pending
+        // compile while unspawned, flagged where the mirror refused the
+        // new objective (the index-parallel id is the record).
+        const AgentPlacement &after = state.session.placements()[selIndex];
+        if (!after.spawned) {
+          state.statusMessage = "objective added - pending compile";
+        } else if (!after.objectiveIds.empty() &&
+                   !after.objectiveIds.back().valid()) {
+          state.statusMessage = "objective added - flagged (see the list)";
+        } else {
+          state.statusMessage = "objective added";
+        }
+        state.objDraftLabel.clear(); // The form is ready for the next one.
+      } else {
+        // The mutator's own refusals (type/pairing/index): unreachable
+        // through the widgets, but they surface like every other refusal.
+        state.statusMessage = "objective not added - the mutator refused";
+        raiseMessageDialog(state, "Objective not added",
+                           {"The mutator refused the objective - the label "
+                            "must be non-empty and unique within the "
+                            "instance, the type must be one of the four, and "
+                            "the target must pair with the type."});
+      }
+    }
   }
 }
 
@@ -5143,6 +5833,11 @@ int runApp(const std::string &loadPath, const std::string &scenarioPath) {
         // tab with the simulation views too (it is what Place agent places
         // from, and it is authored session state like the placements).
         ImGui::DockBuilderDockWindow(kWindowCharacters, perceptionId);
+        // Objectives panel (SIM-095): the objective holdings' authoring
+        // surface — a tab with the simulation views too (it authors the
+        // specs the runs read, like the Characters panel authors the
+        // definitions).
+        ImGui::DockBuilderDockWindow(kWindowObjectives, perceptionId);
         ImGui::DockBuilderDockWindow(kWindowStatus, bottomId);
         ImGui::DockBuilderDockWindow(kWindowInspector, inspectorId);
         ImGui::DockBuilderDockWindow(kWindowPaths, pathsId);
@@ -5231,6 +5926,14 @@ int runApp(const std::string &loadPath, const std::string &scenarioPath) {
     // the compile they take effect at.
     ImGui::Begin(kWindowCharacters);
     drawCharactersPanel(state);
+    ImGui::End();
+
+    // Objectives panel (SIM-095): the objective holdings' authoring
+    // surface — a tab with the simulation views. Not gated on the turn
+    // walk or on compiling: authoring happens before any run, like the
+    // Characters panel (the specs land at the next compile).
+    ImGui::Begin(kWindowObjectives);
+    drawObjectivesPanel(state);
     ImGui::End();
 
     // Status bar.

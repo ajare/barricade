@@ -245,10 +245,13 @@ struct AgentPlacement {
   std::string label;          ///< Diagnostic label shown in the UI.
   std::size_t bufferRoom = 0; ///< Buffer room index (mapped via report.roomIds).
 
-  /// The scenario room name (SIM-089): non-empty for scenario placements,
-  /// re-resolved against the current buffer's room names at every apply —
-  /// a name that no longer resolves keeps the placement flagged, never
-  /// dropped. Empty for manual placements: \c bufferRoom is authoritative.
+  /// The room this placement occupies (SIM-089, SIM-096): re-resolved
+  /// against the current buffer's room names at every apply — a name that
+  /// no longer resolves keeps the placement flagged, never dropped.
+  /// Scenario placements carry it from the document; manual placements
+  /// derive it from the compiled blueprint so a from-scratch scenario can
+  /// export. \c fromScenario (not this field) is what \c onRoomRemoved
+  /// tests to tell the two placements apart.
   std::string roomName;
 
   Vec2 position;              ///< World-space spawn position (strict interior).
@@ -268,7 +271,9 @@ struct AgentPlacement {
   /// authored order, through the player source — the runner's issuance
   /// pattern. Held in the format's authored form (room/instance names,
   /// point coordinates); the target mapping (room name → room id, instance
-  /// name → character) resolves at re-apply. Empty for manual placements.
+  /// name → character) resolves at re-apply. Manual placements start with a
+  /// default "stay" objective (placeAgent); scenario placements carry the
+  /// document's.
   std::vector<scenario::Objective> objectives;
 
   /// The issued ids of \c objectives, index-parallel (SIM-090): every slot
@@ -290,6 +295,13 @@ struct AgentPlacement {
   /// here, never dropped silently (the keep-and-flag rule's objective
   /// mirror). First failure wins; the remaining objectives still attempt.
   std::string objectiveError;
+
+  /// Provenance (SIM-096): true when this placement was loaded from a
+  /// scenario document, false when placed by hand (\c placeAgent).
+  /// \c onRoomRemoved drops and re-indexes manual placements by
+  /// \c bufferRoom; a scenario placement re-resolves its room by
+  /// \c roomName at the next apply and survives a room removal.
+  bool fromScenario = false;
 };
 
 /// \brief One authored character definition (session state, not document
@@ -573,6 +585,26 @@ class SimSession {
   ///   still hand the very same document to \c apply without re-reading.
   scenario::LoadResult loadScenario(const std::string &path);
 
+  /// \brief Begin authoring a fresh scenario (SIM-092).
+  ///
+  /// The creation-side door the loader does not open. The session resets
+  /// like \c reset — the world, the cast, the definitions, the
+  /// relationships, the run evidence, the seed, the walk, the collector
+  /// and the turn log all drop — then holds a fresh empty
+  /// \c ScenarioDocument: name/notes empty, the seed the session's own
+  /// default (\c kDefaultSimulationSeed), the turn limit the bundled
+  /// scenarios use (300 — inside the loader's range, so a from-scratch
+  /// export round-trips without the author touching it), and empty
+  /// characters/instances/assertions.
+  ///
+  /// A held document is what the export gates read from here on: the
+  /// scenario is authored, not loaded, and the format's requirements
+  /// still bind — the empty document exports only once the author has
+  /// filled the cast (at least one character, instance, assertion). The
+  /// world builds at the next \c apply from nothing but this document —
+  /// placements arrive through the place tool and the authoring mutators.
+  void beginScenarioAuthoring();
+
   /// \brief The loaded scenario, or \c nullptr when none is loaded.
   ///
   /// Session state: held from \c loadScenario until the next \c reset /
@@ -690,6 +722,28 @@ class SimSession {
   ///   scenario is loaded or the limit is out of range (nothing touched).
   Status setScenarioTurnLimit(int turnLimit);
 
+  /// \brief Author the scenario's name (SIM-092).
+  ///
+  /// The format's optional descriptive field: free metadata — any string
+  /// rides, and the export carries it through. Edits the held document
+  /// in place, like the seed and turn-limit mutators: the export (and
+  /// the panel's header) reads it live. A fresh authoring document
+  /// (SIM-092) starts unnamed; this is how it earns one.
+  ///
+  /// \return \c Status::kOk when stored; \c Status::kFailure when no
+  ///   scenario is held (nothing touched).
+  Status setScenarioName(std::string name);
+
+  /// \brief Author the scenario's notes (SIM-092).
+  ///
+  /// The format's other optional descriptive field — the same posture
+  /// as \c setScenarioName: free text, the held document in place,
+  /// fail-safe without one.
+  ///
+  /// \return \c Status::kOk when stored; \c Status::kFailure when no
+  ///   scenario is held (nothing touched).
+  Status setScenarioNotes(std::string notes);
+
   /// \brief Build the scenario document the session exports (SIM-091).
   ///
   /// The session's authored content, at full explicitness (D8): the
@@ -760,6 +814,37 @@ class SimSession {
                     std::string label,
                     std::size_t definition = kNoCharacterDefinition);
 
+  /// \brief Rename a placement (its diagnostic label).
+  ///
+  /// Pure spec edit: the label is a display name (the agent list, the
+  /// logs), stored on the placement and read back for rendering — it never
+  /// touches the world, so it works on unspawned placements too and shows
+  /// on the next frame with no recompile. An out-of-range index changes
+  /// nothing. The label may be empty (the list reads it as "<agent>").
+  ///
+  /// \return \c Status::kOk when the label is stored; \c Status::kFailure
+  ///   when the index is out of range.
+  Status setPlacementLabel(std::size_t placementIndex, std::string label);
+
+  /// \brief Repoint a placement at a different character definition.
+  ///
+  /// Pure spec edit: the placement carries the definition's **session
+  /// index**, and the live character keeps the definition it spawned from
+  /// until the next apply re-spawns it from the new one (the catalog is
+  /// immutable per world — the same compile-bound discipline as editing a
+  /// definition's values). \c definition is a \c characterDefinitions()
+  /// index or \c kNoCharacterDefinition (the shared Observer); an
+  /// out-of-range or tombstoned index is refused, spec untouched (the same
+  /// guard \c placeAgent applies). Works on unspawned placements too (no
+  /// world contact). The use-count that guards definition deletion follows
+  /// the spec automatically.
+  ///
+  /// \return \c Status::kOk when the definition is stored; \c
+  ///   Status::kFailure when the index is out of range or the definition
+  ///   is missing or deleted.
+  Status setPlacementDefinition(std::size_t placementIndex,
+                                std::size_t definition);
+
   /// \brief Author a placement's starting runtime state (SIM-075).
   ///
   /// Requires a spawned placement: the seed is stored on the placement
@@ -778,6 +863,63 @@ class SimSession {
   ///   Status::kFailure when the placement is missing, unspawned, or a
   ///   value is invalid.
   Status seedState(std::size_t placementIndex, const AgentStateSeed &seed);
+
+  // --- Objective authoring (SIM-093) ----------------------------------------
+
+  /// \brief Author an objective onto a placement's spec (SIM-093).
+  ///
+  /// The spec is the source of truth: the objective joins \c objectives in
+  /// authored order — export writes \c instances[] from it, and every
+  /// compile re-issues it into the world (pass 2). Validation mirrors the
+  /// loader: the label non-empty and unique within the instance, the type
+  /// from the closed four-kind vocabulary, the target paired with the
+  /// type exactly (\c targetPairsWithType — moveToLocation takes a room,
+  /// follow an instance, investigate a point, stay none). The UI cannot
+  /// emit a mismatch; the check is defence in depth, and a rejection
+  /// leaves the spec exactly as it was.
+  ///
+  /// The **world mirror** applies when the placement is spawned (\c
+  /// spawned && a valid character && a world): the objective inserts into
+  /// the manager now, through the session's own issuance path and the
+  /// same target resolution as pass 2 (room by name through the buffer's
+  /// rooms and \c report().roomIds, instance by label through the
+  /// spawned placements, point coordinates as-is), and \c objectiveIds
+  /// stays index-parallel. A resolution or insertion failure flags \c
+  /// objectiveError (keep-and-flag — the first failure wins, the spec
+  /// keeps the objective, the next compile retries). An unspawned
+  /// placement is spec-only: the objective lands at the next compile,
+  /// like the definition edits. \c buffer resolves the room names — the
+  /// same dependency \c apply carries.
+  ///
+  /// \return \c Status::kOk when the objective joins the spec (the mirror
+  ///   may flag — that is not a failure of the authoring act); \c
+  ///   Status::kFailure when the index is out of range or the objective
+  ///   fails validation (nothing touched).
+  Status addPlacementObjective(const EditBuffer &buffer,
+                               std::size_t placementIndex,
+                               scenario::Objective objective);
+
+  /// \brief Remove one authored objective by index (SIM-093).
+  ///
+  /// Drops the spec entry and its index-parallel \c objectiveIds slot.
+  /// When the placement is spawned and the slot holds an issued id, the
+  /// manager's holding goes too — abandoned \c kExplicit (the holder, the
+  /// session, ended it deliberately; the manager erases the holding).
+  /// Best-effort: an id the manager no longer holds (a refused issuance,
+  /// a dead owner) has nothing to remove — the spec drop is authoritative
+  /// and the next compile re-issues from the spec either way.
+  ///
+  /// Assertions referencing a removed objective are **not** auto-removed:
+  /// the held document does not edit on removal, and the export refuses
+  /// danglings (the same posture as \c removeAgent). The compile record
+  /// (\c objectiveError) clears when it named the removed objective or
+  /// when nothing is held anymore.
+  ///
+  /// \return \c Status::kOk when the objective left the spec; \c
+  ///   Status::kFailure when either index is out of range (nothing
+  ///   removed).
+  Status removePlacementObjective(std::size_t placementIndex,
+                                  std::size_t objectiveIndex);
 
   // --- Authored relationships (SIM-076) --------------------------------------
   //

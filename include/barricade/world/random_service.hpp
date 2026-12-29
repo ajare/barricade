@@ -65,12 +65,15 @@ namespace barricade {
 
 /// \brief The default master seed for default-constructed worlds.
 ///
-/// A fixed, arbitrary constant (the 64-bit golden-ratio fraction) chosen
-/// once and documented. It is deliberately *not* derived from any
-/// randomness: default construction must stay reproducible (SIM-006
-/// acceptance criteria). Production and tests pass explicit seeds; this
-/// value only keeps \c WorldState{} a valid, deterministic empty world.
-inline constexpr std::uint64_t kDefaultSimulationSeed = 0x9E3779B97F4A7C15ULL;
+/// A fixed, arbitrary constant chosen once and documented. It is the
+/// 64-bit golden-ratio fraction with its top bit cleared, so it fits a
+/// *signed* 64-bit integer: the scenario format reads the seed back as
+/// signed (scenario_loader.cpp), and the default must round-trip. It is
+/// deliberately *not* derived from any randomness: default construction
+/// must stay reproducible (SIM-006 acceptance criteria). Production and
+/// tests pass explicit seeds; this value only keeps \c WorldState{} a
+/// valid, deterministic empty world.
+inline constexpr std::uint64_t kDefaultSimulationSeed = 0x1E3779B97F4A7C15ULL;
 
 /// \brief One independent random stream.
 ///

@@ -122,7 +122,9 @@ struct AppState {
   ViewMode viewMode = ViewMode::kDefinition;
 
   // --- Selection (-1 = none; room/door/agent are buffer/spec indices, wall
-  // is a runtime index) --------------------------------------------------------
+  // is a runtime index). The four are mutually exclusive: at most one is
+  // non-negative at a time (selecting one clears the other three), so the
+  // Inspector shows exactly one selection. -----------------------------------
   int selectedRoom = -1;
   int selectedDoor = -1;
   /// Index into \c env.walls() — a *runtime* index, only meaningful in the
@@ -189,6 +191,24 @@ struct AppState {
   int seedDraftHealth = 100;
   int seedDraftFatigue = 0;
   int seedDraftOwner = -1;
+
+  // --- Objectives draft (SIM-095) ------------------------------------------
+  // The selected placement's new-objective draft: the label, the type (an
+  // index into the four-kind vocabulary, in the enum's declared order),
+  // and the target triple. The widgets own these (imgui needs stable
+  // addresses across frames); reset when \c objDraftOwner differs from
+  // \c selectedAgent (the seed/relationship draft pattern:
+  // order-independent, re-syncing on stamp mismatch), and written
+  // through via SimSession::addPlacementObjective. The followed instance
+  // is held as a placement index (the relationship draft's pattern) and
+  // resolved to its label at Add.
+  std::string objDraftLabel;
+  int objDraftType = 0;      ///< Index into the four-kind vocabulary.
+  std::string objDraftRoom;  ///< kRoom: the room's name.
+  int objDraftInstance = -1; ///< kInstance: the followed placement index.
+  double objDraftX = 0.0;    ///< kPoint: the point's x.
+  double objDraftY = 0.0;    ///< kPoint: the point's y.
+  int objDraftOwner = -1;
 
   // --- Relationship draft (SIM-076) ------------------------------------------
   // The selected placement's outgoing-relationship draft: the target
@@ -362,11 +382,21 @@ struct AppState {
 
   /// Destructive-action confirmation (New; Load over unsaved work; Open
   /// Scenario over unsaved work — SIM-089).
-  enum class ConfirmAction { kNone, kNew, kLoad, kLoadScenario };
+  enum class ConfirmAction { kNone, kNew, kNewScenario, kLoad, kLoadScenario };
   ConfirmAction confirmAction = ConfirmAction::kNone;
   bool openConfirmRequest = false; ///< One-shot: open the confirm popup.
   std::string pendingLoadPath;     ///< Load target stashed behind the confirm.
   std::string pendingScenarioPath; ///< Scenario target stashed behind the confirm.
+
+  /// Message dialog: the visible explanation for a refused operation (Save
+  /// Scenario's gate refusals and export errors). The status bar's quiet
+  /// refusal line is easy to miss; this modal is not — the user must
+  /// acknowledge it, and it lists every issue. Opened one-shot via
+  /// openMessageRequest (rendered in drawModals, mirroring the confirm
+  /// popup).
+  bool openMessageRequest = false;
+  std::string messageTitle;              ///< The dialog's heading.
+  std::vector<std::string> messageLines; ///< The issues, one per entry.
 };
 
 /// \brief Run the editor GUI (imgui docking + GLFW + OpenGL3).
