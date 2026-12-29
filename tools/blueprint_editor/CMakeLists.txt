@@ -212,6 +212,7 @@ add_executable(blueprint_editor
   src/main.cpp
   src/app.cpp
   src/viewport.cpp
+  src/map_render.cpp
 )
 target_link_libraries(blueprint_editor PRIVATE
   editor_lib

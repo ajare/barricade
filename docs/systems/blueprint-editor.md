@@ -101,18 +101,30 @@ tools/blueprint_editor/
     editor_file.hpp       v1 JSON load/save
     rebuild.hpp           EditBuffer → Blueprint (+ report)
     sim_session.hpp       SimSession — WorldState owner, placements, turns, orders
+    map_render.hpp        shared map-draw helper (SIM-097: Viewport + play pane)
     app.hpp               AppState + runApp (GUI shell)
   src/
     editor_buffer.cpp  editor_geometry.cpp  editor_file.cpp  rebuild.cpp
     sim_session.cpp
-    app.cpp  viewport.cpp  main.cpp         (imgui/GLFW shell + CLI)
+    app.cpp  viewport.cpp  map_render.cpp  main.cpp  (imgui/GLFW shell + CLI)
 ```
 
 The split that matters: **`editor_lib`** (buffer, geometry, file, rebuild,
 sim session) contains no imgui or GL includes and is what the test suite
-links against; the **shell** (`app.cpp`, `viewport.cpp`, `main.cpp`) is the
-untested imgui layer. Tests therefore exercise every rule that matters
-without a display.
+links against; the **shell** (`app.cpp`, `viewport.cpp`, `map_render.cpp`,
+`main.cpp`) is the untested imgui layer. Tests therefore exercise every
+rule that matters without a display.
+
+The map rendering itself — rooms, walls, doors, agents — lives in
+**`map_render.cpp`** (SIM-097), a shell-side shared helper: the Viewport
+and the play-window map pane (SIM-099) call one renderer instead of
+growing two. It is parameterised by a camera, the pane's screen frame and
+a `MapDrawParams` description of what to draw, and it changes no state —
+each caller keeps its own camera, interaction and selection. It ships as
+the map's two draw layers (`drawMapGeometry`, then `drawMapAgents`) so a
+caller can interleave its own overlays between them — the Viewport does
+exactly that (path-tool overlay, ghost door, perception circles, plan
+overlay); a pane with no overlays calls the two back to back.
 
 ### The edit buffer and the rebuild rule
 
@@ -1015,6 +1027,79 @@ refusal. A saved scenario joins the CTest suite by copying it into
 `tests/scenarios/` and re-running cmake — the glob is evaluated at configure
 time.
 
+### Play Scenario window (SIM-098)
+
+**Play Scenario** (toolbar) opens the play window — a modal that lets the
+user *play* a loaded scenario: manual pacing, one canonical turn per press,
+the assertion verdicts rendered when the turn limit is reached. The button
+is enabled only with a file-backed scenario held; otherwise it is disabled
+and the hint rides beside it.
+
+**The separate session.** The window plays a **separate** `SimSession`,
+freshly built each time it opens: the held scenario goes through the
+format's one door (`loadScenario` — the same call File → Open Scenario
+makes), then the **current** edit buffer compiles against it (`apply` — the
+scenario's room names re-resolve against it; unmatched placements are kept
+and flagged). The authoring session and its document are never touched, and
+the play state is fully ephemeral: closing the window drops the session and
+all runtime state with it, and reopening builds a fresh, deterministic run
+(the scenario's seed). This is why New Scenario and Open Blueprint drop the
+scenario path with the hold: a from-scratch hold has no file to play, and a
+stale path could let Play load a scenario the session no longer holds — and
+why Save Scenario moves the path to the export: the gate rests on the path
+naming the file the held scenario lives at.
+
+**The file is play's source.** The loader is the format's one door, and it
+takes a path — so the play window reflects the scenario *file*. In-editor
+scenario edits (SIM-091/092's mutators — assertions, seed, turn limit,
+name) reach play only once they are saved and the window is reopened; there
+is no shell-side way to re-reflect a held document into a fresh session.
+
+**The window.** The header row carries the turn counter (`turnCount()`
+against the held document's `turnLimit`); below the map pane (SIM-099) sit
+the run controls: **Next turn** (a single verbatim `stepTurn()`; disabled at
+the limit), **Restart** (re-initialises the run — the session rebuilds its
+world from the same specs and the same buffer at the same seed, so the
+replay is deterministic; the session object itself stays — SIM-089's
+fresh-run model — and the replay does not depend on the scenario file; the
+camera stays, the run-scoped state resets) and **Close**. The pane and the
+counter render before the controls: Close drops the session, and nothing
+past the button row touches it. At the turn limit
+every assertion's verdict is rendered from one `evaluateScenario()` call —
+the shell renders the evaluator's verdicts, never re-derives them; a restart
+drops the cache (the fresh run earns its verdicts by running, SIM-090's
+discipline). The window is resizable and blocks the editor while open, so
+no blueprint edit can happen mid-play. The play state also carries the play
+pane's own camera and agent pick (SIM-099's map pane).
+
+### Play map pane (SIM-099)
+
+The play window's map is a child pane of the modal, rendered **through the
+shared map-draw helper (SIM-097)** — the same two calls the Viewport makes,
+back to back (the pane has no interleaved overlays): the compiled world's
+walls and doors, the agents' dots and labels. No second renderer; the dots
+read exactly as the Viewport's — fear-tinted, the selection white, flagged
+(unspawned) placements red.
+
+**The own camera.** Right-drag pans, the wheel zooms around the cursor —
+the Viewport's interactions, on the play state's own camera. The Viewport's
+camera is never touched, and while the modal is open it receives no hover,
+clicks, or keys — a right-pan already in flight when the window opens
+completes inside it (the Viewport's ungated pan continuation); nothing
+about the Viewport can be started or steered from behind the modal. The
+first draw fits the camera to the buffer — the Viewport's camera-fit
+pattern — so the world is in view when the window opens; Restart keeps the
+view (the replay is watched from the same view), a reopen refits.
+
+**The selection.** Left-click an agent dot selects it (click again to
+deselect) — the grab radius is the Viewport's, the pick happens at the dot's
+live position (exactly where the helper draws it), flagged placements
+included: they stay visible, red, and selectable (keep-and-flag). The
+selection is play-local (`PlayState::selectedAgent` — SIM-100's cards
+consume it) and never touches the authoring selection. The pane mutates
+nothing: no right-click surgery, no placement — the world is watched, not
+edited.
+
 ## Usage
 
 ```
@@ -1118,7 +1203,10 @@ panel's selected definition, or the shared Observer when none is selected) ·
 **Step turn** (run one
 canonical turn — the scheduler's full lifecycle, resolved; it *completes an
 in-progress Turn-panel walk* rather than starting a second driver on the
-same world). Both observation actions are gated on a clean compile
+same world) · **Play Scenario** (SIM-098: opens the play window — a separate
+session, manual pacing, verdicts at the turn limit; enabled only with a
+file-backed scenario held, the hint riding beside the disabled button). Both
+observation actions (Place agent, Step turn) are gated on a clean compile
 (`compiled && !bufferDirty`). (New / New Scenario / Open Blueprint / Save
 Blueprint / Open Scenario / Save Scenario live in the File menu.)
 

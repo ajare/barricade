@@ -4,14 +4,23 @@
 //
 // Thin-shell rule (proposal §8): everything with teeth lives in
 // editor_lib; this file maps screen ↔ world, draws, and forwards intent.
+//
+// SIM-097: the world → ImDrawList map rendering (rooms, walls, doors,
+// agents) moved to the shared map-draw helper (map_render.cpp /
+// map_render.hpp) — the Viewport and the play-window map pane (SIM-099)
+// call one renderer. What stays here is the Viewport's own: the camera,
+// all interaction and selection, and the layers only the Viewport has —
+// the grid, the path-tool overlay, the Runtime view's selected-room ring,
+// the ghost-door preview, the perception circles and sight-lines, the plan
+// overlay and the cursor readout.
 
 #include "barricade_editor/app.hpp"
 
 #include "barricade/core/geometry.hpp"
-#include "barricade/world/character.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/psychology.hpp" // kGroupInfluenceRadiusMetres (SIM-079).
 #include "barricade_editor/editor_geometry.hpp"
+#include "barricade_editor/map_render.hpp"
 
 #include "imgui.h"
 
@@ -33,37 +42,26 @@ constexpr float kDragThresholdPx = 4.0f; ///< Right-press → pan cutoff.
 constexpr float kZoomMin = 2.0f;
 constexpr float kZoomMax = 2000.0f;
 
-// Colours.
+// Colours — the Viewport's own layers (SIM-097 moved the map's colours —
+// walls, rooms, doors, the agent dots — to map_render.cpp).
 constexpr ImU32 kGridColor = IM_COL32(46, 50, 60, 255);
 constexpr ImU32 kGridMajorColor = IM_COL32(62, 68, 82, 255);
-constexpr ImU32 kWallColor = IM_COL32(216, 226, 240, 255);
-constexpr ImU32 kStaleWallColor =
-    IM_COL32(235, 80, 70, 255); ///< Runtime walls when stale.
-constexpr ImU32 kRoomFill = IM_COL32(64, 110, 160, 40);
-constexpr ImU32 kRoomOutline = IM_COL32(110, 156, 210, 220);
+/// Selection highlight — the Runtime view's selected-room ring (which stays
+/// here, drawn over the path overlay); map_render.cpp keeps its own copy for
+/// the selected wall/door it draws — the two values must not drift apart.
 constexpr ImU32 kRoomOutlineSelected = IM_COL32(160, 200, 255, 255);
-constexpr ImU32 kRoomOutlineInvalid = IM_COL32(235, 80, 70, 255);
-constexpr ImU32 kVertexColor = IM_COL32(180, 200, 230, 255);
-constexpr ImU32 kVertexColorSelected = IM_COL32(255, 255, 255, 255);
 constexpr ImU32 kGhostColor = IM_COL32(120, 230, 140, 160);
-/// Authored (buffer) door in the Definition view. Buffer doors carry no
-/// runtime status, so they use the closed-door amber rather than a status
-/// colour; the Runtime view colours doors by live status.
-constexpr ImU32 kDoorColor = IM_COL32(240, 176, 60, 255);
 /// Path tool route colour (Runtime view only): a ring marks each door the
 /// last query used, and a soft line traces the route through the door
 /// positions. Rooms are deliberately never highlighted.
 constexpr ImU32 kPathDoorColor = IM_COL32(90, 220, 235, 255);
 constexpr ImU32 kPathRouteColor = IM_COL32(90, 220, 235, 150);
+/// UI text colour (the cursor readout); the agent labels the shared helper
+/// draws use the same colour — the two values must not drift apart.
 constexpr ImU32 kTextColor = IM_COL32(170, 178, 190, 255);
 
 // Observation view (agents + perception).
 constexpr float kAgentSnapPx = 10.0f; ///< Grab radius for an agent dot.
-constexpr ImU32 kAgentColor = IM_COL32(120, 220, 130, 255); ///< Spawned agent.
-constexpr ImU32 kAgentColorSelected =
-    IM_COL32(255, 255, 255, 255); ///< Selected agent dot.
-constexpr ImU32 kAgentUnspawnedColor =
-    IM_COL32(235, 80, 70, 255); ///< Flagged agent (re-spawn failed).
 constexpr ImU32 kSightLineColor =
     IM_COL32(250, 220, 90, 210); ///< One observation's sight-line.
 constexpr ImU32 kRangeCircleColor =
@@ -75,15 +73,6 @@ constexpr ImU32 kRangeCircleColor =
 /// colour story.
 constexpr ImU32 kGroupFearCircleColor =
     IM_COL32(245, 120, 60, 90);
-/// Fear tint (SIM-079): the calm → alarm run for a spawned agent's dot,
-/// read through SIM-077's \c agentPsychology. Two linear segments (calm →
-/// amber → alarm) keep the mid-scale a readable "elevated" amber rather
-/// than a muddy green-red mix; the alarm stop is an orange-red distinct
-/// from the flagged agent's red, so "panicking" never reads as "broken".
-constexpr ImU32 kAgentFearMidColor =
-    IM_COL32(246, 190, 72, 255); ///< Half-fear: elevated amber.
-constexpr ImU32 kAgentAlarmColor =
-    IM_COL32(245, 110, 55, 255); ///< Full fear: alarm.
 constexpr ImU32 kPlanPathColor =
     IM_COL32(225, 130, 210, 220); ///< Selected agent's plan route.
 constexpr ImU32 kPlanArrivalColor =
@@ -92,69 +81,6 @@ constexpr ImU32 kPlanGoalColor =
     IM_COL32(225, 130, 210, 130); ///< Planner move step's goal-room walls.
 constexpr ImU32 kPlanDoorStepColor =
     IM_COL32(255, 170, 235, 255); ///< Planner open/close door step marker.
-
-/// \brief Door marker colour by runtime status (proposal §5).
-ImU32 doorStatusColor(DoorStatus status) {
-  switch (status) {
-  case DoorStatus::kClosed:
-    return IM_COL32(240, 176, 60, 255); // Amber.
-  case DoorStatus::kOpen:
-    return IM_COL32(110, 220, 120, 255); // Green.
-  default:
-    return IM_COL32(140, 140, 150, 255); // Locked / broken / destroyed: grey.
-  }
-}
-
-/// \brief One channel of an IM_COL32 colour at \c shift (0–255).
-///
-/// The shifts are imgui's own macros — the packing layout is imgui's to
-/// decide (BGRA is opt-in; the default packs R at shift 0), never this
-/// file's to assume.
-int colourChannel(const ImU32 colour, const int shift) {
-  return static_cast<int>((colour >> shift) & 0xFFu);
-}
-
-/// \brief \c from mixed toward \c to by \c u in [0, 1], channel-wise,
-/// alpha kept at 255.
-///
-/// A per-channel float lerp truncated to an integer with a half-step
-/// rounding: exact at \c u = 0 and \c u = 1 whatever the packing layout,
-/// so a tint's endpoints are its endpoint colours bit-for-bit (the calm
-/// baseline and the alarm both render exactly, never a rounding
-/// artifact).
-ImU32 mixChannelColor(const ImU32 from, const ImU32 to, const float u) {
-  const auto mix = [&](const int shift) {
-    const float a = static_cast<float>(colourChannel(from, shift));
-    const float b = static_cast<float>(colourChannel(to, shift));
-    return static_cast<int>(a + (b - a) * u + 0.5f);
-  };
-  return IM_COL32(mix(IM_COL32_R_SHIFT), mix(IM_COL32_G_SHIFT),
-                  mix(IM_COL32_B_SHIFT), 255);
-}
-
-/// \brief The dot colour for a fear fraction (SIM-079).
-///
-/// Calm (0) is \c kAgentColor bit-for-bit — the neutral agent renders
-/// exactly as today — and full fear (1) is \c kAgentAlarmColor exactly,
-/// through \c kAgentFearMidColor at the halfway point. The guards are the
-/// defensive floor, not a re-derivation (SIM-077 owns the fraction's
-/// arithmetic — the fear value over the scale's cap, [0, 1]), and they
-/// are NaN-safe: every comparison against NaN is false, so \c !(fraction
-/// > 0) sends NaN — a broken read — to the calm baseline alongside
-/// negatives and -0, never into the ramp's float→int conversions.
-ImU32 fearTint(const float fraction) {
-  if (!(fraction > 0.0f)) {
-    return kAgentColor; // NaN, -0 and negatives: the calm baseline.
-  }
-  if (fraction >= 1.0f) {
-    return kAgentAlarmColor; // Full fear — and +inf, past the top.
-  }
-  if (fraction <= 0.5f) {
-    return mixChannelColor(kAgentColor, kAgentFearMidColor, fraction * 2.0f);
-  }
-  return mixChannelColor(kAgentFearMidColor, kAgentAlarmColor,
-                         (fraction - 0.5f) * 2.0f);
-}
 
 /// \brief Index of the wall whose segment is nearest \c p, within
 /// \c maxDist (world units); -1 when no wall is close enough. Walls are
@@ -213,106 +139,27 @@ float snapDoorParameter(const Vec2 &a, const Vec2 &b, float t, float step,
   return projectPointOntoSegment(cellCentre, a, b).t;
 }
 
-/// \brief Ear-clip triangulation of a simple-polygon ring, for the faint
-/// interior fill. Display-only geometry: the ring is already validated
-/// (invalid rings are drawn as red outlines, never filled).
-///
-/// \return triangle index triples into \c ring, or an empty vector when
-///   the ring cannot be triangulated (defensive; a validated ring always
-///   can be).
-std::vector<std::size_t> triangulateRing(const std::vector<Vec2> &ring) {
-  std::vector<std::size_t> out;
-  const std::size_t n = ring.size();
-  if (n < 3) {
-    return out;
-  }
-
-  // Work on a mutable index list, oriented CCW (ear tests assume it).
-  std::vector<std::size_t> idx(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    idx[i] = i;
-  }
-  if (signedArea(ring) < 0.0f) {
-    std::reverse(idx.begin(), idx.end());
-  }
-
-  const auto crossAt = [&](std::size_t a, std::size_t b,
-                           std::size_t c) {
-    return cross(ring[b] - ring[a], ring[c] - ring[a]);
-  };
-  const auto pointInTri = [&](std::size_t p, std::size_t a, std::size_t b,
-                              std::size_t c) {
-    const float d1 = crossAt(a, b, p);
-    const float d2 = crossAt(b, c, p);
-    const float d3 = crossAt(c, a, p);
-    return (d1 >= 0.0f && d2 >= 0.0f && d3 >= 0.0f) ||
-           (d1 <= 0.0f && d2 <= 0.0f && d3 <= 0.0f);
-  };
-
-  // Guard against pathological inputs: at most n ears can be clipped.
-  std::size_t guard = n * n + 16;
-  while (idx.size() > 3 && guard-- > 0) {
-    bool clipped = false;
-    for (std::size_t i = 0; i < idx.size(); ++i) {
-      const std::size_t prev = idx[(i + idx.size() - 1) % idx.size()];
-      const std::size_t curr = idx[i];
-      const std::size_t next = idx[(i + 1) % idx.size()];
-      if (crossAt(prev, curr, next) <= 0.0f) {
-        continue; // Reflex (or degenerate) corner: not an ear.
-      }
-      bool containsVertex = false;
-      for (const std::size_t other : idx) {
-        if (other == prev || other == curr || other == next) {
-          continue;
-        }
-        if (pointInTri(other, prev, curr, next)) {
-          containsVertex = true;
-          break;
-        }
-      }
-      if (containsVertex) {
-        continue;
-      }
-      out.push_back(prev);
-      out.push_back(curr);
-      out.push_back(next);
-      idx.erase(idx.begin() + static_cast<std::ptrdiff_t>(i));
-      clipped = true;
-      break;
-    }
-    if (!clipped) {
-      break; // Defensive: cannot happen for a simple polygon.
-    }
-  }
-  if (idx.size() == 3) {
-    out.push_back(idx[0]);
-    out.push_back(idx[1]);
-    out.push_back(idx[2]);
-  }
-  return out;
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
 // Camera fitting (also used by the toolbar / F key).
 // ---------------------------------------------------------------------------
 
-void fitCameraToBuffer(AppState &state) {
-  const float panelW = state.viewportSize.x > 0.0f ? state.viewportSize.x : 800.0f;
-  const float panelH = state.viewportSize.y > 0.0f ? state.viewportSize.y : 600.0f;
+ViewportCamera fitCameraForBuffer(const EditBuffer &buffer, float panelW,
+                                  float panelH) {
+  ViewportCamera cam;
 
-  if (state.buffer.roomCount() == 0) {
-    state.camera.center = Vec2(0.0f, 0.0f);
-    state.camera.zoom = 40.0f;
-    return;
+  if (buffer.roomCount() == 0) {
+    cam.center = Vec2(0.0f, 0.0f);
+    cam.zoom = 40.0f;
+    return cam;
   }
 
   // Bounds over every vertex; rooms with an empty ring (possible after a
   // hand-edited file load) contribute nothing.
   bool found = false;
   float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
-  for (const RoomEntry &room : state.buffer.rooms()) {
+  for (const RoomEntry &room : buffer.rooms()) {
     for (const Vec2 &v : room.vertices) {
       if (!found) {
         minX = maxX = v.x;
@@ -326,18 +173,25 @@ void fitCameraToBuffer(AppState &state) {
     }
   }
   if (!found) {
-    state.camera.center = Vec2(0.0f, 0.0f);
-    state.camera.zoom = 40.0f;
-    return;
+    cam.center = Vec2(0.0f, 0.0f);
+    cam.zoom = 40.0f;
+    return cam;
   }
 
   const float worldW = std::max(maxX - minX, 1.0f);
   const float worldH = std::max(maxY - minY, 1.0f);
   const float margin = 60.0f; // Screen pixels kept around the content.
-  state.camera.zoom = std::clamp(
+  cam.zoom = std::clamp(
       std::min((panelW - 2.0f * margin) / worldW, (panelH - 2.0f * margin) / worldH),
       kZoomMin, kZoomMax);
-  state.camera.center = Vec2((minX + maxX) * 0.5f, (minY + maxY) * 0.5f);
+  cam.center = Vec2((minX + maxX) * 0.5f, (minY + maxY) * 0.5f);
+  return cam;
+}
+
+void fitCameraToBuffer(AppState &state) {
+  const float panelW = state.viewportSize.x > 0.0f ? state.viewportSize.x : 800.0f;
+  const float panelH = state.viewportSize.y > 0.0f ? state.viewportSize.y : 600.0f;
+  state.camera = fitCameraForBuffer(state.buffer, panelW, panelH);
 }
 
 // ---------------------------------------------------------------------------
@@ -405,18 +259,12 @@ void renderViewportPanel(AppState &state) {
 
   // --- Live agent position ---------------------------------------------------
   // An agent's current world position when it is spawned (turns move it),
-  // its spec position otherwise. Drawing and picking both use this, so a
-  // walking agent is drawn — and picked — where it actually is. The spec
-  // remains the spawn definition (see sim_session.hpp).
+  // its spec position otherwise. Picking uses this; the shared map-draw
+  // helper (SIM-097) draws at the very same read, so a walking agent is
+  // drawn — and picked — where it actually is. The spec remains the spawn
+  // definition (see sim_session.hpp).
   auto livePositionOf = [&](const AgentPlacement &pl) -> Vec2 {
-    if (pl.spawned && pl.character.valid() &&
-        state.session.world() != nullptr) {
-      if (const CharacterState *cs =
-              findCharacter(*state.session.world(), pl.character)) {
-        return cs->agent.position;
-      }
-    }
-    return pl.position;
+    return agentLivePosition(state.session, pl);
   };
 
   // --- Agent lookup (screen-space radius) ---------------------------------
@@ -855,133 +703,73 @@ void renderViewportPanel(AppState &state) {
   // In the Runtime view the walls are drawn red when the definitions have
   // changed since the last compile, i.e. what is shown is stale.
   // (`runtimeView` itself is computed near the top of this function.)
+  //
+  // The representation itself — rooms / walls / doors, each with its
+  // selection highlight — is the shared map-draw helper's (SIM-097): one
+  // renderer for the Viewport and the play-window map pane (SIM-099),
+  // parameterised by the camera and the pane frame. The Viewport keeps the
+  // layers only it has, in the same draw order as before: the path-tool
+  // overlay over the Runtime view's doors, the selected-room ring over
+  // that, then — further down — the ghost door, the perception circles and
+  // sight-lines, the plan overlay, and the agent dots (drawMapAgents,
+  // topmost).
 
-  if (runtimeView) {
-    if (state.compiled) {
-      const std::vector<WallRuntime> &walls = state.env().walls();
-      const ImU32 wallColor =
-          state.bufferDirty ? kStaleWallColor : kWallColor;
+  MapDrawParams mapParams;
+  mapParams.buffer = &state.buffer;
+  mapParams.environment = state.compiled ? &state.env() : nullptr;
+  mapParams.report = &state.report();
+  mapParams.session = &state.session;
+  mapParams.runtimeView = runtimeView;
+  mapParams.wallsStale = state.bufferDirty;
+  mapParams.selectedRoom = state.selectedRoom;
+  mapParams.selectedDoor = state.selectedDoor;
+  mapParams.selectedWall = state.selectedWall;
+  mapParams.selectedAgent = state.selectedAgent;
 
-      // Compiled walls (the compile output — the visual-validation payload),
-      // each with endpoint markers at its runtime corners. The selected wall
-      // (Runtime-view click) is skipped here and drawn last, thicker, so it
-      // reads as highlighted even where walls cross.
-      for (std::size_t i = 0; i < walls.size(); ++i) {
-        if (static_cast<int>(i) == state.selectedWall) {
+  drawMapGeometry(dl, cam, origin, size, mapParams);
+
+  if (runtimeView && state.compiled) {
+    // Path tool (Runtime view only): ring the doors the last query used
+    // and trace the route through the door positions. Rooms are never
+    // highlighted, and nothing path-related renders in the Definition
+    // view. Defensive throughout: a result computed against an older
+    // compile may carry indices this geometry no longer has, and those
+    // doors simply drop out of the drawing.
+    const std::vector<WallRuntime> &walls = state.env().walls();
+    if (state.hasPathResult &&
+        state.pathResult.status == PathResult::kOk) {
+      const EditorPathResult &path = state.pathResult;
+      std::vector<ImVec2> route;
+      route.reserve(path.hops.size());
+      for (const PathHop &hop : path.hops) {
+        const DoorRuntime *door = state.env().doorByIndex(hop.edge.doorIndex);
+        if (door == nullptr || door->wallIndex >= walls.size()) {
           continue;
         }
-        const WallRuntime &wall = walls[i];
-        dl->AddLine(worldToScreen(wall.start), worldToScreen(wall.end),
-                    wallColor, 2.5f);
-        dl->AddCircleFilled(worldToScreen(wall.start), 3.5f, wallColor);
-        dl->AddCircleFilled(worldToScreen(wall.end), 3.5f, wallColor);
+        const WallRuntime &wall = walls[door->wallIndex];
+        const Vec2 point = wall.start + (wall.end - wall.start) * door->wallT;
+        // The ring sits over the status-coloured marker, so open/closed
+        // stays readable while the route's doors stand out.
+        dl->AddCircle(worldToScreen(point), 9.0f, kPathDoorColor, 24, 2.5f);
+        route.push_back(worldToScreen(point));
       }
-      if (state.selectedWall >= 0 &&
-          static_cast<std::size_t>(state.selectedWall) < walls.size()) {
-        const WallRuntime &wall =
-            walls[static_cast<std::size_t>(state.selectedWall)];
-        dl->AddLine(worldToScreen(wall.start), worldToScreen(wall.end),
-                    kRoomOutlineSelected, 4.0f);
-        dl->AddCircleFilled(worldToScreen(wall.start), 4.5f,
-                            kRoomOutlineSelected);
-        dl->AddCircleFilled(worldToScreen(wall.end), 4.5f,
-                            kRoomOutlineSelected);
-      }
-
-      // The selected door is a buffer index; in this view it maps to a
-      // runtime door through the last compile's report, and only while the
-      // mapping is fresh (the same discipline as the Inspector's status
-      // toggle). A stale or skipped selection has no runtime door to
-      // highlight — the stale walls and the Inspector explain that state.
-      int runtimeSelected = -1;
-      if (state.selectedDoor >= 0 && state.compiled && !state.bufferDirty) {
-        const std::size_t bd = static_cast<std::size_t>(state.selectedDoor);
-        if (bd < state.report().doorRuntimeIndices.size()) {
-          const std::size_t ri = state.report().doorRuntimeIndices[bd];
-          if (ri != kNoRuntimeIndex && ri < state.env().doorsRuntime().size()) {
-            runtimeSelected = static_cast<int>(ri);
-          }
-        }
-      }
-
-      // Compiled door markers, coloured by live status. The selected door
-      // is skipped here and drawn last in the selection colour, mirroring
-      // the selected-wall treatment.
-      const std::vector<DoorRuntime> &runtimeDoors =
-          state.env().doorsRuntime();
-      for (std::size_t i = 0; i < runtimeDoors.size(); ++i) {
-        if (static_cast<int>(i) == runtimeSelected) {
-          continue;
-        }
-        const DoorRuntime &door = runtimeDoors[i];
-        if (door.wallIndex >= walls.size()) {
-          continue; // Defensive; compile keeps indices in range.
-        }
-        const WallRuntime &wall = walls[door.wallIndex];
-        const Vec2 point = wall.start + (wall.end - wall.start) * door.wallT;
-        const Vec2 dirRaw = wall.end - wall.start;
-        const float dirLen = length(dirRaw);
-        const Vec2 dir =
-            dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
-        const Vec2 half = dir * (door.width * 0.5f);
-        const ImU32 color = doorStatusColor(door.status);
-        dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
-                    color, 5.0f);
-        dl->AddCircleFilled(worldToScreen(point), 3.5f, color);
-      }
-      if (runtimeSelected >= 0) {
-        const DoorRuntime &door =
-            runtimeDoors[static_cast<std::size_t>(runtimeSelected)];
-        if (door.wallIndex < walls.size()) {
-          const WallRuntime &wall = walls[door.wallIndex];
-          const Vec2 point = wall.start + (wall.end - wall.start) * door.wallT;
-          const Vec2 dirRaw = wall.end - wall.start;
-          const float dirLen = length(dirRaw);
-          const Vec2 dir =
-              dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
-          const Vec2 half = dir * (door.width * 0.5f);
-          dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
-                      kRoomOutlineSelected, 7.0f);
-          dl->AddCircleFilled(worldToScreen(point), 5.0f,
-                              kRoomOutlineSelected);
-        }
-      }
-
-      // Path tool (Runtime view only): ring the doors the last query used
-      // and trace the route through the door positions. Rooms are never
-      // highlighted, and nothing path-related renders in the Definition
-      // view. Defensive throughout: a result computed against an older
-      // compile may carry indices this geometry no longer has, and those
-      // doors simply drop out of the drawing.
-      if (state.hasPathResult &&
-          state.pathResult.status == PathResult::kOk) {
-        const EditorPathResult &path = state.pathResult;
-        std::vector<ImVec2> route;
-        route.reserve(path.hops.size());
-        for (const PathHop &hop : path.hops) {
-          const DoorRuntime *door = state.env().doorByIndex(hop.edge.doorIndex);
-          if (door == nullptr || door->wallIndex >= walls.size()) {
-            continue;
-          }
-          const WallRuntime &wall = walls[door->wallIndex];
-          const Vec2 point = wall.start + (wall.end - wall.start) * door->wallT;
-          // The ring sits over the status-coloured marker, so open/closed
-          // stays readable while the route's doors stand out.
-          dl->AddCircle(worldToScreen(point), 9.0f, kPathDoorColor, 24, 2.5f);
-          route.push_back(worldToScreen(point));
-        }
-        if (route.size() >= 2) {
-          dl->AddPolyline(route.data(), static_cast<int>(route.size()),
-                          kPathRouteColor, ImDrawFlags_None, 2.0f);
-        }
+      if (route.size() >= 2) {
+        dl->AddPolyline(route.data(), static_cast<int>(route.size()),
+                        kPathRouteColor, ImDrawFlags_None, 2.0f);
       }
     }
+  }
 
-    // Selected room: highlight its authored ring in this view as well, so a
-    // room picked in either view reads as selected across the switch (and a
-    // room picked here is visible immediately). Rooms are otherwise not
-    // drawn in the Runtime view — it shows the compile output. Drawn last so
-    // the highlight reads on top of the walls.
+  // Selected room: highlight its authored ring in this view as well, so a
+  // room picked in either view reads as selected across the switch (and a
+  // room picked here is visible immediately). Rooms are otherwise not
+  // drawn in the Runtime view — it shows the compile output. Drawn last so
+  // the highlight reads on top of the walls.
+  //
+  // Stays Viewport-side (SIM-097): it draws over the path-tool overlay,
+  // which is Viewport-side too — the helper's geometry layer draws under
+  // the path overlay, so moving the ring into it would flip the two.
+  if (runtimeView) {
     if (state.selectedRoom >= 0 &&
         static_cast<std::size_t>(state.selectedRoom) <
             state.buffer.roomCount()) {
@@ -997,115 +785,6 @@ void renderViewportPanel(AppState &state) {
         screenRing.push_back(screenRing.front()); // Close the loop visually.
         dl->AddPolyline(screenRing.data(), static_cast<int>(screenRing.size()),
                         kRoomOutlineSelected, ImDrawFlags_Closed, 2.5f);
-      }
-    }
-  } else {
-    // Definition view: room interiors + outlines + vertex dots (the buffer).
-    for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
-      const RoomEntry &room = state.buffer.rooms()[r];
-      const std::vector<Vec2> &ring = room.vertices;
-      if (ring.empty()) {
-        continue;
-      }
-      const bool selected = static_cast<int>(r) == state.selectedRoom;
-
-      // Faint interior fill (validated rings only; ear-clipped).
-      if (room.valid) {
-        const std::vector<std::size_t> tris = triangulateRing(ring);
-        for (std::size_t t = 0; t + 2 < tris.size(); t += 3) {
-          ImVec2 pts[3] = {worldToScreen(ring[tris[t]]),
-                           worldToScreen(ring[tris[t + 1]]),
-                           worldToScreen(ring[tris[t + 2]])};
-          dl->AddConvexPolyFilled(pts, 3, kRoomFill);
-        }
-      }
-
-      // Outline: red when the ring is invalid, brighter when selected.
-      std::vector<ImVec2> screenRing;
-      screenRing.reserve(ring.size() + 1);
-      for (const Vec2 &v : ring) {
-        screenRing.push_back(worldToScreen(v));
-      }
-      screenRing.push_back(screenRing.front()); // Close the loop visually.
-      dl->AddPolyline(screenRing.data(),
-                      static_cast<int>(screenRing.size()),
-                      room.valid ? (selected ? kRoomOutlineSelected
-                                             : kRoomOutline)
-                                 : kRoomOutlineInvalid,
-                      ImDrawFlags_Closed, selected ? 2.5f : 1.5f);
-
-      // Vertex dots.
-      for (const Vec2 &v : ring) {
-        dl->AddCircleFilled(worldToScreen(v), selected ? 5.0f : 4.0f,
-                            selected ? kVertexColorSelected : kVertexColor);
-      }
-
-      // Invalid-ring label.
-      if (!room.valid) {
-        dl->AddText(ImVec2(screenRing.front().x + 8.0f,
-                           screenRing.front().y - 16.0f),
-                    kRoomOutlineInvalid, "invalid");
-      }
-    }
-
-    // Authored doors (the buffer): a bar across the shared edge at each
-    // door's position, sized to its width. Buffer doors carry no runtime
-    // status, so they use the authored colour; the Runtime view colours
-    // doors by live status. Geometry mirrors the runtime door markers so
-    // the two views read consistently. The selected door is skipped here
-    // and drawn last, highlighted.
-    for (std::size_t d = 0; d < state.buffer.doorCount(); ++d) {
-      if (static_cast<int>(d) == state.selectedDoor) {
-        continue;
-      }
-      const DoorEntry &door = state.buffer.doors()[d];
-      if (!state.buffer.hasRoom(door.roomIndex)) {
-        continue; // Defensive: door outliving its room.
-      }
-      const RoomEntry &room = state.buffer.rooms()[door.roomIndex];
-      const std::size_t n = room.vertices.size();
-      if (n == 0 || door.edgeIndex >= n) {
-        continue; // Defensive: edge index out of range.
-      }
-      const Vec2 a = room.vertices[door.edgeIndex];
-      const Vec2 b = room.vertices[(door.edgeIndex + 1) % n];
-      const Vec2 point = a + (b - a) * door.t;
-      const Vec2 dirRaw = b - a;
-      const float dirLen = length(dirRaw);
-      const Vec2 dir =
-          dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
-      const Vec2 half = dir * (door.width * 0.5f);
-      dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
-                  kDoorColor, 5.0f);
-      dl->AddCircleFilled(worldToScreen(point), 3.5f, kDoorColor);
-    }
-
-    // Selected authored door: redrawn last in the selection colour, thicker
-    // with a larger centre dot, so the viewport shows which door is selected
-    // (mirrors the selected-wall treatment). Placement auto-selects the new
-    // door, so this also confirms a placement immediately.
-    if (state.selectedDoor >= 0 &&
-        static_cast<std::size_t>(state.selectedDoor) <
-            state.buffer.doorCount()) {
-      const DoorEntry &door =
-          state.buffer.doors()[static_cast<std::size_t>(state.selectedDoor)];
-      if (state.buffer.hasRoom(door.roomIndex)) {
-        const RoomEntry &room = state.buffer.rooms()[door.roomIndex];
-        const std::size_t n = room.vertices.size();
-        if (n != 0 && door.edgeIndex < n) {
-          const Vec2 a = room.vertices[door.edgeIndex];
-          const Vec2 b = room.vertices[(door.edgeIndex + 1) % n];
-          const Vec2 point = a + (b - a) * door.t;
-          const Vec2 dirRaw = b - a;
-          const float dirLen = length(dirRaw);
-          const Vec2 dir =
-              dirLen > 0.0f ? dirRaw * (1.0f / dirLen) : Vec2(1.0f, 0.0f);
-          const Vec2 half = dir * (door.width * 0.5f);
-          dl->AddLine(worldToScreen(point - half), worldToScreen(point + half),
-                      kRoomOutlineSelected, 7.0f);
-          dl->AddCircleFilled(worldToScreen(point), 5.0f,
-                              kRoomOutlineSelected);
-        }
       }
     }
   }
@@ -1158,12 +837,13 @@ void renderViewportPanel(AppState &state) {
     }
   }
 
-  // --- Observation view: agents + perception ------------------------------
-  // Placed agents (both views), the selected agent's perception-range and
-  // group-fear circles, and the latest turn's sight-lines. Agents are
-  // transient session state and the sight-lines show only what perception
-  // actually detected (successful observations); agents are drawn at their
-  // live positions, so turns move them through the map; see sim_session.hpp.
+  // --- Observation view: perception -----------------------------------------
+  // The selected agent's perception-range and group-fear circles, the
+  // latest turn's sight-lines, and the plan overlay. The sight-lines show
+  // only what perception actually detected (successful observations). The
+  // agent dots themselves draw just after this block, through the shared
+  // map-draw helper (SIM-097), at their live positions, so turns move them
+  // through the map; see sim_session.hpp.
   {
     const auto &placements = state.session.placements();
     const auto &observations = state.session.observations();
@@ -1333,41 +1013,13 @@ void renderViewportPanel(AppState &state) {
         }
       }
     }
-
-    // Agent dots + labels (topmost). A spawned agent's dot tints with its
-    // fear fraction (SIM-079): calm is the dot's existing green, rising
-    // through amber to alarm — the group-fear story visible at a glance.
-    // The selected dot stays white (the selection cue outranks the tint;
-    // the State panel reads the selected agent's fear exactly), and a
-    // flagged (unspawned) agent stays red so it reads as "needs attention"
-    // rather than simply missing — it has no live state to tint from. The
-    // tint reads through SIM-077's helper, never re-derived; a nullopt
-    // read — which the session's own lifecycle never produces for a
-    // spawned placement — falls back to the calm colour, never a dressed-
-    // up fear. Drawn at the live position: turns move the dot through
-    // doors and rooms.
-    for (std::size_t i = 0; i < placements.size(); ++i) {
-      const AgentPlacement &pl = placements[i];
-      const bool selected = static_cast<int>(i) == state.selectedAgent;
-      const ImVec2 s = worldToScreen(livePositionOf(pl));
-      ImU32 color = kAgentUnspawnedColor;
-      if (pl.spawned) {
-        if (selected) {
-          color = kAgentColorSelected;
-        } else if (const auto psych = state.session.agentPsychology(i)) {
-          color = fearTint(psych->fearFraction);
-        } else {
-          color = kAgentColor; // Defensive: no read, today's colour.
-        }
-      }
-      dl->AddCircleFilled(s, selected ? 7.0f : 6.0f, color);
-      if (!pl.label.empty()) {
-        const ImVec2 textSize = ImGui::CalcTextSize(pl.label.c_str());
-        dl->AddText(ImVec2(s.x - textSize.x * 0.5f, s.y - textSize.y - 7.0f),
-                    kTextColor, pl.label.c_str());
-      }
-    }
   }
+
+  // Agent dots + labels (topmost): the shared map-draw helper's second
+  // layer (SIM-097) — drawn here, after the perception circles,
+  // sight-lines and plan overlay above, exactly where the dots used to
+  // draw.
+  drawMapAgents(dl, cam, origin, size, mapParams);
 
   // Cursor readout, bottom-right of the panel.
   if (state.hasMouseWorld && hovered) {

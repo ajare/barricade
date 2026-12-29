@@ -10,6 +10,8 @@
 
 #include "barricade_editor/editor_file.hpp"
 #include "barricade_editor/editor_geometry.hpp"
+#include "barricade_editor/map_render.hpp" // The shared map-draw helper (SIM-097);
+                                           // the play pane draws through it (SIM-099).
 
 #include "barricade/core/geometry.hpp"
 #include "barricade/scenario/scenario_loader.hpp"
@@ -295,6 +297,11 @@ void newScenarioSession(AppState &state) {
   // beginScenarioAuthoring resets everything else and holds an empty
   // scenario to author onto.
   state.session.beginScenarioAuthoring();
+  // The play gate keys on the file-backed hold (SIM-098): a from-scratch
+  // authoring hold has no file to play — the loader is the format's one
+  // door, and it takes a path — so the path drops with the prior scenario.
+  // A stale path would let Play load a scenario the session no longer holds.
+  state.scenarioPathInput.clear();
   resetPathTool(state);
   resetDecisionView(state);     // Nor decision picks or snapshots.
   resetScenarioVerdicts(state); // Nor the verdict cache.
@@ -433,6 +440,9 @@ void loadFile(AppState &state, const std::string &path) {
   // empty scenario document, so the loaded map is immediately an authoring
   // surface and Save Scenario's "no scenario loaded" gate stays quiet.
   state.session.beginScenarioAuthoring();
+  // Nor the scenario path (SIM-098's play gate): the fresh hold is not
+  // file-backed, and a stale path would let Play load the prior scenario.
+  state.scenarioPathInput.clear();
   resetPathTool(state);
   resetDecisionView(state); // The new document's picks and snapshots.
   resetScenarioVerdicts(state); // Nor the verdict cache (the fresh authoring
@@ -761,6 +771,12 @@ void runPendingFileDialog(AppState &state, GLFWwindow *window) {
                           message});
       return;
     }
+    // The export just wrote the held document to the chosen path — so the
+    // path follows the export (SIM-098's play gate rests on it: a non-empty
+    // path names the file the held scenario lives at, and a save-as that
+    // left the old path would let Play load a stale file). The scenario
+    // dialog's default folder follows too.
+    state.scenarioPathInput = chosen;
     state.statusMessage = "scenario saved: " + chosen +
                           " (re-run cmake to join the CTest suite)";
     return;
@@ -877,6 +893,324 @@ void loadScenarioFile(AppState &state, const std::string &path) {
            : std::string());
   // Fit once the viewport panel reports its real size (as a load does).
   state.cameraFitPending = true;
+}
+
+// ---------------------------------------------------------------------------
+// Play Scenario (SIM-098): the play window's lifecycle.
+//
+// The window plays a **separate** session: a fresh SimSession, built from
+// the held scenario through the format's one door (loadScenario — the same
+// call File > Open Scenario makes) and compiled against the current buffer
+// (the scenario's room names re-resolve against it; unmatched placements are
+// kept and flagged — the keep-and-flag honesty, SIM-096). The authoring
+// session and its document are never touched: the play session is a separate
+// object, and apply takes the buffer by const reference. The play state is
+// fully ephemeral — closing the window drops it entirely, and reopening
+// builds a fresh, deterministic run (the scenario's seed).
+// ---------------------------------------------------------------------------
+
+/// \brief Forward declaration — the outcome naming the Scenario panel uses
+/// (defined with the name tables below); the play window renders the
+/// evaluator's verdicts with it.
+const char *scenarioOutcomeName(scenario::Outcome outcome);
+
+/// \brief The play window's title (and popup id): "Play Scenario - <name>".
+///
+/// ASCII hyphen: rendered strings stay ASCII here (the default font carries
+/// no em dash — the Scenario panel's note says the same). The id is the
+/// title, stable for as long as the window is open: the play session holds
+/// its own document, so authoring-side name edits cannot change it mid-play.
+///
+/// Precondition: \c state.play.session is non-null (both callers gate on
+/// it) — the title names the play session's own document.
+std::string playPopupTitle(const AppState &state) {
+  const scenario::ScenarioDocument *doc = state.play.session->scenario();
+  const std::string name = (doc != nullptr && !doc->name.empty())
+                               ? doc->name
+                               : std::string("<unnamed>");
+  return "Play Scenario - " + name;
+}
+
+/// \brief Drop the run-scoped play state (selection, verdicts) — the part
+/// that belongs to the run, not to the window's view. The camera stays: it
+/// is view state (SIM-099's pane), and a restart replays into the same view.
+void resetPlayRunState(AppState &state) {
+  state.play.selectedAgent = -1;
+  state.play.hasVerdicts = false;
+  state.play.verdicts.clear();
+  state.play.verdictsAtTurn = -1;
+}
+
+/// \brief (Re)build the play session in \c state.play: a fresh SimSession,
+/// the held scenario through the format's one door, then the current buffer
+/// compiled against it. Committed only on success — a failure leaves any
+/// running session untouched (nothing half-built is ever committed).
+///
+/// \return false, with the status bar carrying the loader's errors, when the
+/// scenario no longer loads (e.g. the file changed on disk since the
+/// authoring load). Fail-closed: the play window only ever exists with a
+/// session built this way.
+bool rebuildPlaySession(AppState &state) {
+  std::unique_ptr<SimSession> fresh = std::make_unique<SimSession>();
+  const scenario::LoadResult loaded =
+      fresh->loadScenario(state.scenarioPathInput);
+  if (!loaded.ok()) {
+    state.statusMessage =
+        "play session load failed: " + joinErrors(loaded.errors);
+    return false;
+  }
+  // The world builds at the apply: the current buffer compiles, the
+  // scenario's room names re-resolve against it, and unmatched placements
+  // are kept and flagged. The authoring buffer is read, never mutated.
+  fresh->apply(state.buffer);
+  state.play.session = std::move(fresh);
+  return true;
+}
+
+/// \brief The toolbar's Play Scenario button: build the play session and
+/// raise the window (the one-shot request flag — drawModals opens the
+/// popup, the codebase's established pattern).
+void openPlayScenario(AppState &state) {
+  // Fail-closed re-check: the button is disabled without a file-backed
+  // scenario, but the gate never trusts the UI alone.
+  if (state.session.scenario() == nullptr ||
+      state.scenarioPathInput.empty()) {
+    state.statusMessage =
+        "play refused: no scenario loaded - File > Open Scenario first";
+    return;
+  }
+  if (!rebuildPlaySession(state)) {
+    return; // The status bar carries the loader's errors.
+  }
+  // A fresh window: a fresh view and run state (a restart keeps the camera
+  // — the replay is watched from the same view). The camera fits on the
+  // pane's first draw (SIM-099 — its size is only known once it draws, the
+  // Viewport's cameraFitPending pattern); the gesture state is fresh with
+  // it (a stale pan anchor across sessions would be a strange bug class).
+  state.play.camera = ViewportCamera{};
+  state.play.cameraFitPending = true;
+  state.play.mapInput = AppState::PlayState::MapInput{};
+  resetPlayRunState(state);
+  state.openPlayRequest = true;
+}
+
+/// \brief The window's Restart: re-initialise the run — the play session
+/// rebuilds its world from the same specs and the same buffer (the modal
+/// blocks the editor, so the buffer cannot have changed), at the same seed
+/// (the session's — the scenario's, set when it loaded): a deterministic
+/// replay from turn 0. The session object itself stays: the held scenario
+/// and the reflected cast are session state the apply re-uses (the
+/// fresh-run model, SIM-089 — recompiles re-apply the scenario), so the
+/// replay does not depend on the file still being on disk. The camera
+/// stays (a restart replays into the same view); the run-scoped state
+/// resets with the run.
+void restartPlayScenario(AppState &state) {
+  state.play.session->apply(state.buffer);
+  resetPlayRunState(state);
+}
+
+/// \brief Close the play window: the play session is ephemeral — it drops
+/// entirely (close means gone; a reopen builds a fresh, deterministic run).
+void closePlayScenario(AppState &state) {
+  state.play = AppState::PlayState{};
+}
+
+// --- Play map pane (SIM-099) ------------------------------------------------
+// The play window's map: the world through the shared map-draw helper
+// (SIM-097) — no second renderer. The interaction constants below are the
+// Viewport's values, mirrored (the ticket: "grab radius as the viewport's");
+// drift guard: viewport.cpp owns the originals (kAgentSnapPx,
+// kDragThresholdPx, kZoomMin/kZoomMax) — the two surfaces' interactions
+// must not drift apart.
+
+/// The agent dot's grab radius, screen pixels (viewport.cpp: kAgentSnapPx).
+constexpr float kPlayAgentSnapPx = 10.0f;
+/// Right-press → pan cutoff, screen pixels (viewport.cpp: kDragThresholdPx).
+constexpr float kPlayDragThresholdPx = 4.0f;
+/// Zoom clamps (viewport.cpp: kZoomMin / kZoomMax).
+constexpr float kPlayZoomMin = 2.0f;
+constexpr float kPlayZoomMax = 2000.0f;
+/// The map pane's height, screen pixels — fixed; the modal's resize gives
+/// the extra room to the verdicts.
+constexpr float kPlayMapHeight = 300.0f;
+
+/// \brief The play window's map pane (SIM-099): the world through the
+/// shared map-draw helper — no second renderer.
+///
+/// A child region of the modal with its own draw list and input frame:
+/// right-drag pans, the wheel zooms around the cursor, a left click
+/// selects (or deselects) the agent under the grab radius — the Viewport's
+/// interactions, on the play state's own camera and selection (the two
+/// panes never share them; the authoring selection is never touched). The
+/// agent dots draw exactly as the Viewport draws them through the helper:
+/// fear-tinted, the selection white, flagged (unspawned) placements red —
+/// keep-and-flag, visible and explained, never silently dropped.
+///
+/// Fail-closed on a null session (the guard inside): the modal gates the
+/// call, but the pane never trusts the call order alone.
+void drawPlayMapPane(AppState &state) {
+  // Fail-closed: the modal gates the call, but the pane never trusts the
+  // call order alone — a mid-frame Close must not strand it on a dead
+  // session (the house discipline, as openPlayScenario's re-check). The
+  // pane renders before the controls (the modal's comment says why); this
+  // guard makes the safety independent of that ordering.
+  if (state.play.session == nullptr) {
+    return;
+  }
+  SimSession &session = *state.play.session;
+  ViewportCamera &cam = state.play.camera;
+  AppState::PlayState::MapInput &in = state.play.mapInput;
+
+  ImGui::BeginChild("##playMap", ImVec2(0.0f, kPlayMapHeight),
+                    ImGuiChildFlags_Borders);
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const ImVec2 origin = ImGui::GetCursorScreenPos();
+  const ImVec2 size = ImGui::GetContentRegionAvail();
+  if (size.x <= 0.0f || size.y <= 0.0f) {
+    ImGui::EndChild();
+    return; // Pane collapsed; nothing to do.
+  }
+  ImGui::InvisibleButton("##playMapCanvas", size);
+  const bool hovered = ImGui::IsItemHovered();
+  const ImVec2 mouse = ImGui::GetMousePos();
+
+  // First draw at a real size: fit the camera to the buffer — the
+  // Viewport's cameraFitPending pattern (the pane's size is only known
+  // once it draws). Open sets the flag; Restart keeps the view.
+  if (state.play.cameraFitPending) {
+    state.play.camera = fitCameraForBuffer(state.buffer, size.x, size.y);
+    state.play.cameraFitPending = false;
+  }
+
+  // World ↔ screen (screen y grows down; world y grows north/up) — the
+  // Viewport's transforms, on the play camera.
+  const auto worldToScreen = [&](const Vec2 &w) {
+    return ImVec2(origin.x + (w.x - cam.center.x) * cam.zoom + size.x * 0.5f,
+                  origin.y - (w.y - cam.center.y) * cam.zoom + size.y * 0.5f);
+  };
+  const auto screenToWorld = [&](const ImVec2 &p) {
+    return Vec2((p.x - origin.x - size.x * 0.5f) / cam.zoom + cam.center.x,
+                -(p.y - origin.y - size.y * 0.5f) / cam.zoom + cam.center.y);
+  };
+
+  // --- Input ----------------------------------------------------------------
+  // Presses and new gestures start only while the cursor is over the pane;
+  // drag continuation and releases run even when the cursor left it
+  // mid-gesture — the Viewport's discipline, verbatim.
+  const bool rightHeld = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+
+  // Agent lookup (screen-space radius): the nearest placement within the
+  // grab radius, at its live position — the very place the helper draws
+  // it. Every placement is a candidate, flagged ones included (they stay
+  // selectable — keep-and-flag).
+  auto agentAt = [&](const ImVec2 &p, int &agentOut) {
+    bool found = false;
+    float best = kPlayAgentSnapPx;
+    const auto &placements = session.placements();
+    for (std::size_t i = 0; i < placements.size(); ++i) {
+      const ImVec2 s = worldToScreen(agentLivePosition(session, placements[i]));
+      const float d = std::hypot(s.x - p.x, s.y - p.y);
+      if (d < best) {
+        best = d;
+        agentOut = static_cast<int>(i);
+        found = true;
+      }
+    }
+    return found;
+  };
+
+  if (hovered) {
+    // Left press: anchor the click — unless a right pan is in flight (the
+    // Viewport's symmetric guard: a left press never disturbs a pan).
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !in.rightPending &&
+        !in.panning) {
+      in.leftPressed = true;
+      in.leftPressX = mouse.x;
+      in.leftPressY = mouse.y;
+    }
+    // Right press: the pan anchor. The play pane has no left-drag gesture
+    // to guard against, so every right press takes the anchor.
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+      in.rightPending = true;
+      in.panning = false;
+      in.rightPressX = mouse.x;
+      in.rightPressY = mouse.y;
+    }
+  }
+
+  // Right-drag panning continues outside the pane (the cursor may cross
+  // the modal's controls mid-gesture); the threshold is measured from the
+  // right press anchor.
+  if (rightHeld && (in.rightPending || in.panning)) {
+    if (!in.panning &&
+        std::hypot(mouse.x - in.rightPressX, mouse.y - in.rightPressY) >
+            kPlayDragThresholdPx) {
+      in.panning = true;
+    }
+    if (in.panning) {
+      cam.center.x -= (mouse.x - in.lastX) / cam.zoom;
+      cam.center.y += (mouse.y - in.lastY) / cam.zoom;
+    }
+  }
+
+  // Left release: a clean click over the pane selects (or deselects) the
+  // agent under the cursor — play-local selection (SIM-100 consumes it);
+  // the authoring selection is never touched.
+  if (in.leftPressed && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+    in.leftPressed = false;
+    if (hovered && !in.rightPending && !in.panning &&
+        std::hypot(mouse.x - in.leftPressX,
+                   mouse.y - in.leftPressY) <= kPlayDragThresholdPx) {
+      int agent = -1;
+      if (agentAt(mouse, agent)) {
+        state.play.selectedAgent =
+            state.play.selectedAgent == agent ? -1 : agent;
+      }
+    }
+  }
+
+  // Right release: ends the pan wherever it happened. No surgery — the
+  // play pane mutates nothing.
+  if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+    in.rightPending = false;
+    in.panning = false;
+  }
+
+  if (hovered) {
+    // Wheel zoom around the cursor — the Viewport's formula, verbatim.
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (wheel != 0.0f) {
+      const Vec2 before = screenToWorld(mouse);
+      cam.zoom = std::clamp(
+          cam.zoom * (wheel > 0.0f ? 1.12f : 1.0f / 1.12f), kPlayZoomMin,
+          kPlayZoomMax);
+      const Vec2 after = screenToWorld(mouse);
+      cam.center.x += before.x - after.x;
+      cam.center.y += before.y - after.y;
+    }
+  }
+
+  // Track the previous mouse position for pan deltas.
+  in.lastX = mouse.x;
+  in.lastY = mouse.y;
+
+  // --- Draw ------------------------------------------------------------------
+  // The compiled world, through the shared helper: the runtime view (the
+  // helper's doc names the play pane's), the buffer frozen (the modal
+  // blocks the editor — nothing can go stale), the play-local selection.
+  MapDrawParams params;
+  params.buffer = &state.buffer;
+  const WorldState *world = session.world();
+  params.environment = world != nullptr ? &world->environment() : nullptr;
+  params.report = &session.report();
+  params.session = &session;
+  params.runtimeView = true;
+  params.wallsStale = false;
+  params.selectedAgent = state.play.selectedAgent;
+  drawMapGeometry(dl, cam, origin, size, params);
+  drawMapAgents(dl, cam, origin, size, params);
+
+  ImGui::EndChild();
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +1376,29 @@ void drawToolbar(AppState &state) {
   }
   if (!canPlace) {
     ImGui::EndDisabled();
+  }
+
+  // --- Play Scenario (SIM-098) ------------------------------------------------
+  // The play window's door: enabled only with a file-backed scenario held —
+  // a from-scratch authoring hold has no file to play (the loader is the
+  // format's one door, and it takes a path; New Scenario / Open Blueprint
+  // drop the path with the hold). The hint rides next to the disabled
+  // button, the panel's established pattern for a refused action.
+  const bool canPlay = state.session.scenario() != nullptr &&
+                       !state.scenarioPathInput.empty();
+  ImGui::SameLine();
+  if (!canPlay) {
+    ImGui::BeginDisabled();
+  }
+  if (ImGui::Button("Play Scenario")) {
+    openPlayScenario(state);
+  }
+  if (!canPlay) {
+    ImGui::EndDisabled();
+    // The path panel's hint pattern: the refusal reads beside the button
+    // it belongs to, not on a line of its own.
+    ImGui::SameLine();
+    ImGui::TextDisabled("(no scenario - File > Open Scenario)");
   }
 }
 
@@ -1972,6 +2329,131 @@ void drawModals(AppState &state) {
       ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
+  }
+
+  // Play Scenario window (SIM-098): the play loop — a separate session,
+  // manual pacing (one press = one canonical turn), verdicts at the turn
+  // limit. Opened one-shot via openPlayRequest; closed via the Close button
+  // — the vendored imgui's modals cannot be closed by the user (the close
+  // button draws only with a non-null p_open, as in the Confirm/Message
+  // dialogs here; Escape skips modals; outside input is blocked), exactly
+  // as those dialogs require their button. The else-branch below is a
+  // fail-closed guard for any future or programmatic close path. Closing
+  // drops the play session entirely. The modal blocks the editor: no
+  // blueprint edit can happen mid-play.
+  if (state.openPlayRequest) {
+    // The request is raised only after the play session is built (the
+    // toolbar's contract); the null check is the fail-safe, never trusted
+    // alone — a malformed request drops silently rather than crashing.
+    if (state.play.session != nullptr) {
+      ImGui::OpenPopup(playPopupTitle(state).c_str());
+    }
+    state.openPlayRequest = false;
+  }
+  if (state.play.session != nullptr) {
+    const std::string title = playPopupTitle(state);
+    // Resizable (the ticket): a fixed initial size — wide enough for the
+    // counter and button rows at the limit ("turn N / N · limit reached"),
+    // tall enough for the map pane (SIM-099) plus a verdicts preview —
+    // the user's resize honoured from then on (FirstUseEver, never
+    // re-pinned over it).
+    ImGui::SetNextWindowSize(ImVec2(640.0f, 560.0f),
+                             ImGuiCond_FirstUseEver);
+    if (ImGui::BeginPopupModal(title.c_str(), nullptr, 0)) {
+      // The header row: the turn counter (the session's own count against
+      // the held document's limit). The session is dereferenced fresh at
+      // every use here and in the map pane below — both come BEFORE the
+      // run controls: Close (below) drops the session, and nothing past
+      // the button row may touch it (SIM-098's discipline — the pane
+      // renders before the buttons so a Close click never strands it on a
+      // dead session).
+      const scenario::ScenarioDocument *doc =
+          state.play.session->scenario();
+      const int limit = doc != nullptr ? doc->turnLimit : 0;
+      const int turn = state.play.session->turnCount();
+      const bool atLimit = turn >= limit;
+
+      ImGui::Text("turn %d / %d%s", turn, limit,
+                  atLimit ? "   ·   limit reached" : "");
+
+      // The map pane (SIM-099): the world through the shared helper — the
+      // play pane's own camera, selection and gestures.
+      drawPlayMapPane(state);
+
+      // The run controls: below the map (watch the world, act below it).
+      if (atLimit) {
+        ImGui::BeginDisabled();
+      }
+      if (ImGui::Button("Next turn", ImVec2(110, 0))) {
+        // One canonical turn, verbatim: the same stepTurn the Turn panel's
+        // Step turn makes (SIM-016).
+        state.play.session->stepTurn();
+        if (state.play.session->turnCount() >= limit) {
+          // The limit is reached: the verdicts are evaluated once, through
+          // the session's own evaluator (the lifted evaluator's rule — the
+          // shell renders, never re-derives), and cached for the run.
+          state.play.verdicts = state.play.session->evaluateScenario();
+          state.play.hasVerdicts = true;
+          state.play.verdictsAtTurn = state.play.session->turnCount();
+        }
+      }
+      if (atLimit) {
+        ImGui::EndDisabled();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Restart", ImVec2(110, 0))) {
+        restartPlayScenario(state);
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Close", ImVec2(110, 0))) {
+        closePlayScenario(state);
+        ImGui::CloseCurrentPopup();
+      }
+
+      if (!atLimit && !state.play.hasVerdicts) {
+        ImGui::TextDisabled(
+            "one press = one canonical turn; the verdicts arrive at the "
+            "turn limit");
+      }
+
+      // --- Verdicts (at the turn limit) -------------------------------------
+      // The evaluator's verdicts, rendered from the cache — the contract
+      // strings verbatim (the detail is pinned by tests), the Scenario
+      // panel's rendering pattern.
+      if (state.play.hasVerdicts) {
+        ImGui::Separator();
+        if (state.play.verdicts.empty()) {
+          ImGui::TextDisabled("(no assertions)"); // Defense-in-depth: the
+                                                  // loader refuses empty
+                                                  // assertion lists.
+        } else {
+          ImGui::TextDisabled("verdicts   ·   evaluated at turn %d",
+                              state.play.verdictsAtTurn);
+          for (const scenario::AssertionResult &verdict :
+               state.play.verdicts) {
+            const ImVec4 color = verdict.passed
+                                     ? ImVec4(0.5f, 0.9f, 0.5f, 1.0f)
+                                     : ImVec4(1.0f, 0.4f, 0.35f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, color);
+            ImGui::TextWrapped("%s / %s   ·   expect %s   ·   %s   ·   %s",
+                               verdict.instance.c_str(),
+                               verdict.objective.c_str(),
+                               scenarioOutcomeName(verdict.expect),
+                               verdict.passed ? "PASS" : "FAIL",
+                               verdict.detail.c_str());
+            ImGui::PopStyleColor();
+          }
+        }
+      }
+      ImGui::EndPopup();
+    } else {
+      // Fail-closed guard — unreachable today: this vendored modal cannot
+      // be closed by the user (no X without a p_open, Escape skips modals,
+      // outside input is blocked), and the Close button drops the session
+      // before closing the popup. If any future or programmatic close path
+      // ever lands here, the ephemeral session drops exactly once.
+      closePlayScenario(state);
+    }
   }
 }
 

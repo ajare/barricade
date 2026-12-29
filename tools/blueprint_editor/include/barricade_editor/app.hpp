@@ -18,6 +18,7 @@
 #include "imgui.h"
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -334,6 +335,61 @@ struct AppState {
   /// evaluated.
   int scenarioVerdictsAtTurn = -1;
 
+  // --- Play Scenario (SIM-098) ------------------------------------------------
+  /// The Play Scenario window's state — a **separate** play session, freshly
+  /// built from the scenario each time the window opens (a fresh SimSession
+  /// compiled against the current buffer; the authoring session and its
+  /// document are never touched), plus the play pane's own camera and agent
+  /// pick (SIM-099's map pane) and the run's verdict cache. Fully ephemeral:
+  /// closing the window drops the session and all runtime state with it,
+  /// and reopening builds a fresh, deterministic run (the scenario's seed).
+  ///
+  /// A null \c session is the closed state — there is no separate open flag:
+  /// the window exists exactly when a play session does.
+  struct PlayState {
+    std::unique_ptr<SimSession> session; ///< The play session (null = closed).
+    ViewportCamera camera{};             ///< The play pane's camera (SIM-099).
+    int selectedAgent = -1;              ///< Play-local agent pick (SIM-099).
+
+    /// SIM-099 map-pane input: the play pane's own right-press → pan state
+    /// machine and clean-click anchor — the Viewport's interactions, its own
+    /// state. The two panes never share a camera or a gesture.
+    struct MapInput {
+      bool rightPending = false; ///< Right pressed over the pane, pre-threshold.
+      bool panning = false;      ///< Past the drag threshold: panning.
+      bool leftPressed = false;  ///< Left pressed over the pane: click anchor.
+      float rightPressX = 0.0f;  ///< Right press anchor (pan threshold).
+      float rightPressY = 0.0f;
+      float leftPressX = 0.0f;   ///< Left press anchor (clean-click check).
+      float leftPressY = 0.0f;
+      float lastX = 0.0f;        ///< Previous mouse position (pan deltas).
+      float lastY = 0.0f;
+    };
+    MapInput mapInput;
+
+    /// SIM-099: fit the play camera to the buffer on the pane's first draw
+    /// (the Viewport's cameraFitPending pattern — the pane's size is only
+    /// known once it draws). Open sets it; Restart keeps the view.
+    bool cameraFitPending = false;
+
+    /// The run's verdict cache — evaluated once the turn limit is reached,
+    /// through the session's own evaluator (the lifted evaluator's rule: the
+    /// shell renders verdicts, never re-derives them). A restart drops them:
+    /// the fresh run earns them by running (SIM-090's discipline).
+    bool hasVerdicts = false;
+    std::vector<scenario::AssertionResult> verdicts;
+    /// The play session's turn count when the verdicts were evaluated. -1
+    /// when never evaluated.
+    int verdictsAtTurn = -1;
+  };
+  PlayState play;
+
+  /// One-shot: open the Play Scenario window. The toolbar's Play Scenario
+  /// button raises it after the play session is built; drawModals consumes
+  /// it (mirroring openConfirmRequest — the popup is never asked to open
+  /// from inside another popup's frame).
+  bool openPlayRequest = false;
+
   // --- Turn view (phase-by-phase turn stepping) ----------------------------
   // The Turn panel walks the session's scheduler turn one phase — or, inside
   // phase 4, one system — at a time. The walk itself lives in the session
@@ -366,9 +422,13 @@ struct AppState {
   /// Path of the file currently loaded or saved. The native file dialogs
   /// default to its folder (and file name for Save).
   std::string pathInput;
-  /// Path of the last scenario loaded (SIM-089): the scenario dialog
-  /// defaults to its folder. The scenario's blueprint rides in \c pathInput
-  /// (it is the open document).
+  /// Path of the last scenario loaded or saved (SIM-089; the save side is
+  /// SIM-098): the scenario dialog defaults to its folder, and Play
+  /// Scenario's gate rests on it — a non-empty path names the file the held
+  /// scenario lives at (loaded from, or exported to). From-scratch holds
+  /// (New Scenario / Open Blueprint) clear it, so Play never loads a stale
+  /// file. The scenario's blueprint rides in \c pathInput (it is the open
+  /// document).
   std::string scenarioPathInput;
   std::string statusMessage; ///< Last validation / operation message.
 
@@ -412,6 +472,12 @@ int runApp(const std::string &loadPath, const std::string &scenarioPath);
 
 /// \brief Fit the camera so every room is visible with a margin.
 void fitCameraToBuffer(AppState &state);
+
+/// \brief The camera that fits \p buffer's rooms into a panel of the given
+/// content size — the computation \c fitCameraToBuffer performs, extracted
+/// so the play pane's own camera fits the same framing (SIM-099).
+ViewportCamera fitCameraForBuffer(const EditBuffer &buffer, float panelW,
+                                  float panelH);
 
 /// \brief Render the viewport panel body: grid, then either the definition
 /// view (room outlines / fills / vertices) or the runtime view (compiled
