@@ -2,9 +2,11 @@
 
 This tutorial walks through the blueprint editor end to end: you draw a small
 three-room map, put doors in its walls, author two contrasting characters,
-place and seed them, run and walk turns, watch the decision layer work, and
-finish by exporting a scenario that joins the CTest regression suite. It
-covers **every feature currently implemented** in the editor.
+place and seed them, run and walk turns, watch the decision layer work,
+**play a loaded scenario in the play window** — stepping turns, issuing
+objectives mid-play, watching the verdicts — and finish by exporting a
+scenario that joins the CTest regression suite. It covers **every feature
+currently implemented** in the editor.
 
 Each step states its **purpose** (why you are doing it) and then **how** (the
 concrete actions, with the exact button and field names as they appear in the
@@ -73,8 +75,9 @@ Launch it with no arguments for an empty session:
 ```
 
 You should see the main window: a menu bar (**File**, **View**), the toolbar
-(**Add room**, **Apply & compile**, **Fit**, **Place agent**, **Step turn**)
-and twelve dockable panels arranged around a central **Viewport**.
+(**Add room**, **Apply & compile**, **Fit**, **Place agent**, **Step turn**,
+**Play Scenario**) and twelve dockable panels arranged around a central
+**Viewport**.
 
 > On a Wayland-only box GLFW may need building from source — the README and
 > [docs/systems/blueprint-editor.md](../systems/blueprint-editor.md) carry the
@@ -124,7 +127,9 @@ You should see a success message and exit code 0.
   (switch the viewport between the two views).
 - **Toolbar (Blueprint panel):** **Add room** (a 5×5 square centred in
   view), **Apply & compile**, **Fit**, **Place agent** (toggles, reads
-  **Place agent: ON** when armed), **Step turn** (one canonical turn).
+  **Place agent: ON** when armed), **Step turn** (one canonical turn),
+  **Play Scenario** (opens the play window — enabled only with a
+  file-backed scenario; Part 12).
 - **Panels** (all dockable; drag/float freely):
   - **Blueprint** — toolbar + the room/door tree (select; right-click context
     menus **Remove room** / **Remove door**).
@@ -922,6 +927,10 @@ reword would be a behaviour change.
 The shipped scenarios produce verdicts **bit-identical to the CLI runner** —
 two world owners, one evaluator (pinned in `tests/test_sim_session.cpp`).
 
+> The play window (Part 12) is the live surface for the same run: a
+> separate session you step turn by turn, issue objectives into mid-play,
+> and watch to the same verdicts.
+
 ### Step 11.3 — Author the expectation side
 
 **Purpose.** The **Authoring** tree edits the
@@ -1060,9 +1069,161 @@ labelled …").
 
 ---
 
-## Part 12 — Headless validation in CI
+## Part 12 — Play a scenario: the play window
 
-### Step 12.1 — Use `--check`
+### Step 12.1 — Open the play window
+
+**Purpose.** The **Play Scenario** button (toolbar) opens the play loop: a
+modal that runs a *separate* simulation session, freshly built from the
+loaded scenario file, where you watch autonomous agents turn by turn,
+supply their next objective when they run dry, and read the scenario's
+verdicts at the turn limit. The authoring session is never touched, and
+the modal blocks the editor while open — no blueprint edit can happen
+mid-play. The button is enabled only with a file-backed scenario held
+(Step 11.1); without one it is disabled and the hint rides beside it.
+
+**How.**
+
+1. With `tests/scenarios/completed-move.json` loaded (Step 11.1), click
+   **Play Scenario** (toolbar).
+
+You should see the modal **Play Scenario - scout-completes-move**: the
+header reads `turn 0 / 300`; the left column holds the map pane; the right
+column holds one card per placement; the run controls **Next turn**,
+**Restart** and **Close** span the width below. The editor behind is
+blocked.
+
+Two facts define the window (the full contract:
+[Play window — settled invariants](../systems/blueprint-editor.md#play-window--settled-invariants-sim-102)):
+
+- **The file is play's source.** The window reflects the scenario *file*;
+  in-editor scenario edits reach play only once saved and the window is
+  reopened.
+- **The session is ephemeral.** Close ⇒ gone; reopen ⇒ fresh and
+  deterministic (the scenario's seed).
+
+### Step 12.2 — Watch the map, read a card
+
+**Purpose.** The map pane renders the world through the same helper the
+Viewport uses — with the play window's **own camera** (the Viewport's is
+never touched): right-drag pans, the wheel zooms around the cursor, and a
+left click on an agent dot selects it (click again to deselect). Dots read
+exactly as in the Viewport: fear-tinted, the selection white, flagged
+(unspawned) placements red — keep-and-flag, visible and explained. The
+card column is the readout: one read-only card per placement, every line
+through the session's own read helpers — **Identity** (live room +
+position), **Condition** (health, fatigue), **Attributes** and
+**Personality** (the authored base values, no modifiers), **Psychology**
+(live fear), **Objectives** (one row per holding: type · target · slot ·
+status · priority). The amber **needs objective** badge appears when an
+agent holds no eligible objective — the cue that the next want is yours to
+supply.
+
+**How.** Pan and zoom inside the pane (the Viewport's camera stays put);
+left-click the scout's dot.
+
+You should see: the scout-1 card, its **Objectives** group showing the
+scenario's holding — a move-to-location objective toward `east`, primary
+slot, active, priority 1.00 — and the dot's selection mirrored on the card
+(a band in the header colour, scrolled into view).
+
+### Step 12.3 — Step turns
+
+**Purpose.** Manual pacing: **one press = one canonical turn** — the same
+verbatim `stepTurn()` the toolbar's **Step turn** makes (Part 7). No
+auto-play, no timer: a run you advance by hand is a run you can fully
+watch, and the replay is reproducible from the seed.
+
+**How.** Press **Next turn**.
+
+You should see: the counter reads `turn 1 / 300`, and the scout's dot
+walks its route toward `east` (through the door); the card's **Identity**
+line moves with it — the card and the dot read the same live position and
+can never disagree. The pacing hint (`one press = one canonical turn; the
+verdicts arrive at the turn limit`) states the contract until the limit.
+
+### Step 12.4 — Issue an objective mid-play
+
+**Purpose.** The card's one verb: **Add objective** opens an inline form
+that issues a player objective into that agent's holdings — through the
+session's own write path (`ObjectiveSource::kPlayer`). The issued
+objective competes with autonomously generated candidates through the
+existing scoring loop: generation stays on, and the player is one voice in
+the agent's motivational diet, not a monopoly.
+
+**How.**
+
+1. On the scout's card click **Add objective** — the form opens below the
+   card.
+2. Set **Type** to *move to location*: a **Destination** room combo
+   appears (the buffer's rooms; a skipped room carries the Decision
+   panel's `[INVALID]` marker). The other types carry their own inputs:
+   *follow* offers a **Follow** combo of the other spawned placements,
+   *stay* needs no target, *investigate* takes **Point x** / **Point y**,
+   *avoid area* takes **Center x** / **Center y** + **Radius**.
+3. The read-only summary confirms the pick (`target: east`).
+4. **Priority** is pre-filled `1.00` — the house player-issuance value
+   (`kPlayerOrderPriority`), editable within 0–1. It is *not* the
+   definition's default (0.0, a scoring seed).
+5. Click **Issue**.
+
+You should see: the form closes, and the card's **Objectives** group gains
+a row — the issued objective, in the free slot (empty primary first, then
+the first-free secondary), active, priority 1.00. It competes in the
+turn's decision loop from the next turn on.
+
+The limits and refusals, all visible:
+
+- A **refusal** (invalid target, dead owner, …) keeps the form open — fix
+  the pick in place; the status bar names the reason (`objective: …`).
+- **Full slots**: the set holds three (primary + two secondaries). Once
+  full, **Add objective** disables with the hint `(slots full - the set
+  holds three)` — the manager refuses a fourth, never evicting. An
+  already-open form still submits, and the bar carries the refusal.
+- **Cancel** is always available (it closes the form and resets the
+  draft) — including the case where the slots fill while the form is
+  open.
+- Issuance is **insert-only in v1**: nothing removes or replaces during
+  play.
+
+### Step 12.5 — Reach the turn limit: the verdicts
+
+**Purpose.** At the limit the run's verdicts arrive — rendered from one
+`evaluateScenario()` call (the lifted evaluator; the shell renders the
+evaluator's verdicts, never re-derives them), contract strings verbatim.
+
+**How.** Keep pressing **Next turn** to turn 300 — 300 presses is the
+honest pace (the no-auto-play rule; the Scenario panel's **Run to turn
+limit** is the authoring session's batch equivalent, Step 11.2).
+
+You should see: the counter reads `turn 300 / 300   ·   limit reached`,
+**Next turn** disables, and under the map the verdicts render:
+`verdicts   ·   evaluated at turn 300`, then
+`scout-1 / move-east   ·   expect completed   ·   PASS   ·   objective
+completed` — pass green, fail red.
+
+### Step 12.6 — Restart and close
+
+**Purpose.** **Restart** re-initialises the run — the session rebuilds its
+world from the same specs, the same buffer and the same seed: a
+deterministic replay from turn 0. The verdict cache drops (a fresh run
+earns its verdicts by running), the camera stays (the replay is watched
+from the same view), and the run-scoped state — selection, issue-form
+drafts — resets with the run. **Close** drops the play session entirely;
+the authoring session and its document are untouched.
+
+**How.** Click **Restart**: the counter reads `turn 0 / 300`, and the
+card's holdings are back to the scenario's own objective alone — the
+issued objective is gone (a restarted run earns its objectives fresh). Step a
+few turns: the scout lands in the same places as before (same seed). Then
+**Close**: the modal disappears and the editor carries on exactly as it
+was. Reopening **Play Scenario** builds a fresh, deterministic run.
+
+---
+
+## Part 13 — Headless validation in CI
+
+### Step 13.1 — Use `--check`
 
 **Purpose.** `blueprint_editor --check FILE.json` validates a blueprint
 headlessly (never touches the windowing stack — safe on CI and under
@@ -1084,7 +1245,7 @@ shows it rather than refusing to open.
 
 ---
 
-## Part 13 — Limits and gotchas
+## Part 14 — Limits and gotchas
 
 **Purpose.** So you don't mistake a design decision for a bug.
 
@@ -1098,7 +1259,8 @@ shows it rather than refusing to open.
   (File → Save Scenario), and its gates require a loaded scenario, an open
   blueprint file, and a clean buffer.
 - **No auto-play.** The world advances only on **Step turn** (or the Turn
-  panel's phase walks, or a scenario's Run to turn limit).
+  panel's phase walks, a scenario's Run to turn limit, or the play
+  window's **Next turn**).
 - **Recompile = fresh run.** Agents return to spec positions, seeds and
   relationship pairs re-apply, door statuses reset to closed, plan/probe
   snapshots and run evidence are dropped. Verdicts are earned by running.
@@ -1126,7 +1288,10 @@ shows it rather than refusing to open.
 ## Appendix A — Quick reference
 
 **Toolbar:** `Add room` · `Apply & compile` · `Fit` · `Place agent` ·
-`Step turn`
+`Step turn` · `Play Scenario`
+
+**Play window:** `Next turn` · `Restart` · `Close`; per-card issue form:
+`Add objective` → `Type` / target / `Priority` → `Issue` / `Cancel`
 
 **Menus:** File → `New` / `New Scenario` / `Open Blueprint` / `Save
 Blueprint` / `Open Scenario` / `Save Scenario` · View → `Grid` / `Snap to

@@ -1204,6 +1204,98 @@ cache needs no invalidation on issue: verdicts bind scenario-issued
 objectives through `placement.objectiveIds`, which play issuance never
 touches.
 
+### Play window — settled invariants (SIM-102)
+
+The play window's sections above (SIM-098…101) describe the parts; this
+section records the invariants the whole window stands on, and the
+play-through that verifies them end to end. The design record — the
+grilling that settled each decision, with its reasoning — lives in the
+proposal [`blueprint-editor-play.md`](../proposals/blueprint-editor-play.md).
+
+1. **A separate, ephemeral session.** Play runs on its own `SimSession`,
+   freshly built each time the window opens (the held scenario through
+   the format's one door, then the current buffer compiled against it —
+   unmatched placements kept-and-flagged). The authoring session and its
+   document are never mutated by play; closing the window drops the play
+   session entirely; reopening builds a fresh, deterministic run (the
+   scenario's seed).
+2. **Manual pacing.** One press = one canonical turn — the same verbatim
+   `stepTurn()` the Turn panel's *Step turn* makes. No auto-play, no
+   timer: determinism stays honest, and the replay is reproducible from
+   the seed.
+3. **Verdicts through the lifted evaluator.** At the turn limit, one
+   `evaluateScenario()` call is cached for the run and rendered verbatim
+   — the shell renders the evaluator's verdicts, never re-derives them.
+   A restart drops the cache: the fresh run earns its verdicts by
+   running (SIM-090's discipline).
+4. **Insert-only `kPlayer` issuance at `kPlayerOrderPriority`.** The
+   card's inline form issues through `SimSession::issueObjective` — the
+   session's own write path (`ObjectiveSource::kPlayer` hardcoded) — at
+   the house player-issuance priority (1.0, from `orders.hpp`; editable
+   per issue, never a silent default). The manager validates and places
+   the slot; issued objectives compete with generated candidates through
+   the existing scoring loop (generation stays on). Nothing removes or
+   replaces during play in v1.
+5. **Card readouts via the session read helpers only.** Every readout on
+   the cards (and the map pane) comes from `SimSession`'s own reads —
+   the thin-shell rule: the shell renders, never re-derives. Holdings
+   are queried per frame, never cached (the manager's pointer-stability
+   contract).
+
+Two disciplines hold the window together: the modal blocks the editor
+while open (no blueprint edit can happen mid-play), and everything that
+dereferences the session renders before the run controls — Close (last)
+drops the session, and each surface also carries its own fail-closed
+null-session guard, so the invariant never rests on the ordering alone.
+No `editor_lib` or `barricade_core` change shipped with the series.
+
+#### Reproducing the play-through
+
+The manual play-through (the GUI-side gate; the imgui shell is
+deliberately untested — the logic under it is where the invariants
+live). On a GUI-equipped box (`build_editor.sh`, GLFW installed):
+
+1. **Open the fixture**: File → Open Scenario →
+   `tests/scenarios/completed-move.json` (a scout with a move-to-location
+   objective; 300-turn limit). The toolbar's **Play Scenario** button
+   enables (it is disabled, with its hint, without a file-backed
+   scenario).
+2. **Open the play window**: click **Play Scenario** — the modal
+   `Play Scenario - scout-completes-move` opens at `turn 0 / 300`, the
+   map pane fitted to the world, one card for scout-1 (live position,
+   condition, attributes, personality, fear, and the holdings row: the
+   scenario's move-to-location objective, primary slot, active, priority
+   1.00).
+3. **Step turns**: press **Next turn** — one press, one canonical turn;
+   the counter advances and the dot walks the route (watch the card's
+   live position and the map agree — they read the same value). The
+   pacing hint states the contract until the limit.
+4. **Issue an objective mid-play**: on the card, **Add objective** →
+   type *Stay* (or any kind; the target inputs follow the type) →
+   priority pre-filled 1.00 → **Issue**. The form closes; the holdings
+   gain a row — stay, the free slot, active, priority 1.00, and the
+   issued objective competes in the turn's decision loop. A refusal
+   (full slots, invalid target) keeps the form open and names the reason
+   in the status bar; **Cancel** is always available.
+5. **Reach the limit**: keep pressing **Next turn** to turn 300 — the
+   counter reads `turn 300 / 300 · limit reached`, **Next turn**
+   disables, and the verdicts render:
+   `scout-1 / move-east · expect completed · PASS · objective completed`.
+6. **Restart**: **Restart** replays deterministically from turn 0 — the
+   verdict cache drops, the card's holdings reset to the scenario's own
+   objective (the issued stay is gone — a restarted run earns its
+   objectives fresh), and the camera stays. Stepping the same turns
+   lands the scout in the same places (the scenario's seed).
+7. **Close**: **Close** drops the play session entirely; the authoring
+   session and its document are untouched (invariant 1). Reopening
+   **Play Scenario** builds a fresh, deterministic run.
+
+The library-level equivalent of steps 2–7 runs in the `[editor]` suite
+(`tests/test_sim_session.cpp` — scenario load/apply, the run to the turn
+limit and the verdicts, `issueObjective`'s insertion and refusal
+battery), and the suite is the regression gate: green before and after
+any play-window change.
+
 ## Usage
 
 ```
