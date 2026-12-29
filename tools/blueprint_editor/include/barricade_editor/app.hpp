@@ -14,6 +14,7 @@
 #include "barricade_editor/rebuild.hpp"
 #include "barricade_editor/sim_session.hpp"
 #include "barricade/world/environment.hpp"
+#include "barricade/world/orders.hpp" // kPlayerOrderPriority (the issue form's pre-fill).
 
 #include "imgui.h"
 
@@ -356,6 +357,30 @@ struct AppState {
     /// that card (the one-shot request pattern, as \c openPlayRequest).
     /// Reset with the run (a restart's fresh selection scrolls nothing).
     bool cardScrollPending = false;
+
+    /// SIM-101: one "Add objective" form draft per placement — the inline
+    /// issuance widget's state, indexed by placement index (placements are
+    /// fixed mid-play: the modal blocks the editor, so the indices cannot
+    /// shift under a draft). Sized when the window opens, drafts reset with
+    /// the run (a restarted run earns its objectives fresh). No label: the
+    /// runtime objective vocabulary keeps none — the scenario format's
+    /// label is a load-time assertion handle, consumed into the evaluator's
+    /// map, never stored on an instance (both the loader's and the
+    /// runner's issuance paths build label-less definitions).
+    struct IssueForm {
+      bool open = false; ///< The form is revealed (the button toggles it).
+      int type = 0;      ///< Index into kDecisionObjectiveTypes.
+      int room = -1;     ///< Buffer room index (MoveToLocation; -1 = pick).
+      int follow = -1;   ///< Placement index (Follow; -1 = pick).
+      float x = 0.0f;    ///< Investigate point / AvoidArea centre x.
+      float y = 0.0f;    ///< Investigate point / AvoidArea centre y.
+      float radius = 1.0f; ///< AvoidArea radius (metres).
+      /// The explicit priority (the API refuses silent defaults) —
+      /// pre-filled with the house player-issuance value, editable. NOT the
+      /// definition's \c priorityDefault (0.0, a scoring seed).
+      float priority = kPlayerOrderPriority;
+    };
+    std::vector<IssueForm> issueForms;
 
     /// SIM-099 map-pane input: the play pane's own right-press → pan state
     /// machine and clean-click anchor — the Viewport's interactions, its own

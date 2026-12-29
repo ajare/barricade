@@ -159,6 +159,15 @@ static_assert(std::size(kTraitLabel) == kPersonalityTraitCount,
               "one display label per personality trait, in "
               "kAllPersonalityTraits order");
 
+// The objective-type vocabulary, in declaration order — shared by the
+// Decision pipeline's config (the combo's items and the target controls'
+// switch) and the play card's issue form (SIM-101), so the runtime type
+// list exists exactly once (the kAttributeLabel discipline above).
+constexpr ObjectiveType kDecisionObjectiveTypes[] = {
+    ObjectiveType::kMoveToLocation, ObjectiveType::kFollow,
+    ObjectiveType::kStay,           ObjectiveType::kInvestigate,
+    ObjectiveType::kAvoidArea};
+
 /// \brief The definition a placement was placed from, as a display name —
 /// the single placement->definition-name mapping for the editor (the
 /// perception panel's agent list and the State panel's Authored section
@@ -915,10 +924,12 @@ void loadScenarioFile(AppState &state, const std::string &path) {
 const char *scenarioOutcomeName(scenario::Outcome outcome);
 
 /// \brief Forward declarations — the objective name tables the play cards
-/// (SIM-100) render with (defined with the Decision-view name tables below;
-/// the play section precedes them, as the verdicts' naming above does).
+/// (SIM-100) render with and the issue form's refusal names (SIM-101)
+/// (defined with the Decision-view name tables below; the play section
+/// precedes them, as the verdicts' naming above does).
 const char *objectiveTypeName(ObjectiveType type);
 const char *objectiveStatusName(ObjectiveStatus status);
+const char *insertResultName(ObjectiveInsertResult result);
 std::string objectiveTargetText(
     const std::map<RoomId, std::string> &nameByRoom,
     const std::map<EntityId, std::string> &labelById,
@@ -948,6 +959,11 @@ std::string playPopupTitle(const AppState &state) {
 void resetPlayRunState(AppState &state) {
   state.play.selectedAgent = -1;
   state.play.cardScrollPending = false;
+  // Issue-form drafts close and reset with the run (SIM-101): a restarted
+  // run earns its objectives fresh — no stale pick carries over.
+  for (AppState::PlayState::IssueForm &form : state.play.issueForms) {
+    form = AppState::PlayState::IssueForm{};
+  }
   state.play.hasVerdicts = false;
   state.play.verdicts.clear();
   state.play.verdictsAtTurn = -1;
@@ -1002,6 +1018,11 @@ void openPlayScenario(AppState &state) {
   state.play.camera = ViewportCamera{};
   state.play.cameraFitPending = true;
   state.play.mapInput = AppState::PlayState::MapInput{};
+  // One issue-form draft per placement (SIM-101), sized to the fresh
+  // session's cast (placements are fixed mid-play — the modal blocks the
+  // editor — so the indices cannot shift under a draft).
+  state.play.issueForms.assign(state.play.session->placements().size(),
+                               AppState::PlayState::IssueForm{});
   resetPlayRunState(state);
   state.openPlayRequest = true;
 }
@@ -1231,12 +1252,13 @@ void drawPlayMapPane(AppState &state) {
 }
 
 // --- Play agent cards (SIM-100) ------------------------------------------------
-// The play window's card column: one read-only card per placement. Every
-// readout comes from the session's read helpers (the shell renders, never
+// The play window's card column: one card per placement. Every readout
+// comes from the session's read helpers (the shell renders, never
 // re-derives): the live position through the very read the map's dots draw
 // from, the M3 state through SIM-077's readouts, the objectives through the
-// manager's own holdings query. The column is read-only — the issuing verb
-// lands in SIM-101; nothing here writes to the session or the world.
+// manager's own holdings query. The readouts are read-only; the card's one
+// verb is the inline issue form (SIM-101), writing through the session's
+// own issuance path — nothing else here writes to the session or the world.
 
 /// \brief The play window's agent-card column (SIM-100).
 ///
@@ -1246,7 +1268,8 @@ void drawPlayMapPane(AppState &state) {
 /// dangling SameLine), one card per placement: the header (the label, the "needs
 /// objective" badge — the manager's own query: the set is null or nothing
 /// in it is eligible, a one-line predicate), then the six read-only groups
-/// — identity, condition, attributes, personality, psychology, objectives.
+/// — identity, condition, attributes, personality, psychology, objectives —
+/// and the card's one verb: the inline issue form (SIM-101).
 /// The holdings are queried per frame and never cached (the manager's
 /// pointer-stability contract: the pointer is valid only until that agent's
 /// holdings change). Flagged (unspawned) placements keep their card,
@@ -1460,8 +1483,8 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
     // The manager's live query, per frame (the holdings-panel precedent):
     // holdings change with every decision, and the pointer is only valid
     // until then (sim_session.hpp's billing — never cache across
-    // mutations). The card is read-only: the rows render, nothing issues
-    // (the issuing verb lands in SIM-101).
+    // mutations). The rows are the readout: what the manager holds, rendered
+    // — the card's issuing verb is the form below (SIM-101).
     ImGui::TextDisabled("%-11s", "Objectives");
     if (set == nullptr) {
       ImGui::SameLine();
@@ -1487,6 +1510,314 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
                          pl.objectiveError.c_str());
       ImGui::PopStyleColor();
     }
+
+    // --- Add objective (SIM-101): the card's one verb --------------------------
+    // The inline issuance form: a kPlayer objective into this agent's
+    // holdings through the session's own write path (issueObjective — the
+    // manager validates and places the slot, empty primary first, then
+    // first-free secondary). Insert-only in v1: no remove/replace during
+    // play. The definition is aggregate data, the loader's and the runner's
+    // shape — {type, 0.0, 0.0, kPersistent}: priorityDefault is a scoring
+    // seed, the issued priority is the form's explicit field (pre-filled
+    // with kPlayerOrderPriority, the house player-issuance value — the
+    // definition's 0.0 is NOT the pre-fill). No label: the runtime
+    // vocabulary keeps none (PlayState::IssueForm's billing).
+    //
+    // Reachability: only spawned, live-token cards come this far (the
+    // not-placed branch above continues past it). A dead owner — spawned,
+    // token intact, character gone — still shows the button; the submit
+    // surfaces the manager's kInvalidOwner through the status bar (the
+    // ticket's "dead owner" case).
+    //
+    // The bounds check is the column's fail-closed habit: the window sizes
+    // the vector to the cast on open, but the column never trusts that
+    // alone — a short vector degrades to cards without the verb.
+    //
+    // The per-card PushID (the house per-row pattern — the Turn panel's
+    // rows): every card's form widgets carry the card index in their ID
+    // stack, so the repeated labels ("Add objective", "Issue", "Cancel")
+    // cannot collide as one conflicting ID in the shared card-column
+    // window — two cards with open forms would otherwise tangle.
+    ImGui::PushID(static_cast<int>(i));
+    if (i < state.play.issueForms.size()) {
+      AppState::PlayState::IssueForm &form = state.play.issueForms[i];
+
+      // Full slots: the manager refuses a fourth (kSlotsFull — no implicit
+      // eviction), so the button disables with the reason rather than
+      // inviting a refusal it cannot honour. An already-open form still
+      // submits (the manager answers its own refusals through the bar).
+      const bool slotsFull =
+          set != nullptr &&
+          set->heldCount() >= 1 + kObjectiveSecondarySlotCount;
+      if (slotsFull) {
+        ImGui::BeginDisabled();
+      }
+      if (ImGui::Button("Add objective")) {
+        form.open = !form.open;
+      }
+      if (slotsFull) {
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled("(slots full - the set holds three)");
+      }
+
+      if (form.open) {
+        // The type's index, guarded fail-closed: the combo only ever sets
+        // 0..4, but the form never trusts its own state.
+        const bool typeOk =
+            form.type >= 0 &&
+            form.type < static_cast<int>(std::size(kDecisionObjectiveTypes));
+
+        // The target, built from the form's picks — the Decision panel's
+        // buildTarget shape: the picks gate completeness, the manager's own
+        // validation (kTargetInvalid, kPointOutsideRooms) answers the rest,
+        // and its result names the reason in the status bar.
+        auto buildTarget = [&](bool &ok) -> ObjectiveTarget {
+          ok = typeOk;
+          if (!typeOk) {
+            return {};
+          }
+          switch (
+              kDecisionObjectiveTypes[static_cast<std::size_t>(form.type)]) {
+          case ObjectiveType::kMoveToLocation: {
+            if (form.room < 0 ||
+                form.room >=
+                    static_cast<int>(session.report().roomIds.size())) {
+              ok = false;
+              return {};
+            }
+            return RoomTarget{session.report().roomIds[
+                static_cast<std::size_t>(form.room)]};
+          }
+          case ObjectiveType::kFollow: {
+            // The ticket's "other spawned placements": never self, never
+            // an unspawned index — the combo offers only those, but the
+            // build never trusts the pick alone.
+            if (form.follow < 0 ||
+                form.follow >= static_cast<int>(placements.size()) ||
+                form.follow == static_cast<int>(i)) {
+              ok = false;
+              return {};
+            }
+            const AgentPlacement &tp =
+                placements[static_cast<std::size_t>(form.follow)];
+            if (!tp.spawned || !tp.character.valid()) {
+              ok = false;
+              return {};
+            }
+            return EntityTarget{static_cast<EntityId>(tp.character)};
+          }
+          case ObjectiveType::kStay:
+            return StayTarget{};
+          case ObjectiveType::kInvestigate:
+            return PointTarget{Vec2(form.x, form.y)};
+          case ObjectiveType::kAvoidArea:
+            return AreaTarget{Vec2(form.x, form.y), form.radius};
+          case ObjectiveType::kCount:
+            break; // Sentinel: never a real type.
+          }
+          ok = false;
+          return {};
+        };
+
+        // --- The type combo (the runtime five, one vocabulary) ---------------
+        const char *typePreview = typeOk
+                                      ? objectiveTypeName(kDecisionObjectiveTypes[
+                                            static_cast<std::size_t>(form.type)])
+                                      : "(pick a type)";
+        if (ImGui::BeginCombo("Type", typePreview)) {
+          for (std::size_t t = 0; t < std::size(kDecisionObjectiveTypes);
+               ++t) {
+            const bool itemSelected = static_cast<int>(t) == form.type;
+            if (ImGui::Selectable(objectiveTypeName(kDecisionObjectiveTypes[t]),
+                                  itemSelected)) {
+              form.type = static_cast<int>(t);
+            }
+            if (itemSelected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+
+        // --- The target controls, by type (the Decision pipeline's shapes) ---
+        switch (typeOk
+                    ? kDecisionObjectiveTypes[static_cast<std::size_t>(form.type)]
+                    : ObjectiveType::kCount) {
+        case ObjectiveType::kMoveToLocation: {
+          // Buffer rooms, resolved through the play session's report (the
+          // ticket's wording); the Decision panel's [INVALID] marker rides
+          // the same buffer entry — issuing to a skipped room is refused
+          // by the manager (kTargetInvalid) and named in the bar.
+          auto roomLabel = [&state](std::size_t r, char *out,
+                                    std::size_t cap) {
+            const RoomEntry &room = state.buffer.rooms()[r];
+            std::snprintf(out, cap, "%s%s",
+                          room.name.empty() ? "<unnamed>" : room.name.c_str(),
+                          room.valid ? "" : "  [INVALID]");
+          };
+          const bool hasRoom =
+              form.room >= 0 &&
+              form.room < static_cast<int>(state.buffer.roomCount());
+          char preview[160] = "(pick a room)";
+          if (hasRoom) {
+            roomLabel(static_cast<std::size_t>(form.room), preview,
+                      sizeof(preview));
+          }
+          if (ImGui::BeginCombo("Destination", preview)) {
+            for (std::size_t r = 0; r < state.buffer.roomCount(); ++r) {
+              char label[160];
+              roomLabel(r, label, sizeof(label));
+              const bool itemSelected = static_cast<int>(r) == form.room;
+              if (ImGui::Selectable(label, itemSelected)) {
+                form.room = static_cast<int>(r);
+              }
+              if (itemSelected) {
+                ImGui::SetItemDefaultFocus();
+              }
+            }
+            ImGui::EndCombo();
+          }
+          break;
+        }
+        case ObjectiveType::kFollow: {
+          // "Other spawned placements" (the ticket): self and unspawned
+          // indices never appear. With none to offer, the hint says so —
+          // the pick stays incomplete and Issue stays disabled.
+          std::size_t eligible = 0;
+          for (std::size_t p = 0; p < placements.size(); ++p) {
+            if (p != i && placements[p].spawned &&
+                placements[p].character.valid()) {
+              ++eligible;
+            }
+          }
+          if (eligible == 0) {
+            ImGui::TextDisabled("(no other placed agents to follow)");
+            break;
+          }
+          const bool hasTarget =
+              form.follow >= 0 &&
+              form.follow < static_cast<int>(placements.size());
+          char preview[192] = "(pick an agent)";
+          if (hasTarget) {
+            const AgentPlacement &p =
+                placements[static_cast<std::size_t>(form.follow)];
+            std::snprintf(preview, sizeof(preview), "%s",
+                          p.label.empty() ? "<agent>" : p.label.c_str());
+          }
+          if (ImGui::BeginCombo("Follow", preview)) {
+            for (std::size_t p = 0; p < placements.size(); ++p) {
+              if (p == i || !placements[p].spawned ||
+                  !placements[p].character.valid()) {
+                continue; // Self-follow and the unspawned: never offered.
+              }
+              char label[192];
+              std::snprintf(label, sizeof(label), "%s",
+                            placements[p].label.empty()
+                                ? "<agent>"
+                                : placements[p].label.c_str());
+              const bool itemSelected = static_cast<int>(p) == form.follow;
+              if (ImGui::Selectable(label, itemSelected)) {
+                form.follow = static_cast<int>(p);
+              }
+              if (itemSelected) {
+                ImGui::SetItemDefaultFocus();
+              }
+            }
+            ImGui::EndCombo();
+          }
+          break;
+        }
+        case ObjectiveType::kStay:
+          ImGui::TextDisabled("(no target - staying put)");
+          break;
+        case ObjectiveType::kInvestigate:
+          // Unbounded drag fields (imgui: equal min/max reads as no
+          // clamp) — the Decision pipeline's shapes; the manager's own
+          // validity rules (kPointOutsideRooms) answer the outliers.
+          ImGui::DragFloat("Point x", &form.x, 0.5f, 0.0f, 0.0f, "%.1f");
+          ImGui::DragFloat("Point y", &form.y, 0.5f, 0.0f, 0.0f, "%.1f");
+          break;
+        case ObjectiveType::kAvoidArea:
+          ImGui::DragFloat("Center x", &form.x, 0.5f, 0.0f, 0.0f, "%.1f");
+          ImGui::DragFloat("Center y", &form.y, 0.5f, 0.0f, 0.0f, "%.1f");
+          ImGui::DragFloat("Radius", &form.radius, 0.1f, 0.1f, 100.0f,
+                           "%.1f m");
+          break;
+        case ObjectiveType::kCount:
+          break; // Sentinel: no controls (the type index is out of range).
+        }
+
+        // --- The priority: explicit, pre-filled, editable ----------------------
+        // kPlayerOrderPriority's value is the pre-fill (IssueForm's
+        // default); the range is the Decision panel's issuance convention.
+        ImGui::DragFloat("Priority", &form.priority, 0.05f, 0.0f, 1.0f,
+                         "%.2f");
+
+        // The per-frame gate + summary (the Decision panel's shape —
+        // computed AFTER the controls, so a pick changing this frame reads
+        // fresh): Issue waits for a complete pick; the summary shows the
+        // target through the shared mapping — the same text the holdings
+        // rows will carry once it lands.
+        bool targetOk = false;
+        const ObjectiveTarget built = buildTarget(targetOk);
+
+        // --- The built target, as a read-only summary --------------------------
+        if (targetOk) {
+          ImGui::TextDisabled("target: %s",
+                              objectiveTargetText(nameByRoom, labelById, built)
+                                  .c_str());
+        } else {
+          ImGui::TextDisabled("(pick the target above)");
+        }
+
+        // --- Submit: the session's own write path ------------------------------
+        // Gated on a complete pick, the Decision panel's gate; a full set
+        // or a dead owner still submits, and the manager's refusal names
+        // the reason in the status bar (the existing pattern).
+        if (!targetOk) {
+          ImGui::BeginDisabled();
+        }
+        if (ImGui::Button("Issue")) {
+          bool ok = false;
+          const ObjectiveTarget target = buildTarget(ok);
+          if (ok) {
+            ObjectiveId id{};
+            const ObjectiveDefinition def{
+                kDecisionObjectiveTypes[static_cast<std::size_t>(form.type)],
+                0.0f, 0.0f, ObjectivePersistence::kPersistent};
+            const ObjectiveInsertResult result =
+                session.issueObjective(i, def, target, form.priority, id);
+            state.statusMessage =
+                std::string("objective: ") + insertResultName(result);
+            if (result == ObjectiveInsertResult::kInserted) {
+              // The receipt is the holdings rows above (the per-frame query
+              // shows where it landed): the form closes and its draft
+              // resets. A refusal keeps the form open — the player fixes
+              // the pick in place, the bar carries the reason. (No cache
+              // invalidation: the verdicts bind scenario-issued objectives
+              // through placement.objectiveIds, which play issuance never
+              // touches.)
+              form = AppState::PlayState::IssueForm{};
+            }
+          }
+        }
+        if (!targetOk) {
+          ImGui::EndDisabled();
+        }
+        // The escape hatch: the form always carries a way out, even when
+        // the slots fill mid-form (generation commits when there is room,
+        // and Next turn stays clickable with the form open — a full set
+        // would otherwise disable the Add button and strand the player
+        // with no way to close). Cancelling resets the draft, as a
+        // successful issue does.
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+          form = AppState::PlayState::IssueForm{};
+        }
+      }
+    }
+    ImGui::PopID();
   }
 
   ImGui::EndChild();
@@ -3966,13 +4297,6 @@ void drawPerceptionPanel(AppState &state) {
 // Decision panel (SIM-018–025): what the selected agent wants, how it comes
 // to that decision, and what the planner would do for it.
 // ---------------------------------------------------------------------------
-
-/// \brief The objective-type vocabulary, in declaration order — the combo's
-/// items and the target controls' switch share it, so they cannot diverge.
-constexpr ObjectiveType kDecisionObjectiveTypes[] = {
-    ObjectiveType::kMoveToLocation, ObjectiveType::kFollow,
-    ObjectiveType::kStay,           ObjectiveType::kInvestigate,
-    ObjectiveType::kAvoidArea};
 
 /// \brief A \c UtilityFactor as its full column name (the core keeps no
 /// name table — the editor owns its presentation), addressed by index in

@@ -1136,8 +1136,8 @@ shell renders, never re-derives:
 
 Flagged (unspawned) placements keep their card, visibly explained — the
 same keep-and-flag fact the map's red dot carries, with the placement's
-error on the card. The column is read-only: nothing issues, replaces or
-removes (the issuing verb lands in SIM-101).
+error on the card. The column is a readout: nothing replaces or removes
+during play — its one verb is the inline issue form below (SIM-101).
 
 **The selection link.** The map pane's pick (SIM-099) highlights the
 matching card — a band in the style's own header colour behind the label —
@@ -1145,6 +1145,64 @@ and scrolls it into view (a one-shot request the column consumes when it
 reaches the card; the scroll fires only when the card is out of sight).
 The band is a cue, not a control: the card never writes the selection;
 only the map pane does.
+
+### Objective issuing on cards (SIM-101)
+
+The card's one verb: an inline **"Add objective"** form issues a
+`kPlayer` objective into that agent's holdings mid-play — through
+`SimSession::issueObjective`'s own write path (the manager validates and
+places the slot: empty primary first, then first-free secondary). The
+issued objective competes with autonomously generated candidates through
+the existing scoring loop — generation stays on.
+
+- **Type** — the five runtime kinds, from the one vocabulary
+  (`kDecisionObjectiveTypes`, shared with the Decision pipeline's config —
+  the list exists exactly once).
+- **Target** — no click-to-target; the form carries the load: a room combo
+  for MoveToLocation (buffer rooms resolved via the play session's
+  `report().roomIds`; the Decision panel's `[INVALID]` marker rides along —
+  issuing to a skipped room is refused by the manager and named in the
+  bar), an agent combo for Follow (the **other spawned placements** —
+  never self, never unspawned; with none to offer the hint says so),
+  nothing for Stay, point fields for Investigate, centre + radius for
+  AvoidArea. The built target summarises read-only through the shared
+  target→text mapping — the same text the holdings rows will carry once it
+  lands.
+- **Priority** — an explicit field, never a silent default (the API
+  refuses): pre-filled with `kPlayerOrderPriority` (1.0 — the house
+  player-issuance value the scenario loader, the runner and the M1 order
+  interpreter share; **not** the definition's `priorityDefault` 0.0, which
+  is a scoring seed), editable within the Decision panel's issuance range.
+- **Definition** — aggregate data, the loader's and the runner's shape
+  (`{type, 0.0, 0.0, kPersistent}`); shell-side data assembly, no
+  `editor_lib` change. **No label**: the runtime objective vocabulary keeps
+  none — the scenario format's label is a load-time assertion handle,
+  consumed into the evaluator's map, never stored on an instance, and both
+  existing issuance paths build label-less definitions.
+- **Full slots** — the button disables with the reason once the set holds
+  three (`kSlotsFull`: the manager refuses a fourth, no implicit
+  eviction). An already-open form still submits — the manager answers its
+  own refusals.
+- **Refusals** surface through the existing status-message pattern
+  (`"objective: " + insertResultName(result)` — the Decision panel's own
+  pattern): invalid target, dead owner, full slots — the manager's result
+  names the reason.
+
+Success closes the form and resets its draft — the holdings rows are the
+receipt (the per-frame query shows where it landed). A refusal keeps the
+form open: fix the pick in place, the bar carries the reason. The form also
+carries a **Cancel** — the always-available way out: when the slots fill
+mid-form (generation commits when there is room, and Next turn stays
+clickable with the form open), the full-slot rule disables the Add button,
+and Cancel is what lets the player close; cancelling resets the draft, as
+a successful issue does. The drafts are per-placement
+(`PlayState::issueForms` — placements are fixed mid-play), sized when the
+window opens, reset with the run (a restarted run earns its objectives
+fresh). Unspawned placements carry no button — the card already explains
+the absence, and issuing there could only ever be refused. The verdict
+cache needs no invalidation on issue: verdicts bind scenario-issued
+objectives through `placement.objectiveIds`, which play issuance never
+touches.
 
 ## Usage
 
