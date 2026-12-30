@@ -185,6 +185,10 @@ ObjectiveTarget targetFor(ObjectiveType type) {
     return AttackTarget{EntityId{7}};
   case ObjectiveType::kRetreat:
     return RetreatTarget{EntityId{7}};
+  case ObjectiveType::kHide: // SIM-045: concealment — no target payload.
+    return HideTarget{};
+  case ObjectiveType::kSearchArea:
+    return SearchAreaTarget{Vec2{5.0f, 6.0f}};
   case ObjectiveType::kCount:
     break;
   }

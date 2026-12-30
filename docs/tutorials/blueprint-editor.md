@@ -6,7 +6,9 @@ three-room map, put doors in its walls, author two contrasting characters
 layer work, **play a loaded scenario in the play window** — stepping turns,
 issuing objectives mid-play, watching the verdicts — and finish by exporting
 a scenario that joins the CTest regression suite. It covers **every feature
-currently implemented** in the editor.
+currently implemented** in the editor. The capstone (Part 16) then puts it all
+together: you author the shipped *Narrow Escape* encounter from scratch on the
+mansion's ground-floor map.
 
 Each step states its **purpose** (why you are doing it) and then **how** (the
 concrete actions, with the exact button and field names as they appear in the
@@ -1442,6 +1444,248 @@ shows it rather than refusing to open.
   docking behaviour); the logic under it — `editor_lib`, linked without any
   imgui or GL — is where the invariants live, and it is thoroughly covered by
   the `[editor]` test suite.
+
+---
+
+## Part 16 — Capstone: create the "Narrow Escape" scenario from scratch
+
+Everything before this part taught one feature at a time on a three-room map.
+This capstone puts them all together: you author a real, shipped scenario —
+`the-narrow-escape` — from scratch, on the mansion's ground-floor blueprint.
+
+The story: **Marlow** the footman and **Hale** the housekeeper are in the
+**Living room** when a **Burglar** works his way in. Marlow's order is to duck
+into concealment the moment the room turns hostile and then make for the
+**Garden** through the Conservatory; Hale's order is the Garden too, a pace
+behind him. Three assertions pin the escape — Marlow conceals, Marlow reaches
+the Garden, Hale reaches the Garden. Whether the burglar's search finds Marlow
+behind the drapes, and whether his blows land on the run, is the trace's
+business; the escape's verdict is not.
+
+The walkthrough follows the from-scratch contract's forced ordering
+([Scenario authoring from
+scratch](../systems/blueprint-editor.md#scenario-authoring-from-scratch-sim-096)):
+new scenario → metadata → define the cast → compile → place → objectives →
+seed → assertions → export. It reuses the panels from Parts 4, 5, 11 and 13 —
+cross-referenced at each step rather than re-taught.
+
+### Step 16.1 — Open the mansion map
+
+**Purpose.** A scenario is self-contained — a blueprint reference plus the cast
+and assertions — and this scenario's map is the mansion's ground floor:
+fifteen rooms, the escape running Living room → Conservatory → Garden. Open it
+as the session's document; **File → New Scenario** keeps it (Part 11.6's rule:
+everything but geometry).
+
+**How.** **File → Open Blueprint** and choose
+`resources/mansion-ground-floor.blueprint.json` (a confirm popup asks about any
+unsaved work). Optionally walk the escape route first: the **Paths** panel,
+`Living room` → `Garden`, **Find path** — in the Runtime view it runs through
+the Conservatory.
+
+You should see the mansion in the viewport: the Living room, the Conservatory
+off its west wall, the Garden beyond that, the Ballroom and the rest arranged
+around them.
+
+> The blueprint file is already on disk, which is what the export's "blueprint
+> file" gate checks (Step 16.11). If you edit the map, save it (**File → Save
+> Blueprint**) before exporting.
+
+### Step 16.2 — Start a fresh scenario
+
+**Purpose.** **File → New Scenario** holds an empty scenario in the session —
+the door SIM-096 added — and keeps the map.
+
+**How.** **File → New Scenario** and accept the confirm popup.
+
+You should see the status bar read "new scenario (the map is kept)" and the
+**Scenario** panel show an empty scenario: the default seed, the authoring turn
+limit (300), no instances.
+
+### Step 16.3 — Set the scenario's metadata
+
+**Purpose.** The document-level fields live in the **Scenario** panel's
+**Authoring → Scenario** subtree (Part 11.3). The seed seeds the run every
+assertion is judged against; the turn limit caps it. The shipped scenario runs
+60 turns on seed 7.
+
+**How.** Name it `the-narrow-escape`, set **Seed** to `7` and **Turn limit** to
+`60`. **Notes** is optional — the shipped file carries the story there, and the
+field takes any text.
+
+You should see the fields take the values; the turn limit validates against the
+loader's 1..1000000 range.
+
+### Step 16.4 — Author the two characters
+
+**Purpose.** Marlow and Hale are character definitions — seven attributes
+(what they *can* do) and four personality traits (how they *tend to behave*),
+Part 4.
+
+**How.** In the **Characters** panel, **Add definition**, name it `Marlow` and
+set the sliders: Bravery 65, Intelligence 55, Awareness 70, Strength 50,
+Agility 75, Stealth 60, Leadership 40; Risk preference +20, Sociability +10,
+Caution −20, Emotional stability +10. **Add definition** again for `Hale`:
+Bravery 55, Intelligence 60, Awareness 55, Strength 45, Agility 45, Stealth 40,
+Leadership 55; Risk preference −10, Sociability +30, Caution +20, Emotional
+stability +30.
+
+You should see both listed; each gains its `[in use]` marker once an agent is
+placed from it (Step 16.7).
+
+### Step 16.5 — Author the Burglar
+
+**Purpose.** The burglar is a threat definition (Part 13.1): the same seven
+attributes, five capabilities, senses, eight priority scales and the attack.
+He can attack and search; he cannot hide, retreat or guard. One scale is not
+neutral — **attack** at 1.25, so his strikes weigh heavier in his own
+generation.
+
+**How.** In the **Characters + Threats** panel's **Threat definitions** section,
+**Add threat definition**, name it `Burglar`, and set:
+
+- **Attributes** — Bravery 70, Intelligence 55, Awareness 65, Strength 70,
+  Agility 60, Stealth 45, Leadership 0.
+- **Capabilities** — tick **can attack** and **can search**; leave the rest off.
+- **Senses** — **vision** on with range `8.0`; **hearing** off (range `0`).
+- **Priority scales** — **attack** `1.25`, every other scale `1.0`.
+- **Attack** — damage `12`, accuracy `0.5`.
+
+You should see the definition listed with its use count (0 placed so far).
+
+### Step 16.6 — Compile to register the cast
+
+**Purpose.** Definitions register into the world at **Apply & compile** — a
+placement can only spawn from a registered definition (the from-scratch
+contract's ordering, step 4).
+
+**How.** Click **Apply & compile**.
+
+You should see the status bar's compile counts appear; all three definitions
+are now in the world's catalog.
+
+### Step 16.7 — Place the cast
+
+**Purpose.** The **Place agent** tool places both kinds — the toolbar's kind
+picker chooses Agent or Threat (Parts 5 and 13.2). All three spawn in the
+Living room: the escape starts the moment the room turns hostile.
+
+**How.**
+
+1. Select `Marlow` in the Characters panel, set the kind picker to **Agent**,
+   click **Place agent**, and click the Living room near `(14.5, 6.5)`.
+2. Select `Hale` and place her likewise near `(17.0, 6.5)`.
+3. Select `Burglar` in the Threat definitions section, set the kind picker to
+   **Threat**, and click the Living room near `(18.5, 8.0)` — a violet diamond.
+4. Click **Place agent** again to disarm.
+
+You should see two circles and a violet diamond in the Living room, and the
+**Perception** panel's Agents list reading `marlow-1 (Marlow)`,
+`hale-1 (Hale)`, `burglar-1 (Burglar, threat)`.
+
+> The click point becomes the placement's position. The shipped scenario uses
+> exactly the coordinates above; small offsets are harmless — the escape
+> verdicts are robust to them — but the trace is only bit-reproducible at the
+> exact spec positions.
+
+### Step 16.8 — Author the objectives
+
+**Purpose.** The **Objectives** panel authors each agent's holdings
+(selection-driven, not gated on compiling). Order matters: the first objective
+authored takes the **primary** slot and the second a secondary — so Marlow's
+`hide` is authored first (his primary at spawn, the "duck into concealment"
+order) and `garden-run` second.
+
+**How.**
+
+1. Select `marlow-1`. In the **Objectives** panel's add form set **Label**
+   `hide`, **Type** *hide* — its target line reads "(hide carries no target)" —
+   and click **Add objective**. Then set **Label** `garden-run`, **Type** *move
+   to location*, **Room** `Garden`, and **Add objective** again.
+2. Select `hale-1` and author `garden-run` (move to location → `Garden`) the
+   same way.
+3. The burglar takes no authored objectives — threats self-generate (Part 13).
+
+You should see Marlow holding `hide` (primary) and `garden-run` (secondary),
+Hale holding `garden-run`, and the burglar holding nothing.
+
+### Step 16.9 — Seed the starting states
+
+**Purpose.** Each placement carries its starting runtime state (Inspector →
+**Seed**, Part 5.3). For this scenario the seeds are the defaults — the cast
+spawns calm — and their fear is *earned* during the run: the burglar's
+detection drives it through the fear wiring (SIM-107), not the seed.
+
+**How.** Select each agent and confirm (or set) **Seed**: fear `0`, health
+`100`, fatigue `0`. The burglar's seed carries health and fatigue only —
+threats have no psychology (Part 13.3).
+
+You should see the seed rows read back. A non-default seed would make the
+round-trip below more meaningful; the shipped cast simply starts clean.
+
+### Step 16.10 — Add the assertions
+
+**Purpose.** The **Scenario** panel's **Authoring → Assertions** subtree adds
+the per-assertion fields: an instance, one of its objective holdings, and the
+expected outcome — the author's choice, never guessed (Part 11.3).
+
+**How.** Add the three assertions the escape pins:
+
+| Instance | Objective | Expect |
+| --- | --- | --- |
+| `marlow-1` | `hide` | `completed` |
+| `marlow-1` | `garden-run` | `completed` |
+| `hale-1` | `garden-run` | `completed` |
+
+You should see the three listed under **Assertions**.
+
+### Step 16.11 — Export the scenario
+
+**Purpose.** **File → Save Scenario** writes the session's authored content to
+disk. The gates refuse fail-closed until the format's minimums are met — at
+least one definition, one instance, one objective, one assertion, and the
+blueprint file on disk (Step 16.1).
+
+**How.** With the buffer clean, **File → Save Scenario**, navigate to
+`tests/scenarios/`, name it `encounter-narrow-escape`, and save.
+
+You should see the status bar confirm
+`scenario saved: … (re-run cmake to join the CTest suite)`. Saving into
+`tests/scenarios/` is what makes the blueprint reference resolve to
+`../../resources/mansion-ground-floor.blueprint.json` — the same path the
+shipped file carries, because the editor computes it relative to the scenario
+file's directory.
+
+### Step 16.12 — Verify the round-trip
+
+**Purpose.** The proof is the loader and the runner, not your eyes: the
+exported file must parse fail-closed, reproduce the session, and earn its
+verdicts.
+
+**How.** Either reopen it — **File → Open Scenario** on the exported file
+reloads the same document and session — or run it headless and join the suite:
+
+```sh
+./build-scenario/tools/scenario_runner/barricade_scenario \
+    tests/scenarios/encounter-narrow-escape.json
+# or, with the whole suite:
+cmake -S . -B build-scenario -DBARRICADE_BUILD_TOOLS=ON
+cmake --build build-scenario -j
+ctest --test-dir build-scenario -R scenario
+```
+
+You should see the three verdicts pass — `marlow-1 / hide`,
+`marlow-1 / garden-run` and `hale-1 / garden-run`, all `completed` — and exit
+code 0. Add `--trace` to watch the escape turn by turn: the detection, the
+fear climb, Marlow slipping into concealment, and both of them reaching the
+Garden.
+
+> Your export is the shipped scenario in substance — the writer emits the
+> format's full explicitness, so the document, the session and the verdicts
+> match `tests/scenarios/encounter-narrow-escape.json` (the hand-authored
+> file's byte formatting may differ from the editor's). To watch it live, load
+> it and open the **Play Scenario** window (Part 12): the same escape, stepped
+> turn by turn, with the verdicts at the limit.
 
 ---
 

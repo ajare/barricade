@@ -1,7 +1,12 @@
 // barricade_scenario — run a character-differentiation scenario (SIM-038).
 //
 // Usage:
-//   barricade_scenario <scenario.json> [--verbose]
+//   barricade_scenario <scenario.json> [--verbose] [--trace]
+//
+// --verbose prints the parsed cast, instances and objectives before running.
+// --trace journals the run: every event the simulation delivers, printed as
+// it lands — "turn N @t <Event>" lines with ids resolved to instance names,
+// room names and objective labels (the full diagnostic trace, SIM-046).
 //
 // Exit codes:
 //   0  every assertion held
@@ -34,7 +39,7 @@ const char *outcomeName(Outcome outcome) {
 }
 
 int usage() {
-  std::cerr << "usage: barricade_scenario <scenario.json> [--verbose]\n";
+  std::cerr << "usage: barricade_scenario <scenario.json> [--verbose] [--trace]\n";
   return 2;
 }
 
@@ -67,10 +72,13 @@ void printDocument(const ScenarioDocument &document) {
 int main(int argc, char **argv) {
   std::string path;
   bool verbose = false;
+  bool trace = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--verbose" || arg == "-v") {
       verbose = true;
+    } else if (arg == "--trace") {
+      trace = true;
     } else if (arg == "--help" || arg == "-h") {
       return usage();
     } else if (!arg.empty() && arg[0] == '-') {
@@ -100,7 +108,7 @@ int main(int argc, char **argv) {
     printDocument(load.document);
   }
 
-  const RunResult run = runScenario(load.document);
+  const RunResult run = runScenario(load.document, trace);
   if (!run.ok()) {
     std::cerr << "scenario run failed (" << path << "):\n";
     for (const std::string &error : run.errors) {

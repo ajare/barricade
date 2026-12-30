@@ -4433,8 +4433,15 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
             break;
           }
           case scenario::TargetKind::kNone:
-            targetOk =
-                std::holds_alternative<StayTarget>(held[h]->instance.target);
+            // SIM-108: stay and hide both author the format's kNone target,
+            // but the engine keeps one payload type per objective type —
+            // the split rides the objective's own kind (the runner's
+            // mapping, end to end): stay ⇒ StayTarget, hide ⇒ HideTarget.
+            targetOk = expected == ObjectiveType::kHide
+                           ? std::holds_alternative<HideTarget>(
+                                 held[h]->instance.target)
+                           : std::holds_alternative<StayTarget>(
+                                 held[h]->instance.target);
             break;
           }
           if (targetOk) {

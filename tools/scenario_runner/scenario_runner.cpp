@@ -25,9 +25,12 @@
 #include "barricade_editor/editor_file.hpp"
 #include "barricade_editor/rebuild.hpp"
 
+#include "event_format.hpp"
 #include "support/sim_harness.hpp"
 
 #include <array>
+#include <iostream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -74,7 +77,7 @@ ObjectiveType objectiveTypeByName(const std::string &name) {
 
 }  // namespace
 
-RunResult runScenario(const ScenarioDocument &document) {
+RunResult runScenario(const ScenarioDocument &document, bool trace) {
   RunResult result;
 
   // -- 1. Load and rebuild the referenced blueprint. -----------------------
@@ -396,11 +399,49 @@ RunResult runScenario(const ScenarioDocument &document) {
   // The per-turn sampling the "rejected" verdict needs is the shared
   // PrimaryTracker (SIM-088): sample after every step rather than once at the
   // end, because a committed objective that later completes clears the slot.
+  // The --trace journal (SIM-046) rides the same loop: the recorder the
+  // harness already keeps records every delivered event in delivery order,
+  // so each turn's delta is exactly the events the step resolved. The
+  // resolver tables invert the maps the build just produced — instance
+  // names for agent tokens (one raw token space across the agent/character/
+  // threat/entity id kinds, the upcast doctrine's identity), room names,
+  // and instance:label for objective ids (ObjectiveSelected carries no
+  // owner, so the label rides the instance name).
+  trace::TraceNames traceNames;
+  if (trace) {
+    std::map<std::uint64_t, std::string> nameByAgent;
+    for (const auto &[name, agent] : agentByInstance) {
+      nameByAgent[agent.raw()] = name;
+      traceNames.agents[agent.raw()] = name;
+    }
+    for (const auto &[name, room] : roomByName) {
+      traceNames.rooms[room.raw()] = name;
+    }
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+      const auto nameIt = nameByAgent.find(bindings[i].agent.raw());
+      const std::string owner = nameIt != nameByAgent.end() ? nameIt->second : "?";
+      for (const auto &[label, id] : bindings[i].objectives) {
+        traceNames.objectives[id.raw()] = owner + ":" + label;
+      }
+    }
+    std::cout << "# trace: scenario=\"" << document.name << "\" seed=" << document.seed
+              << " turnLimit=" << document.turnLimit << "\n";
+  }
   PrimaryTracker tracking(document.instances.size());
   for (int turn = 0; turn < document.turnLimit; ++turn) {
+    const std::size_t mark = trace ? harness.recorder().entries().size() : 0;
     if (!ok(harness.step())) {
       result.errors.push_back("simulation step failed at turn " + std::to_string(turn));
       break;
+    }
+    if (trace) {
+      const auto &entries = harness.recorder().entries();
+      auto it = entries.begin();
+      std::advance(it, static_cast<std::ptrdiff_t>(mark));
+      for (; it != entries.end(); ++it) {
+        std::cout << "turn " << turn << " @" << it->when.time_since_epoch().count()
+                  << " " << trace::formatEvent(it->event, traceNames) << "\n";
+      }
     }
     tracking.observe(world, bindings);
   }

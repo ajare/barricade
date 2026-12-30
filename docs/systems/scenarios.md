@@ -38,6 +38,10 @@ cmake --build build-scenario -j --target barricade_scenario
 ```
 
 `--verbose` prints the parsed cast, instances and objectives before running.
+`--trace` journals the run: every event the simulation delivers, printed as it
+lands — `turn N @t <Event>` lines with ids resolved to instance names, room
+names and objective labels (SIM-046). The journal is the determinism record:
+two `--trace` runs of the same file are byte-identical.
 Exit codes: `0` every assertion held, `1` at least one failed, `2` the scenario
 could not be loaded or the world could not be built/run.
 
@@ -285,6 +289,15 @@ The threat analogue is `tests/scenarios/threat-move.json` (SIM-105): a threat
 type, a threat instance that spawns with an authored state and completes a
 move-to-location objective (the assertion), a second threat instance carrying
 neither state nor objectives, and a character holding position.
+
+The two mansion encounters run the format at multi-character scale over the
+ground-floor blueprint, each with a burglar threat:
+`tests/scenarios/encounter-narrow-escape.json` gives a footman a hide-then-run
+double and the housekeeper a run, and asserts both reach the Garden;
+`tests/scenarios/encounter-reluctant-heroes.json` places a brave footman, a
+timid scullery maid and the housekeeper in the burglar's room and asserts all
+three complete their flight to the Garden — the timid maid's fear climb being
+the differentiation on display.
 
 ## Code layout
 

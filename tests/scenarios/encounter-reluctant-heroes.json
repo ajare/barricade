@@ -1,0 +1,147 @@
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "the-reluctant-heroes",
+  "notes": "SIM-046 encounter two. The same mansion, the same burglar — a different night, a different room. The living room: Bram, Ottilie and Hale are in it when the burglar comes in from the ballroom side, and all three are seen on the first turn, so the fear wiring (SIM-107) puts its mark on each of them in its own measure from there on. The order is the same for all three — the Garden, out through the conservatory. Bram is brave (bravery 80) and quick (agility 70): the detections barely touch him and he is through the conservatory door and into the night by the second dozen turns. Ottilie is not brave (bravery 10) and not steady (emotional stability -80): every detection lands some forty points of fear and she never leaves the burglar's sight, so it never drains — her order's risk damps toward nothing every time the decision layer comes round, and she runs anyway, the order holding while everything else scores lower. Hale, steadier than either, brings up the rear and the follow-wants settle once all three are out. The pins: Bram reaches the Garden, Ottilie reaches the Garden, Hale reaches the Garden. The brave/timid split is the trace's business — Ottilie's fear pinned near a hundred while her legs carry her out — not the verdict's: a character's given objective cannot be rejected under the current generation rules (the character's one self-generated want, kRemainWithGroup at priority 0.5, can never outscore a held player order, and a spawned order is primary from spawn), so the timid escape is pinned as a completion with her terror carried in the trace. Whether the burglar's blows land on the run is the trace's business — the escape's verdict is not.",
+  "seed": 23,
+  "run": { "turnLimit": 80 },
+  "blueprint": { "file": "../../resources/mansion-ground-floor.blueprint.json" },
+  "characters": [
+    {
+      "name": "Bram",
+      "attributes": {
+        "bravery": 80,
+        "intelligence": 50,
+        "awareness": 60,
+        "strength": 65,
+        "agility": 70,
+        "stealth": 45,
+        "leadership": 50
+      },
+      "personality": {
+        "riskPreference": 40,
+        "sociability": 20,
+        "caution": -30,
+        "emotionalStability": 20
+      }
+    },
+    {
+      "name": "Ottilie",
+      "attributes": {
+        "bravery": 10,
+        "intelligence": 45,
+        "awareness": 55,
+        "strength": 35,
+        "agility": 40,
+        "stealth": 55,
+        "leadership": 20
+      },
+      "personality": {
+        "riskPreference": -60,
+        "sociability": 20,
+        "caution": 70,
+        "emotionalStability": -80
+      }
+    },
+    {
+      "name": "Hale",
+      "attributes": {
+        "bravery": 55,
+        "intelligence": 60,
+        "awareness": 55,
+        "strength": 45,
+        "agility": 45,
+        "stealth": 40,
+        "leadership": 55
+      },
+      "personality": {
+        "riskPreference": -10,
+        "sociability": 30,
+        "caution": 20,
+        "emotionalStability": 30
+      }
+    }
+  ],
+  "threats": [
+    {
+      "name": "Burglar",
+      "attributes": {
+        "bravery": 70,
+        "intelligence": 55,
+        "awareness": 65,
+        "strength": 70,
+        "agility": 60,
+        "stealth": 45,
+        "leadership": 0
+      },
+      "capabilities": {
+        "canAttack": true,
+        "canHide": false,
+        "canRetreat": false,
+        "canSearch": true,
+        "canGuard": false
+      },
+      "senses": {
+        "vision": true,
+        "visionRange": 8.0,
+        "hearing": false,
+        "hearingRange": 0.0
+      },
+      "priorityScales": {
+        "moveToLocation": 1.0,
+        "follow": 1.0,
+        "stay": 1.0,
+        "investigate": 1.0,
+        "attack": 1.25,
+        "retreat": 1.0,
+        "hide": 1.0,
+        "searchArea": 1.0
+      },
+      "attack": { "damage": 12, "accuracy": 0.5 }
+    }
+  ],
+  "instances": [
+    {
+      "name": "bram-1",
+      "character": "Bram",
+      "room": "Living room",
+      "position": [11.5, 8.5],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "flee", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "ottilie-1",
+      "character": "Ottilie",
+      "room": "Living room",
+      "position": [14.0, 8.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "flee", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "hale-1",
+      "character": "Hale",
+      "room": "Living room",
+      "position": [17.0, 8.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "flee", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "burglar-1",
+      "threat": "Burglar",
+      "room": "Living room",
+      "position": [19.0, 9.0],
+      "state": { "health": 100, "fatigue": 0 }
+    }
+  ],
+  "assertions": [
+    { "check": "objectiveOutcome", "instance": "bram-1", "objective": "flee", "expect": "completed" },
+    { "check": "objectiveOutcome", "instance": "ottilie-1", "objective": "flee", "expect": "completed" },
+    { "check": "objectiveOutcome", "instance": "hale-1", "objective": "flee", "expect": "completed" }
+  ]
+}

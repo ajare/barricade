@@ -1,0 +1,120 @@
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "the-narrow-escape",
+  "notes": "SIM-046 encounter one. The mansion's ground floor, one intrusion. Marlow the footman and Hale the housekeeper are in the living room when the burglar comes in through the ballroom side — both are seen on the first turn, and the fear wiring (SIM-107) puts their pulses in their ears from there on. Marlow's orders are to duck into concealment the moment the room turns hostile and then make for the Garden through the conservatory; Hale's order is the Garden too — slower-footed, she follows the same route behind him. The pins: Marlow conceals (the hide kind, SIM-108) and Marlow reaches the Garden; Hale reaches the Garden. Whether the burglar's search finds Marlow behind the drapes, and whether his blows land on the run, is the trace's business — the escape's verdict is not. What the burglar is left doing when the garden gate closes behind both of them is for the trace to say.",
+  "seed": 7,
+  "run": { "turnLimit": 60 },
+  "blueprint": { "file": "../../resources/mansion-ground-floor.blueprint.json" },
+  "characters": [
+    {
+      "name": "Marlow",
+      "attributes": {
+        "bravery": 65,
+        "intelligence": 55,
+        "awareness": 70,
+        "strength": 50,
+        "agility": 75,
+        "stealth": 60,
+        "leadership": 40
+      },
+      "personality": {
+        "riskPreference": 20,
+        "sociability": 10,
+        "caution": -20,
+        "emotionalStability": 10
+      }
+    },
+    {
+      "name": "Hale",
+      "attributes": {
+        "bravery": 55,
+        "intelligence": 60,
+        "awareness": 55,
+        "strength": 45,
+        "agility": 45,
+        "stealth": 40,
+        "leadership": 55
+      },
+      "personality": {
+        "riskPreference": -10,
+        "sociability": 30,
+        "caution": 20,
+        "emotionalStability": 30
+      }
+    }
+  ],
+  "threats": [
+    {
+      "name": "Burglar",
+      "attributes": {
+        "bravery": 70,
+        "intelligence": 55,
+        "awareness": 65,
+        "strength": 70,
+        "agility": 60,
+        "stealth": 45,
+        "leadership": 0
+      },
+      "capabilities": {
+        "canAttack": true,
+        "canHide": false,
+        "canRetreat": false,
+        "canSearch": true,
+        "canGuard": false
+      },
+      "senses": {
+        "vision": true,
+        "visionRange": 8.0,
+        "hearing": false,
+        "hearingRange": 0.0
+      },
+      "priorityScales": {
+        "moveToLocation": 1.0,
+        "follow": 1.0,
+        "stay": 1.0,
+        "investigate": 1.0,
+        "attack": 1.25,
+        "retreat": 1.0,
+        "hide": 1.0,
+        "searchArea": 1.0
+      },
+      "attack": { "damage": 12, "accuracy": 0.5 }
+    }
+  ],
+  "instances": [
+    {
+      "name": "marlow-1",
+      "character": "Marlow",
+      "room": "Living room",
+      "position": [14.5, 6.5],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "hide", "type": "hide", "target": {} },
+        { "label": "garden-run", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "hale-1",
+      "character": "Hale",
+      "room": "Living room",
+      "position": [17.0, 6.5],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "garden-run", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "burglar-1",
+      "threat": "Burglar",
+      "room": "Living room",
+      "position": [18.5, 8.0],
+      "state": { "health": 100, "fatigue": 0 }
+    }
+  ],
+  "assertions": [
+    { "check": "objectiveOutcome", "instance": "marlow-1", "objective": "hide", "expect": "completed" },
+    { "check": "objectiveOutcome", "instance": "marlow-1", "objective": "garden-run", "expect": "completed" },
+    { "check": "objectiveOutcome", "instance": "hale-1", "objective": "garden-run", "expect": "completed" }
+  ]
+}
