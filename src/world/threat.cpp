@@ -12,6 +12,7 @@
 #include "barricade/world/character.hpp" // AgentState — included directly,
                                          // not via world_state.hpp's transitive
                                          // chain (include-what-you-use).
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/perception.hpp"
@@ -114,6 +115,12 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
     senses.ranges[ObservationKind::kHearing] = source.hearingRange;
   }
   world.entities().enttRegistry().emplace<Senses>(entity, senses);
+  // SIM-045: the ConcealmentState is attached here and never detached
+  // (the Senses/MovementState precedent): always attached, default NOT
+  // hidden — threats conceal on exactly the same binary rule as
+  // characters (concealment.hpp), and the search contest treats both
+  // kinds alike (the observables seam is kind-agnostic).
+  world.entities().enttRegistry().emplace<ConcealmentState>(entity);
   // SIM-014: the empty KnowledgeBase is attached here and never detached
   // (the Senses/MovementState precedent). SIM-041's threat content —
   // detected characters, last-known positions, heard disturbances —

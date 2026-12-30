@@ -131,10 +131,11 @@ class WorldState; ///< Free functions below take it by reference only.
 /// The character ticket's other four examples are deferred by input
 /// dependency (file-level doc, "The input gap") and are registered
 /// nowhere. SIM-042 appends the four **threat** rules below, SIM-044
-/// appends \c kAttackTarget and \c kRetreatTarget — the append pattern
-/// is the documented one (rule value, table row, dispatch line, premise
-/// case), and the completeness static_asserts fail the build at the add
-/// site if a step is missed.
+/// appends \c kAttackTarget and \c kRetreatTarget, SIM-045 appends
+/// \c kSearchHidden and \c kHideSelf — the append pattern is the
+/// documented one (rule value, table row, dispatch line, premise case),
+/// and the completeness static_asserts fail the build at the add site if
+/// a step is missed.
 enum class GenerationRuleId {
   kRemainWithGroup, ///< Remain with the agents one currently believes are
                     ///< present — naively, \c kFollow on a freshly believed
@@ -158,6 +159,13 @@ enum class GenerationRuleId {
   kRetreatTarget,   ///< Threat: withdraw from the entity just attacked —
                     ///< \c kRetreat on the pending-withdrawal record's
                     ///< target, gated \c canRetreat (SIM-044, Q1-A).
+  kSearchHidden,    ///< Threat: search a live character believed present
+                    ///< in the threat's OWN room but unobserved for the
+                    ///< gap — \c kSearchArea at the last-known position,
+                    ///< gated \c canSearch (SIM-045).
+  kHideSelf,        ///< Threat: lurk — \c kHide on itself when nothing
+                    ///< fresher wants the threat and it is not already
+                    ///< concealed, gated \c canHide (SIM-045).
   kCount,           ///< Sentinel: never a real rule; keeps the completeness
                     ///< static_asserts below compile-checked.
 };
@@ -170,7 +178,9 @@ inline constexpr GenerationRuleId kAllGenerationRules[] = {
     GenerationRuleId::kSearchLastKnown,
     GenerationRuleId::kGuardLocation,
     GenerationRuleId::kAttackTarget,
-    GenerationRuleId::kRetreatTarget};
+    GenerationRuleId::kRetreatTarget,
+    GenerationRuleId::kSearchHidden,
+    GenerationRuleId::kHideSelf};
 
 /// \brief The number of generation rules (\c kCount as \c std::size_t) —
 /// the bound of the generative checks below.
@@ -289,7 +299,34 @@ inline constexpr GenerationRule kGenerationRules[] = {
     {GenerationRuleId::kRetreatTarget,
      ObjectiveDefinition{ObjectiveType::kRetreat, 0.0f, 0.0f,
                          ObjectivePersistence::kTransient},
-     1.0f}};
+     1.0f},
+    // The two SIM-045 rows. Priorities continue the signal-freshness
+    // ordering (SIM-104's retune note above): a hidden-but-believed
+    // target sits ABOVE pursue's 0.7 — searching beats pursuing churn —
+    // and BELOW attack's 0.9 (the blind swing owns the fresh-belief
+    // case) and retreat's 1.0. Hide (0.35) sits above guard's 0.3 — the
+    // ambush posture: a canHide threat with nothing fresher wants LURKS
+    // instead of standing. Persistence follows the objective types'
+    // policy (SIM-045 D7): a committed search intent survives plan
+    // interruption (the kSearchLastKnown precedent); the hide beat is
+    // transient (the kRetreat precedent — a failed plan abandons it).
+    //
+    // The search's 0.8 is SIM-045's composition-verification value, not
+    // the proposal's 0.75 (D9's placeholder): the six-factor arithmetic
+    // does NOT carry a 0.05 priority gap — every factor contributes
+    // positively, so pursue's higher risk/effort row ({0.7, 0.4, 0.4}
+    // vs kSearchArea's {0.7, 0.3, 0.3}) out-scores search by 0.01 at
+    // 0.75 (0.45 vs 0.44 uncommitted), and 0.8 clears it (0.455 vs
+    // 0.45). Attack (0.9 → 0.57 total) and retreat (1.0 → 0.705) stay
+    // above (D9's ordering holds). SIM-063 owns the final tuning.
+    {GenerationRuleId::kSearchHidden,
+     ObjectiveDefinition{ObjectiveType::kSearchArea, 0.0f, 0.0f,
+                         ObjectivePersistence::kPersistent},
+     0.80f},
+    {GenerationRuleId::kHideSelf,
+     ObjectiveDefinition{ObjectiveType::kHide, 0.0f, 0.0f,
+                         ObjectivePersistence::kTransient},
+     0.35f}};
 
 static_assert(
     std::size(kGenerationRules) == kGenerationRuleCount,

@@ -15,8 +15,8 @@ design proposal is
 
 A **threat** is an entity (SIM-002 scope rule: characters, threats and
 world objects are entt entities). Its runtime state is inert data — the
-kind pair is two components (the spawn carries three more: the M1
-infrastructure set, tabulated below):
+kind pair is two components (the spawn carries more: the M1
+infrastructure set plus the per-ticket additions, tabulated below):
 
 - **`AgentState`** — the shared location state of every agent: the room it
   occupies (`RoomId`) and its world-space position (`Vec2`). For threats
@@ -33,7 +33,14 @@ infrastructure set, tabulated below):
   `kRetreat` objective commits; invalid = no withdrawal owed). The
   component's *presence* is
   the kind marker (`try_get<ThreatState>` answers "is a threat") — the
-  codebase's replacement for type hierarchies.
+  codebase's replacement for type hierarchies. The drawer's reservation
+  note ("future threat runtime state — SIM-045's concealment — lands
+  here") is **spent elsewhere**: SIM-045's symmetry ruling (Q2-A) made
+  concealment agent-family state, so it landed in its own shared
+  component (`ConcealmentState` —
+  [perception.md](perception.md)'s gate reads it kind-agnostically), not
+  in the drawer. `ThreatState` stays the threat-specific drawer (the
+  retreat record's shape).
 
 Identity is **not** a field: the entity token minted by `EntityRegistry` is
 the identity. There is deliberately **no threat class hierarchy** — the
@@ -57,7 +64,9 @@ Threat *types* are authored data, never entities, and they live in the
   - `capabilities` — `ThreatCapabilities`: five explicit `bool`s, all
     default-false, one per behaviour M4's tickets name — `canAttack`
     (SIM-044 — resolved there: the `kAttackTarget` generation rule is the
-    reader), `canHide` (SIM-045), `canRetreat` (SIM-044 — resolved there,
+    reader), `canHide` (SIM-045 — resolved there: the `kHideSelf` lurk
+    rule is the reader, the last dormant flag retired), `canRetreat`
+    (SIM-044 — resolved there,
     Q1-A: the `kRetreatTarget` generation rule is the reader; the trigger
     is the pending-withdrawal record the attack resolution sets;
     SIM-042 declined the retreat rule — no knowledge input exists yet — and
@@ -156,6 +165,7 @@ always-present-never-detached discipline of the character spawn:
 | `AgentState` | ✅ | standalone location (the `findAgent` reserved shape) |
 | `MovementState` | ✅ | idle (SIM-012 R1); **SIM-043 drives threat movement** (the merged movement walk reaches it through the agent-scoped `findMovement`/`startMovement`) |
 | `Senses` | ✅ | mapped from the authored `ThreatSenses` at spawn (SIM-040 D6 — fail-closed per sense; empty when nothing is authored; always attached, never detached) |
+| `ConcealmentState` | ✅ | **SIM-045** — binary hidden state, default NOT hidden (spawning is not hiding); attached at spawn, never detached (the `Senses`/`MovementState` precedent — threat.cpp:123); kind-agnostic like every component in the family (characters attach it too — character.cpp:91). Moved only by the documented write sites: the `kHide` completion sets it; the three reveal paths clear it (movement's crossing, a landed attack, a successful search) |
 | `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041's content is read-side — `recentHearings` surfaces the threat's heard disturbances from the log, with no new storage (SIM-041 D1/D2) |
 | `PhysicalCondition` | ✅ | **healthy at spawn (SIM-043 Q1-A)** — the condition gate's landing: `spawnThreat` attaches `PhysicalCondition::healthy()`, and the agent-scoped `applyConditionDelta`/`applyActionConditionEffects` (widened `CharacterId`→`AgentId`) now reach it, so a threat tires from moving (+fatigue per `kMove`/`kFollow`, strength-scaled) and the gate refuses gated kinds at fatigue ≥ 90. SIM-044 extends the exertion set with the strike (+3 fatigue per `kAttack`; a hurt body is gate-refused from attacking). No recovery until SIM-051. |
 
@@ -209,20 +219,22 @@ that:
 | `findPhysicalCondition` | the **healthy** condition (SIM-043 Q1-A — `spawnThreat` attaches it; the resolver guard widened `CharacterState`→`findAgent`) | the SIM-043 change |
 | psychology / relationship | `nullptr` — fail-closed | none |
 
-## Objective generation (SIM-042; extended by SIM-044)
+## Objective generation (SIM-042; extended by SIM-044 and SIM-045)
 
 SIM-042 makes threats the first agent kind beside characters to *generate*
 objectives. The generation module (`threat_objectives.cpp`) reads this
 module's authored data — the capability gates (`canSearch`, `canGuard`,
-and since SIM-044 `canAttack`/`canRetreat`) and the
+since SIM-044 `canAttack`/`canRetreat`, since SIM-045 `canHide`) and the
 `ThreatObjectivePreferences` priority scales — through
 `findThreatDefinition`, plus the threat's own `AgentState`,
-`KnowledgeBase` and (since SIM-044) its own `ThreatState` (the
-pending-withdrawal record); it produces `kFollow` (pursue), `kInvestigate`
-(investigate a heard disturbance, or search a last-known position), `kStay`
-(guard), `kAttack` (strike) and `kRetreat` (withdraw) candidates that
-commit through the shared objective manager (owner domain
-`AgentId`). The full rule table, the pursue-vs-search room discriminator,
+`KnowledgeBase`, (since SIM-044) its own `ThreatState` (the
+pending-withdrawal record) and (since SIM-045) its own
+`ConcealmentState` (the lurk rule's own-state gate); it produces `kFollow`
+(pursue), `kInvestigate` (investigate a heard disturbance, or search a
+last-known position), `kStay` (guard), `kAttack` (strike), `kRetreat`
+(withdraw), `kSearchArea` (search a hidden character believed here) and
+`kHide` (lurk) candidates that commit through the shared objective manager
+(owner domain `AgentId`). The full rule table, the pursue-vs-search room discriminator,
 the retreat trigger and the preference arithmetic live in
 [objectives.md](objectives.md); this module
 ships the **data** they read and the **resolver** that reaches it. (SIM-042
@@ -247,7 +259,7 @@ What ships, in terms of this module's data:
   one `std::vector<AgentId>`, `std::sort`ed into global ascending token order
   — door crossings serialise across kinds, and the determinism argument is
   unchanged (the token order is the total order).
-- **The four behaviours, zero new machinery.** Each is a data-driven
+- **The behaviours, zero new machinery.** Each is a data-driven
   composition of the existing rules and actions:
   - *pursuit* — `kPursueTarget` → `kFollow` on a character believed in the
     threat's room. The planner's `kFollow` goal is the believed room, so a
@@ -263,10 +275,14 @@ What ships, in terms of this module's data:
     point (the hearing rule), same `kMove` composition.
   - *guard* — `kGuardLocation` (gated `canGuard`) → `kStay` → an empty plan
     (the two-turn commit-then-complete cycle).
-  - **Hide defers to SIM-045** (`canHide` stays unread); **retreat landed
-    with SIM-044** (Q1-A — `canRetreat` resolved there; the no-stub
-    doctrine's wait is over: the trigger is the attack resolution's
-    pending-withdrawal record, which only exists once attacks exist).
+  - **Retreat landed with SIM-044** (Q1-A — `canRetreat` resolved there;
+    the no-stub doctrine's wait is over: the trigger is the attack
+    resolution's pending-withdrawal record, which only exists once attacks
+    exist).
+  - **Hide landed with SIM-045** — the deferral this list once carried
+    ("`canHide` stays unread") is spent: the `kHideSelf` lurk rule is its
+    consumer (below), and the concealment state landed in its own shared
+    component, not the `ThreatState` drawer (Q2-A's symmetry — above).
 - **The condition gate (Q1-A).** Because `spawnThreat` attaches a healthy
   `PhysicalCondition` and the effect path is agent-scoped, a threat tires
   from moving (+3 fatigue per `kMove`/`kFollow`, strength-scaled) and the
@@ -363,6 +379,94 @@ The proposal is
 (decisions D1–D10, the owner rulings Q1-A/Q2-A, the change map, the test
 plan, the follow-up index).
 
+## Hiding and detection (SIM-045)
+
+SIM-045 is the ticket that makes the simulation **uncertain**: threats and
+characters contest concealment and searching. Like SIM-043/044 it ships
+**no new canonical system** (the order stays ten) — the contest rides the
+shipped chain: perception's vision gate skips the concealed
+([perception.md](perception.md)), generation produces the search and lurk
+beats, and the executor's `kSearch` completion runs the seeded detection
+contest ([action-execution.md](action-execution.md)). What ships, in terms
+of this module's data:
+
+- **The lurk rule** — `kHideSelf` (threat_objectives.cpp:437): `kHide`
+  when nothing fresher wants the threat. Trigger: `canHide` (the reserved
+  capability's consumer, SIM-039 — "The threat may conceal itself
+  (SIM-045)") + **no fresh character belief** (the guard rule's negative
+  trigger mirrored — pursue/investigate/search/attack own every fresher
+  case) + the threat's **own** concealment not hidden (`findConcealment`
+  — already-hidden threats produce nothing; no churn). Priority **0.35**
+  (above guard's 0.3 — the ambush posture: a canHide threat with nothing
+  fresher lurks instead of standing); the objective is `kHide` with
+  `HideTarget{}`, **transient** (the `kRetreat` precedent — a failed plan
+  abandons the beat). This is Q2-A's enabled consumer — SIM-063's ambush
+  archetype.
+- **The search-hidden rule** — `kSearchHidden` (threat_objectives.cpp:373):
+  `kSearchArea` at the believed position when the character is believed
+  **here** but has gone **unseen**. Trigger: `canSearch` + a fresh `kRoom`
+  belief about a live character + the believed room == the threat's own
+  room + the target's `lastObserved` (knowledge.hpp) **older than
+  `kSearchSightGap`** (`SimDuration{2}` — threat_objectives.hpp:132; the
+  isolated placeholder SIM-063 tunes). The unobserved-gap gate is
+  **load-bearing**: it is what keeps pursue/attack owning the visible case
+  — the rule fires only when the character has been present-but-unseen
+  long enough to be worth combing the room for. Priority **0.8** (above
+  pursue's 0.7 — searching beats pursuing churn; below attack's 0.9 — the
+  blind swing owns the fresh-belief case); the objective is `kSearchArea`
+  with `SearchAreaTarget{lastKnownPosition}`, **persistent** (the
+  `kSearchLastKnown` precedent — a committed search intent survives plan
+  interruption). **Belief-only** (the knowledge consumer contract —
+  [knowledge.md](knowledge.md): the rule reads the threat's own
+  `KnowledgeBase`; `findAgent` never as a target's location).
+- **The search-vs-hidden contest** — the `kSearch` completion's
+  resolution block (`resolveSearch` — the `resolveAttack` template, the
+  executor's second kind-aware site): the contenders are the **concealed
+  agents in the searcher's room** (authoritative re-reads — resolution-time
+  truth, not AI detection), **one per resolution** (the lowest token — a
+  success reveals it, so later searches contest the next); the contest
+  chance is the searcher's awareness × the contender's stealth × the
+  contender's agility (centred multipliers on `kSearchBaseChance` 0.5,
+  weight 0.3 each — all flagged placeholders, SIM-063 tunes); **one seeded
+  draw** on `kSearchStreamKey` (the codebase's second production RNG
+  consumer — drawn **only when a concealed contender exists**); success
+  reveals the contender and publishes an `ObservationMade` with
+  **graded confidence** (= the clamped contest probability — the field's
+  first grader; the field was flat 1.0 since SIM-013); every outcome
+  publishes `SearchResolved` with a closed reason key
+  (`kFound`/`kNoConcealed`/`kMissed` — the explainability AC made
+  literal). **No `ThreatDetected` rides out** (recognition stays
+  perception's — SIM-040 D8); the fear-wiring seam ("someone is looking
+  for me") is recorded for SIM-046, not shipped. The full contract lives
+  in [action-execution.md](action-execution.md).
+- **The retreat/hide seam (SIM-044 left it open) — what shipped.** A
+  landed attack **reveals the victim** (the hit's concealment clears at
+  the damage write — action_executor.cpp:379-391); a miss leaves
+  concealment intact. The reveal is **victim-only**: attacking *while*
+  hidden does **not** reveal the attacker — the **stealthy strike**
+  (documented asymmetry: an attack is a noise/visibility event and the
+  noise half has no model — SIM-048's orbit; inventing attacker-reveal
+  now would ship a speculative noise consequence the ticket refuses).
+  Concealment is **symmetric** (Q2-A): one `ConcealmentState`, kind-agnostic
+  — threats hide through the same component and the same vision gate as
+  characters; a search contest can run threat-on-character by generation,
+  and the gate itself makes no kind check.
+- **The composition arithmetic** — search's 0.8 is the
+  composition-verification value (the proposal's 0.75 placeholder lost the
+  uncommitted frame by 0.01 — the six-factor arithmetic does not carry a
+  0.05 priority gap: pursue's higher risk/effort row out-scores search's
+  lower row; 0.8 clears it — 0.455 vs 0.450). The honest margin finding:
+  in the **committed** frame search cannot *switch* from a held pursuit
+  primary at any priority; the pipeline composes via **promote-after-churn**
+  (pursuit's 1 s `kFollow` completes → search promotes → the contest
+  resolves within ~2 turns). SIM-063 owns the final tuning. Full story:
+  [objectives.md](objectives.md), *Threat generation*.
+
+The proposal is
+[sim-045-hiding-and-detection.md](../proposals/sim-045-hiding-and-detection.md)
+(decisions D1–D12, the owner rulings Q1–Q5, the change map, the follow-up
+index).
+
 ## Determinism
 
 The catalog is shared and ordered: one id space, ascending issuance, ordered
@@ -389,8 +493,11 @@ validate-first battery are order-independent reads.
   module ships the data the shipped readers consume: `canAttack`/
   `canRetreat` read by the generation rules, `ThreatProperties.attack`
   read by the executor's resolution, `ThreatState.retreatFrom` set and
-  consumed across the resolution/commit). Hiding (SIM-045) is the next
-  reserved behaviour; this module ships the data it reads, nothing more.
+  consumed across the resolution/commit); hiding and detection landed
+  with SIM-045 the same way (above — no new threat-side system; this
+  module ships `canHide`'s consumer — the `kHideSelf` lurk rule — and
+  the spawn attach of the shared `ConcealmentState`; the contest itself
+  is perception's gate and the executor's resolution block).
 - **No scenario/blueprint authoring yet.** SIM-038's D3 ("No threats slot")
   reserved nothing for threats in the scenario format — they enter as new
   executable constructs, and the fail-closed loader covers the interim.
@@ -412,6 +519,7 @@ validate-first battery are order-independent reads.
 - Proposal (SIM-042 — threat objectives): [sim-042-threat-objectives.md](../proposals/sim-042-threat-objectives.md).
 - Proposal (SIM-043 — threat planning & movement): [sim-043-threat-planning-and-movement.md](../proposals/sim-043-threat-planning-and-movement.md).
 - Proposal (SIM-044 — attacks): [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md).
+- Proposal (SIM-045 — hiding & detection): [sim-045-hiding-and-detection.md](../proposals/sim-045-hiding-and-detection.md).
 - Shared infrastructure: [characters.md](characters.md),
   [attributes.md](attributes.md), [entity-system.md](entity-system.md),
   [movement.md](movement.md), [perception.md](perception.md),
@@ -420,6 +528,8 @@ validate-first battery are order-independent reads.
 - Code: `include/barricade/world/threat.hpp` (the contracts),
   `src/world/threat.cpp`, `src/world/character.cpp` (the resolver arms),
   `include/barricade/world/threat_objectives.hpp`,
-  `src/world/threat_objectives.cpp`, `tests/test_threats.cpp`,
+  `src/world/threat_objectives.cpp`,
+  `include/barricade/world/concealment.hpp` + `src/world/concealment.cpp`
+  (the SIM-045 component), `tests/test_threats.cpp`,
   `tests/test_threat_objectives.cpp`, `tests/test_threat_planning.cpp`,
   `tests/test_threat_attacks.cpp`.

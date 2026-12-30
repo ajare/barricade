@@ -153,6 +153,8 @@ condition**, and **resolution points**:
 | `kFollow` | agent already in the target's **known** room (the belief at grounding) | route to the known room → `startMovement` (D12: minimal tracking) | movement ends in arrival (stamp) | `+kMoving` at start | interruptible |
 | `kStop` | agent not moving (`−kMoving` already true) | `cancelMovement` — start and complete within one update (duration 0) | immediate | `−kMoving` at cancellation | interruptible |
 | `kAttack` | **never** — the goal is achieved by *resolution* (the completion's damage), not by a state predicate already holding; a repeated swing is a fresh attack, not a skip (SIM-044) | record + `ActionStarted`; wait out duration (not delegated — no route) | elapsed ≥ duration → the resolution block (below) | health moves **at completion** (the target's `kHealth` delta); the attacker's `+3` fatigue via the effect table; `ThreatState.retreatFrom` set | interruptible |
+| `kHide` | the agent's `ConcealmentState` **already says hidden** — the already-hidden skip: the step's goal is true, `startNext` advances with **no action events** (nothing ran) (SIM-045) | record + `ActionStarted`; wait out duration (not delegated) | elapsed ≥ duration → the state write: `ConcealmentState.hidden = true` | concealment moves **at completion** (no domain event — the state's writes publish nothing, the `Senses`-family precedent); the actor's `+1` fatigue via the effect table. A missing component reads NOT hidden (the action runs; the write degrades fail-safe) | interruptible |
+| `kSearch` | **never** — the goal is achieved by *resolution* (the seeded contest), not by a state predicate already holding; a repeated search is a fresh contest, not a skip (the `kAttack` precedent) (SIM-045) | record + `ActionStarted`; wait out duration (not delegated) | elapsed ≥ duration → the resolution block (`resolveSearch` — below) | the contender's concealment clears **at completion** on a success (cover blown) + the graded-confidence `ObservationMade` rides beside the resolution; the searcher's `+2` fatigue via the effect table | interruptible |
 
 Notes that ride with the table:
 
@@ -247,6 +249,112 @@ refusal: `kTargetUnavailable` ("the world moved under the swing") vs
 the `kDoorTransitionRejected` precedent for a kind's completion-rejection
 (SIM-044 D8).
 
+### The search resolution (SIM-045)
+
+`kSearch` is the resolution block's second instantiation — `resolveSearch`
+(action_executor.cpp:473), the `resolveAttack` template's sibling. Like
+its sibling it applies **resolution-time truth, not AI detection**: the
+contest reads authoritative state (the searcher's room, the contenders'
+rooms and concealment — `findAgent`/`findConcealment` re-checks) and the
+AI-side belief lives in the generation trigger (`kSearchHidden` —
+[objectives.md](objectives.md), *Threat generation*). Two differences
+from the attack shape, both deliberate: the contest is **kind-neutral**
+(no threat content is read — any agent may search; the contender is picked
+at execution, not frozen in the plan), and there is **no executor-precise
+failure shape** — an unresolvable searcher and a room with no concealed
+contender both resolve `kNoConcealed`; the record always completes.
+
+At completion (`elapsed ≥ duration`), the block runs in a **fixed order**
+(sim-045 proposal D5), the arithmetic at action_executor.cpp:523-558:
+
+1. **The searcher's room**: `findAgent` on the searcher (own state — the
+   agent-scoped resolver). Unresolvable (the world moved under the step):
+   nothing can share "the searcher's room" → `kNoConcealed`.
+2. **Contender selection**: the observables seam (`findObservables` —
+   ascending token order by construction), filtered to the entities that
+   are not the searcher, share the searcher's room (the authoritative
+   re-check), and are **concealed** (`findConcealment` → hidden; a missing
+   component answers NOT hidden — the gate's posture). **ONE contender per
+   resolution — the first (lowest token)**: a success reveals it, dropping
+   it out of the concealed set, so later searches contest the next
+   concealed agent in token order; a miss leaves the contender hidden (the
+   contest may repeat against the same agent).
+3. **No concealed contender** → the `kNoConcealed` outcome:
+   `SearchResolved{searcher, invalid, false, kNoConcealed}` and **NO
+   draw** — a stream's draws depend on the draw count (SIM-006), so
+   drawing for an empty room would shift every later draw of the stream;
+   the contest draws only when there is someone to contest (determinism
+   holds — the draw script is a function of the world, not of the walk's
+   length).
+4. **The contest chance** — the detection family's centred-multiplier
+   shape (`effectiveRangeFrom`'s pattern), three terms, fixed arithmetic
+   order:
+
+   ```verbatim
+   chance = kSearchBaseChance                        // 0.5 — neutral/neutral/neutral is × 1.0f on every term
+            × (1 + (awareness − 0.5) × 2 × 0.3)     // the SEARCHER's awareness (kSearchAwarenessWeight)
+            × (1 − (stealth  − 0.5) × 2 × 0.3)      // the CONTENDER's stealth   (kSearchStealthWeight)
+            × (1 − (agility  − 0.5) × 2 × 0.3)      // the CONTENDER's agility   (kSearchAgilityWeight)
+   ```
+
+   Every fraction resolves through `attributeFractionsOf` (own definitions
+   — the cross-kind resolver) and `attributeFractionNormalised`
+   (non-finite → neutral 0.5 — the fail-closed normaliser; an unresolvable
+   definition is average, never extreme). The product is then **clamped
+   [0, 1]** (action_executor.cpp:549-558) before it is consumed: the
+   clamped value is what the seeded roll consumes AND what the
+   observation's confidence records — an out-of-range probability must not
+   ride out as a confidence (the weights are placeholders: extreme
+   attribute extremes could push the raw product past a bound until SIM-063
+   tunes). All four constants live in the
+   executor's `.cpp` (action_executor.cpp:93-117) — isolated
+   placeholders, flagged for **SIM-063's** archetypes (the
+   `kAttackStreamKey` posture). The searcher's awareness raises the
+   chance; the contender's stealth and agility lower it (Q4-A: agility
+   joins the contest as the defender's term — NOT the range arithmetic,
+   `effectiveRangeFrom` keeps its two-input shape, and NOT a dodge roll;
+   [attribute-modifiers.md](attribute-modifiers.md)).
+5. **The seeded draw** — **one** roll:
+   `world.random().stream(kSearchStreamKey).chance(chance)`
+   (action_executor.cpp:564) — the codebase's **second production RNG
+   consumer** (the `kAttackStreamKey` precedent; SIM-006's
+   stream-independence property — the search's draws never affect the
+   attack's stream or any other). The draw is made **only when a
+   concealed contender exists** (step 3's no-draw rule).
+6. **Success** — reveal the contender (`ConcealmentState.hidden = false`
+   — action_executor.cpp:567-578: the contest is concealment's third
+   reveal path), **then** publish the discovery observation: an
+   `ObservationMade` for the found target, reason `kSameRoom`,
+   **confidence = the clamped contest chance** — `Observation.confidence`'s
+   **first grader** (the field was flat `1.0f` since SIM-013; the vision
+   path keeps stamping `kDefaultObservationConfidence`). The observation
+   carries the contender's **actual current position** (`findAgent` —
+   resolution-time truth) and rides the **one channel**: the same
+   `ObservationMade` →
+   `installKnowledge` path installs it into the searcher's belief
+   ([knowledge.md](knowledge.md) — the subscriber is unchanged; the
+   channel is the channel). Then `SearchResolved{searcher, target, true,
+   kFound}` — the resolution's writes precede `ActionCompleted` (the
+   `AttackResolved` precedent). **No `ThreatDetected` rides out**:
+   recognition stays perception's (SIM-040 D8 — the recognition event is
+   perception's; a search discovery is the executor's record); the
+   fear-wiring seam ("someone is looking for me") is recorded for SIM-046,
+   not shipped.
+7. **Miss** — concealment intact (the contest was lost; the contender
+   stays hidden) and `SearchResolved{searcher, target, false, kMissed}` —
+   the miss **explains itself**: every outcome is a published record with
+   a closed reason key (`SearchOutcomeReason` — `kFound`/`kNoConcealed`/
+   `kMissed`; the closed-key channel rule — the reason rides the event and
+   is stored nowhere else).
+
+The kind-aware block sits in the completion handler beside `kAttack`'s
+(action_executor.cpp:884-905); the caller always completes the record
+afterwards (the resolution's writes precede `ActionCompleted`). The
+interruption posture: `kSearch` is interruptible like `kAttack` — an
+interrupted contest is a fresh contest next turn (no partial state);
+`kHide`'s interrupted concealment is *nothing* (no state was written —
+the completion's write is the only one).
+
 ## Movement-outcome detection (D8)
 
 Delegated kinds (`kMove`, `kFollow`) hand their duration to the movement
@@ -288,7 +396,7 @@ Every row is a test (test_action_execution.cpp):
 
 | Circumstance | Action ending | Plan effect |
 |---|---|---|
-| Plan interrupted; action **interruptible** (wait, move, follow, stop, attack — SIM-044) | stops at the next update → `ActionInterrupted{kPlanInterrupted}`; record cleared; delegated movement **not cancelled** (runs to its natural end — its arrival stamp finds no record and is ignored) | stays `kInterrupted`, index preserved |
+| Plan interrupted; action **interruptible** (wait, move, follow, stop, attack — SIM-044; hide, search — SIM-045) | stops at the next update → `ActionInterrupted{kPlanInterrupted}`; record cleared; delegated movement **not cancelled** (runs to its natural end — its arrival stamp finds no record and is ignored) | stays `kInterrupted`, index preserved |
 | Plan interrupted; action **uninterruptible** (door op) | **runs to completion** → `ActionCompleted`; record cleared; index **not** advanced (`advanceStep` guards to `kEngaged`) | unchanged until resume — the reconciliation below handles it |
 | Caller calls `interruptAction(world, character)` | honours `ActionInterruptionPolicy`: `kUninterruptible` → `kWrongPolicy`, nothing happens; else → `ActionInterrupted{kExplicit}`, record cleared; delegated movement not cancelled | caller's composition (SIM-028) — the executor makes no plan call |
 | Delegated movement ends: stamp `kNoRoute` / `kPathInvalid` | `ActionFailed{kMovementInterrupted}` + `failPlan(kExecutionFailed)` — the character gave up; the sequence is broken | the differential runs (SIM-026 D9): transient ends via `kPlanFailed`, persistent survives |
@@ -395,6 +503,18 @@ resolution's writes and before `ActionCompleted`; misses publish too. The
 catalog entry belongs to [event-system.md](event-system.md); the executor
 is its publisher. The four lifecycle events above are unchanged.
 
+SIM-045 amendment: the executor publishes a **sixth** event — same shape.
+`SearchResolved` (the search's own domain record: searcher, contested
+target — invalid when `kNoConcealed`, found, and the closed
+`SearchOutcomeReason` key) publishes from the search resolution block on
+**every** outcome (found / missed / no concealed contender), after the
+resolution's writes and before `ActionCompleted`. A successful search
+publishes **two** domain records in order: the graded-confidence
+`ObservationMade` (the discovery — the one observation channel) then
+`SearchResolved{found}`. The catalog entry belongs to
+[event-system.md](event-system.md); the executor is its publisher. The
+four lifecycle events above are unchanged.
+
 ## The validation surface (D6)
 
 The executor must not re-derive the `kAtDoor` wall-in-ring rule, the door
@@ -414,8 +534,15 @@ consumer; this ticket spends it via a new shared surface,
   via the acting agent's `KnowledgeBase`, and — SIM-044 — `kSameRoomAs`
   via `findAgent` on both sides, the rooms equal; `kAttacked` answers
   **false, fail-closed**: no strike store exists, predicates are vocabulary
-  not truth). It differs from the planner's
-  internal `holdsSim` in exactly one way: live state instead of `SimState`.
+  not truth). SIM-045 extends it with the concealment pair's authoritative
+  arms: `kHidden` reads the evaluating agent's **real** `ConcealmentState`
+  (`findConcealment` — an honest authoritative answer; concealment is
+  state, and state answers state; a missing component reads NOT hidden),
+  and `kSearched` answers **false, fail-closed** (the `AttackedPredicate`
+  precedent verbatim — no search store exists; the authoritative trace of
+  a search is the event stream, `SearchResolved`). It differs from the
+  planner's internal `holdsSim` in exactly one way: live state instead of
+  `SimState`.
 - `isDoorOfRoom` — the structural door-in-room rule (the `atDoor`
   wall-in-ring check), shared by both lenses.
 
@@ -427,7 +554,11 @@ walk); SIM-044 amendment — the `kAttack` resolution adds the codebase's
 first production RNG draw (the seeded hit check from the executor's own
 stream, `kAttackStreamKey`; the SIM-006 stream-independence property), so
 determinism now rides the master seed as well as the operation journal;
-no clock reads beyond the
+SIM-045 amendment — the `kSearch` resolution adds the **second**
+production draw (the seeded contest roll from `kSearchStreamKey`, drawn
+**only when a concealed contender exists** — the no-draw rule keeps the
+draw script a function of the world, not of the walk's length); no clock
+reads beyond the
 world's simulation time; handler stamps are order-independent; the one-turn
 lag is uniform. The same setup plus the same operation journal (and the
 same master seed) yields identical
@@ -455,8 +586,12 @@ twin-world pin).
   (`kMove`, `kFollow`) execute through this same executor. **SIM-044 landed
   the attack**: `kAttack` executes through this same executor, with the
   resolution block as the ticket's one kind-aware addition (its only reader
-  of threat content). What is still absent is threat-*specific* action
-  vocabulary beyond the strike — hiding (SIM-045).
+  of threat content). **SIM-045 spent the deferral**: the vocabulary now
+  extends beyond the strike — `kHide` (the completion's state write) and
+  `kSearch` (the second kind-aware resolution block, `resolveSearch` —
+  the contest; kind-neutral, no threat content read). What threat-specific
+  *content* the executor reads is still exactly one thing: the attack
+  config (SIM-044).
 - **Order wiring** landed with SIM-028 (no longer absent):
   `interpretOrder` commits intentions (objectives), never routes — the
   route belongs to the move action, and the decision loop executes what

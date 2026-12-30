@@ -172,7 +172,11 @@ search — is SIM-043. Threats remain non-acting until then.
 
 **Uncertainty = staleness + absence** (SIM-041 D6, owner ruling): a
 belief is uncertain exactly when it is old or absent. Confidence stays
-`1.0f`, and there are no per-definition memory windows — memory depth
+`1.0f` for every perception-path fact (SIM-045 amended: search-discovery
+observations ride the same channel with a graded confidence — the field's
+first grader, stored and queried like any other; the *uncertainty rule*
+itself is untouched — it is staleness and absence, not the confidence
+field). There are no per-definition memory windows — memory depth
 and retention are uniform until a ticket rules otherwise.
 
 ## Determinism
@@ -193,9 +197,12 @@ M1 knowledge is deliberately small:
   SIM-047's territory, communication).
 - Two fact kinds (`kPosition`, `kRoom`), both on the default window;
   per-entity staleness overrides are not proposed.
-- Constant confidence (`1.0f`) — SIM-036 gave perception its attribute
-  half (the detection range); confidence stays flat until a ticket gives
-  the field graded semantics.
+- Confidence is **no longer constant, but only for one producer**: SIM-045
+  gave the field its first grader — a search-discovery observation carries
+  the clamped contest probability (the executor publishes it; this layer
+  installs it unchanged). The vision and hearing paths keep stamping 1.0;
+  attribute-driven grading of *those* paths stays SIM-030+'s reserved
+  territory.
 - No attribute-modulated staleness — the deferral above (SIM-036 D10);
   awareness → per-agent windows is a future ruling, not a silent gap.
 - `knownRooms` cumulative and never aged; the observation log unbounded.
@@ -219,6 +226,13 @@ M1 knowledge is deliberately small:
   information. `findAgent` appears only for the generating threat's **own**
   state (its room) and as a liveness/kind gate — never as a target's
   location (SIM-042 D3.3). SIM-043's action systems inherit the contract.
+  **SIM-045 extends it by usage, not by change**: the `kSearchHidden`
+  rule's unobserved-gap gate reads the belief entry's `lastObserved`
+  through the shipped queries (an entry whose most recent observation is
+  older than `kSearchSightGap` is the hidden case) — belief-only, the same
+  contract; the search discovery that ends the gap rides back in through
+  the one observation channel (`ObservationMade` → `installKnowledge`
+  unchanged, now with a graded confidence — above).
 - The update ordering beside perception, movement and decisions — and the
   snapshot-fairness guarantees around it — is SIM-016's, not this ticket's
   (resolved: [turn-resolution.md](turn-resolution.md)).
@@ -227,7 +241,8 @@ M1 knowledge is deliberately small:
 
 - Proposal and decisions: `docs/proposals/sim-014-character-knowledge.md`,
   `docs/proposals/sim-036-attribute-modifiers.md` (the deferred staleness
-  seam, D10)
+  seam, D10), `docs/proposals/sim-045-hiding-and-detection.md` (the
+  graded-confidence observation — the field's first grader)
 - Tests: `tests/test_knowledge.cpp`
 - Related: `docs/systems/perception.md` (the observation channel this
   subscribes to), `docs/systems/characters.md` (the authoritative location

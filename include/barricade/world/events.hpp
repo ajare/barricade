@@ -445,6 +445,50 @@ struct AttackResolved {
   ConditionValue damage; ///< The resolved damage magnitude (≥ 0, pre-clamp).
 };
 
+/// \brief Why a search resolved the way it did (SIM-045).
+///
+/// The closed key on \c SearchResolved — the reason rides the event and
+/// is stored nowhere else (the \c AttackResolved / closed-key channel
+/// rule). Appended to only.
+enum class SearchOutcomeReason {
+  kFound,      ///< The seeded contest succeeded: a concealed contender
+               ///< shared the searcher's room and is now revealed (cover
+               ///< blown — \c ConcealmentState.hidden cleared). The
+               ///< \c ObservationMade of the find rode out beside the
+               ///< resolution (the one observation channel).
+  kNoConcealed, ///< No concealed contender existed in the searcher's room
+               ///< at resolution time (including an unresolvable
+               ///< searcher): **no draw was made** — a stream's draws
+               ///< depend on the draw count (SIM-006), so the contest
+               ///< draws only when there is someone to contest — and
+               ///< \c target carries the invalid AgentId marker.
+  kMissed,     ///< A concealed contender existed but the seeded contest
+               ///< missed: the contender stays hidden; \c target is the
+               ///< contested agent.
+};
+
+/// \brief A search resolved (SIM-045) — the search's own record.
+///
+/// The \c AttackResolved template: published by the executor's resolution
+/// block at a \c kSearch completion, after the resolution's writes (the
+/// reveal on a found contender) and before \c ActionCompleted (the door
+/// precedent: the world change precedes the lifecycle event). **Every
+/// outcome publishes** — a miss and an empty room publish too (the search
+/// resolved; \c outcome says how). \c found mirrors \c (outcome ==
+/// kFound) for the readers that want the bool alone. \c target is the
+/// contested agent — the **invalid AgentId marker** (the default-
+/// constructed \c AgentId, \c invalidId&lt;AgentId&gt;()) when \c outcome
+/// is \c kNoConcealed (no contender was contested). The payload is
+/// \c AgentId-domain (the executor's domain — the upcast doctrine; the
+/// concrete kinds are recoverable through \c findCharacter/\c findThreat,
+/// the upcast doctrine's recovery path).
+struct SearchResolved {
+  AgentId searcher; ///< Who looked (any agent kind).
+  AgentId target;   ///< The contested agent (invalid when kNoConcealed).
+  bool found;       ///< The seeded contest's result (outcome == kFound).
+  SearchOutcomeReason outcome; ///< How the search resolved.
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -487,6 +531,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<RelationshipChanged> =
     true;
 template <> inline constexpr bool kIsAnyEventAlternative<AttackResolved> =
     true;
+template <> inline constexpr bool kIsAnyEventAlternative<SearchResolved> =
+    true;
 
 /// \brief The closed union of all event types.
 ///
@@ -505,6 +551,7 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               PlanInterrupted, PlanResumed, PlanCompleted,
                               PlanFailed, PlanReplanned,
                               PhysicalConditionChanged, PsychologyChanged,
-                              RelationshipChanged, AttackResolved>;
+                              RelationshipChanged, AttackResolved,
+                              SearchResolved>;
 
 } // namespace barricade

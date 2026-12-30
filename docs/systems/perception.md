@@ -52,8 +52,21 @@ The `kSameRoom` chain, cheapest-first:
 | Existence | observer and target resolve through `findAgent`; null anywhere → no detection, never throws |
 | Not self | rule-level exclusion |
 | Same room | one `RoomId` compare — detection never crosses rooms |
+| Concealment | SIM-045 gate: a target whose `ConcealmentState.hidden` is true is **skipped** — concealed is not seen by vision, full stop (no range arithmetic, no line-of-sight query runs for it). Placed **after** the same-room compare (perception.cpp:189-192) and **before** the range gate (:206+ — the gate itself at :201-204): a concealed target at zero range is still unseen. A missing component answers **not hidden** (`findConcealment` is the fail-safe accessor — the shipped behaviour is bit-identical for any hand-built agent; both spawn paths attach the component) |
 | Range | Euclidean distance ≤ `effectiveRangeFrom(visionBase, observerAwareness, targetStealth)` (inclusive; `visionBase` is the observer's `Senses::rangeFor(kSameRoom)` — the authored range, defaulting to `kPerceptionRange`; SIM-036/SIM-040) |
 | Line of sight | the observer→target segment against every wall of the room's boundary (`hasLineOfSight`, via `segmentsIntersect`); any intersection blocks |
+
+The concealment gate (SIM-045) lives **in the rule, not in the
+observables seam** — `findObservables` is untouched, the gate is
+per-target inside `detectSameRoom`. It is deterministic: the gate reads
+state, never rolls (the search contest's seeded roll lives in the action
+executor's resolution block —
+[action-execution.md](action-execution.md)). **Hearing is untouched**:
+`detectHearing` (perception.cpp:242) keeps the pure authored radius —
+concealment is **not** hearing-protection, and a concealed agent in
+hearing range is still heard. The noise half of stealth has no model
+(SIM-048's orbit — no noise model exists to gate); lighting (SIM-054)
+and object interaction (SIM-055) will feed the same gate without rework.
 
 The `kHearing` chain (SIM-040) is the same minus the sightline, with the
 radius as the pure authored value:
@@ -141,6 +154,14 @@ perception — then discarded. An agent that is not listening at resolution
 time loses the observation forever — the bus is a notification channel, not
 a store.
 
+The channel stays **one** channel: SIM-045's search discovery rides it
+unchanged — the action executor publishes an `ObservationMade` for the
+found contender (reason `kSameRoom`, **confidence = the clamped contest
+probability** — the field's first grader;
+[action-execution.md](action-execution.md)), and the same belief handler
+installs it. Detection rules remain the vision path's only publisher; the
+executor's record is a discovery, not a detection.
+
 `ThreatDetected` (SIM-040) has its emitter: beside each published
 `ObservationMade`, when the observer resolves through `ThreatState` and
 the target through `CharacterState`, the system also publishes
@@ -176,12 +197,23 @@ Perception is deliberately small — M1's list, updated by SIM-040:
 - No attribute modulation of hearing — no audibility policy exists yet
   (SIM-040 D5).
 - No target selection or pursuit — SIM-015+ (SIM-041/042/043 for threats).
-- Constant confidence (`1.0f`) — SIM-036 gave perception its attribute
-  half (the detection range) but confidence stays flat until a ticket
-  gives the field graded semantics.
+- Confidence is **no longer constant, but the vision path is still
+  flat**: `Observation.confidence` has its first grader — SIM-045's
+  search contest (a successful discovery stamps the clamped contest
+  probability; the executor publishes the record, not this system). The
+  vision and hearing rules here keep stamping `1.0f`
+  (`kDefaultObservationConfidence` — perception.hpp:220): their gates
+  are deterministic, and attribute-driven grading of *those* paths
+  stays SIM-030+'s reserved territory.
+- Hearing stays **un-gated by concealment** (SIM-045): `detectHearing`
+  is untouched — the noise half of stealth is a recorded change-map
+  entry, not shipped behaviour. Hiding is not hearing-protection; a
+  concealed agent in hearing range is still heard.
 - No noise model — M1 detection is visual and same-room only; stealth's
   noise half waits for the ticket that introduces sound (SIM-036's
-  change-map entry).
+  change-map entry, still recorded-not-built under SIM-048). Lighting
+  (SIM-054) and object interaction (SIM-055) will feed the same
+  concealment gate without rework.
 
 The update ordering of perception beside movement and knowledge updates —
 and the snapshot-fairness guarantees around it — is SIM-016's, not this
@@ -191,9 +223,12 @@ ticket's (resolved: [turn-resolution.md](turn-resolution.md)).
 
 - Proposal and decisions: `docs/proposals/sim-013-basic-perception.md`,
   `docs/proposals/sim-036-attribute-modifiers.md` (the detection range,
-  D6)
+  D6), `docs/proposals/sim-045-hiding-and-detection.md` (the
+  concealment gate, D3; the search contest's roll, D5)
 - Tests: `tests/test_perception.cpp`,
-  `tests/test_attribute_modifiers.cpp` (the range arithmetic and gate)
+  `tests/test_attribute_modifiers.cpp` (the range arithmetic and gate —
+  both suites pass **unmodified** with the concealment gate in place:
+  the non-hidden path is bit-identical, SIM-045 D3's pin)
 - Related: `docs/systems/movement.md` (the precedent system),
   `docs/systems/characters.md` (the observables `findAgent` resolves),
   `docs/systems/event-system.md` (the delivery model),

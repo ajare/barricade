@@ -40,10 +40,13 @@
 /// \par Same-room detection
 /// The M1 rule admits a target iff: it resolves through the observables
 /// seam (\c findAgent today), it is not the observer, it shares the
-/// observer's room, it lies within \c kPerceptionRange, and the sightline
-/// is not blocked by the room's walls (\c hasLineOfSight — concave rooms
-/// make same-room ≠ visible). Doors play no part: detection never crosses
-/// rooms, so no rule ever asks whether a door is open.
+/// observer's room, it is not concealed (SIM-045 — the binary hidden
+/// state, \c ConcealmentState; the gate lives in this rule, and hearing
+/// stays untouched — no noise model exists yet, SIM-048's orbit), it lies
+/// within \c kPerceptionRange, and the sightline is not blocked by the
+/// room's walls (\c hasLineOfSight — concave rooms make same-room ≠
+/// visible). Doors play no part: detection never crosses rooms, so no
+/// rule ever asks whether a door is open.
 ///
 /// \par Determinism
 /// Observers and targets are processed in ascending token order (explicit
@@ -364,8 +367,11 @@ bool hasLineOfSight(const WorldState &world, RoomId room, const Vec2 &from,
 /// The observer must resolve through
 /// \c findAgent; targets come from \c findObservables in ascending token
 /// order. A target is a candidate iff it is not the observer, shares the
-/// observer's room, lies within the observer's effective vision range
-/// (inclusive — \c Senses::rangeFor's base through \c
+/// observer's room, is not concealed (SIM-045 — \c findConcealment
+/// resolves and \c hidden → not a candidate; a missing component answers
+/// NOT hidden, so the shipped behaviour stays bit-identical — only the
+/// entt seam can inject one), lies within the observer's effective vision
+/// range (inclusive — \c Senses::rangeFor's base through \c
 /// effectiveRangeFrom; SIM-040 D1/D4), and the sightline is unobstructed
 /// (\c hasLineOfSight). Non-finite separations — reachable only by
 /// injecting positions through the entt seam, every public write path
@@ -390,8 +396,10 @@ std::vector<Observation> detectSameRoom(const WorldState &world,
 /// the observer's room, and lies within the radius (inclusive). **No line
 /// of sight test** — sound does not need a sightline; a wall around a
 /// corner does not muffle a room. No acoustic model (cross-room,
-/// attenuation, noise are SIM-048's). Non-finite separations fail the gate
-/// **closed**, as everywhere.
+/// attenuation, noise are SIM-048's). **Concealment does not gate hearing
+/// this ticket** (SIM-045): no noise model exists to gate (SIM-048's
+/// orbit), and the radius stays the pure authored value (SIM-040 D5).
+/// Non-finite separations fail the gate **closed**, as everywhere.
 ///
 /// Output: candidate records with the geometry fields filled; \c time,
 /// \c confidence and \c reason carry their defaults until the system stamps

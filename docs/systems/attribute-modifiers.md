@@ -82,14 +82,20 @@ exactly at `f = 0.5`.
 | bravery | risk evaluation | centred multiplier on the risk raw | `scoreFromFactors` ([objectives.md](objectives.md)) | `kBraveryRiskWeight = 0.25` |
 | leadership | social benefit | centred multiplier on social types' benefit raw | `scoreFromFactors` | `kLeadershipSocialBenefitWeight = 0.25` |
 | awareness | detection range | `effectivePerceptionRange(awareness, stealth)` | `detectSameRoom` ([perception.md](perception.md)) | `kAwarenessRangeWeight = 0.3` |
+| awareness | search contest (searcher term) | centred multiplier on the contest chance — SIM-045 | `resolveSearch` ([action-execution.md](action-execution.md)) | `kSearchAwarenessWeight = 0.3` |
 | stealth | detection range | same function, target side | `detectSameRoom` | `kStealthVisibilityWeight = 0.3` |
+| stealth | search contest (defender term) | inverted centred multiplier on the contest chance — SIM-045 | `resolveSearch` | `kSearchStealthWeight = 0.3` |
 | intelligence | search reach | `planningBoundsFor(intelligence)` | the plan manager's context construction ([planning.md](planning.md)) | shrink-only, capped at the default |
 | strength | exertion | `exertionScale(strength)` | `applyActionConditionEffects` ([physical-condition.md](physical-condition.md)) | `kStrengthExertionWeight = 0.5` |
 | agility | movement speed | `movementSpeed(agility)` | `updateMovement`'s budget computation ([movement.md](movement.md)) | `kAgilitySpeedWeight = 0.5` |
+| agility | search contest (defender term) | inverted centred multiplier on the contest chance — SIM-045, the spent evasion hook (below) | `resolveSearch` | `kSearchAgilityWeight = 0.3` |
 
 Every weight is a **gameplay placeholder** in the SIM-032 Q3 / SIM-033 Q4
 sense: one number per function, isolated in the responsible system's
-header, flagged, editable in one place.
+header, flagged, editable in one place. (The SIM-045 contest constants are
+the one exception to "header" — they live in the executor's `.cpp`
+beside the draw, the `kAttackStreamKey` posture; same placeholder
+status, flagged SIM-063.)
 
 ## The decision context: attributes and the relationship seam (D2, D5)
 
@@ -172,6 +178,18 @@ normaliser; at neutral/neutral the function returns `kPerceptionRange`
 shape is unchanged: inclusive boundary, the non-finite-separation fail-closed
 check stays. The constant survives as the neutral anchor, not as the read.
 
+**The function's shape is untouched by SIM-045** — `effectiveRangeFrom`
+keeps its two-input shape (owner ruling Q4-A): the search contest does not
+feed the range arithmetic. What SIM-045 adds is a **second, separate
+site** for three of the same attributes — the search contest's centred
+terms (`resolveSearch`, the executor's resolution block: searcher
+awareness up, contender stealth and agility down —
+[action-execution.md](action-execution.md), *The search resolution*). The
+no-universal-bonus guarantee's structural core holds: no shared multiplier,
+no `performanceBonus(f)` helper, one arithmetic site per **domain** — the
+contest is its own domain with its own isolated constants
+(`kSearchBaseChance`, the three `kSearch*Weight`s, all flagged SIM-063).
+
 ## Movement: per-agent speed (D9)
 
 ```cpp
@@ -186,12 +204,18 @@ happens inside the existing token-ordered loop, so determinism holds by
 construction. Neutral agility is `1.0` m/s exactly; `kDefaultMovementSpeed`
 survives as the neutral anchor.
 
-**Evasion is recorded, not built.** No evasion mechanic exists in the
-simulation today (SIM-045 owns hiding/detection interactions), so agility's
-second ticket domain has no consumer yet — the first-consumer rule ships
-the movement half and records the hook (agility as a target-side detection
-term alongside stealth, or a dodge/evasion roll under SIM-045) for the
-first ticket that lands one.
+**Evasion landed with SIM-045 — as the search contest's defender term.**
+The hook this section once recorded ("agility as a target-side detection
+term alongside stealth, or a dodge/evasion roll under SIM-045") is spent,
+and the ruling (Q4-A) picked the first shape and refused the second:
+agility joins the **search contest** (`resolveSearch`'s centred
+multiplier — the defender's term, neutral-preserving at 50 exactly,
+weight 0.3, flagged SIM-063;
+[action-execution.md](action-execution.md), *The search resolution*). It
+is **not** a range-arithmetic input — `effectiveRangeFrom` keeps its
+two-input shape (the detection section above) — and there is **no dodge
+roll** anywhere in the codebase. The evasion vocabulary the reservation
+named stays unshipped as vocabulary; what shipped is the contest term.
 
 ## Planning: search reach, shrink-only (D7)
 
@@ -245,12 +269,16 @@ gate.
 The first-consumer rule governs every deferred half — recorded here so the
 reservations do not rot silently:
 
-- **Evasion** (agility's second domain) — SIM-045; the hook shapes are
-  recorded in the movement section above and in
-  [movement.md](movement.md).
-- **Noise** (stealth's first-listed domain) — M1 perception is visual and
-  same-room only; there is no noise model to modify. The change-map entry
-  waits for the ticket that introduces sound.
+- **Evasion** (agility's second domain) — **spent with SIM-045**: the
+  search contest's defender term (the movement section above and the
+  mapping table; the dodge-roll shape was ruled out by Q4-A). Removed
+  from this list — it is no longer a reservation.
+- **Noise** (stealth's first-listed domain) — still **recorded, not
+  built**: M1 perception is visual and same-room only, and SIM-045's
+  concealment gate left hearing untouched (there is no noise model to
+  gate — SIM-048's orbit; the gate's definition keeps those tickets from
+  needing rework). The change-map entry waits for the ticket that
+  introduces sound.
 - **Knowledge staleness** (`kKnowledgeStaleDuration`, awareness's
   recorded seam) — deferred with a record (proposal D10): staleness is
   memory retention, downstream of detection, and the ticket's awareness
@@ -272,7 +300,10 @@ reservations do not rot silently:
 
 Protected **structurally**, not by discipline:
 
-1. Each attribute feeds exactly one arithmetic site (the mapping table).
+1. Each attribute feeds exactly one arithmetic site **per domain** (the
+   mapping table) — SIM-045 added a second domain for awareness, stealth
+   and agility (the search contest's terms, one row each in the table);
+   the guarantee's structural core is the next clause.
 2. There is no shared multiplier, no `performanceBonus(f)` helper, no code
    path through which one attribute's value can reach another domain's
    arithmetic.
@@ -332,10 +363,14 @@ scores, observations, routes and plans.
 - Proposal:
   [sim-036-attribute-modifiers.md](../proposals/sim-036-attribute-modifiers.md)
 - Ticket: [#36 — SIM-036](https://github.com/ajare/barricade/issues/36)
+- Proposal (SIM-045 — the search contest's attribute consumption, Q4-A):
+  [sim-045-hiding-and-detection.md](../proposals/sim-045-hiding-and-detection.md)
 - Code: `include/barricade/world/attribute.hpp` (normaliser),
   `include/barricade/world/character.hpp` + `src/world/character.cpp`
   (resolver), the six modifier functions in their responsible systems'
-  headers
+  headers; the SIM-045 contest's four isolated constants live in
+  `src/world/action_executor.cpp` beside the draw (the `kAttackStreamKey`
+  posture)
 - Tests: `tests/test_attribute_modifiers.cpp` (tag
   `[attribute-modifiers]`)
 - Related: [attributes.md](attributes.md) (the data layer),
@@ -343,6 +378,8 @@ scores, observations, routes and plans.
   [perception.md](perception.md), [movement.md](movement.md),
   [planning.md](planning.md),
   [physical-condition.md](physical-condition.md),
+  [action-execution.md](action-execution.md) (the search contest —
+  agility's spent evasion hook),
   [knowledge.md](knowledge.md) (the deferred seam),
   [relationships.md](relationships.md) (the directed-pair values)
 - Precedents: [psychology.md](psychology.md) (SIM-033's fear seam — the

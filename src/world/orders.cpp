@@ -9,6 +9,7 @@
 
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/movement.hpp"
@@ -181,6 +182,79 @@ OrderResult stayPut(WorldState &world, CharacterId id) {
   return OrderResult::kOk;
 }
 
+/// \brief Translate a Hide order (SIM-045 D11): commit the concealment
+/// intention.
+///
+/// Player-driven concealment: the character hides **itself** (no target —
+/// the \c Hide{} payload is empty). Idempotent no-op first (the
+/// \c MoveToRoom same-room precedent — the ordered condition already
+/// holds): an already-hidden character answers \c kAlreadyTrue — nothing
+/// is touched, no objective churn, no event (the \c kAlreadyTrue
+/// vocabulary's contract: the report channel stays for rejections only).
+///
+/// The commit mirrors \c moveToRoom's replace-or-insert treatment
+/// exactly: a same-type (\c kHide) primary is replaced (make-before-break;
+/// the displaced abandons with \c kSuperseded; capacity can never block
+/// it); anything else inserts (the manager's slot dynamics govern —
+/// \c kSlotsFull is the reachable rejection, \c kIdExhausted collapsing
+/// into it per SIM-028 D5). No \c cancelMovement: MoveToRoom's replace
+/// path cancels because the superseded order's *walk* is obsolete; a
+/// kHide primary never walks, and an insert leaves any in-flight
+/// movement to the pipeline's selection and validity (the hide objective
+/// competes for the slot — the same treatment any other inserted order
+/// gets).
+///
+/// The definition is authored ad-hoc like MoveToRoom's (no catalog — the
+/// order path's shape): \c kPersistent — the player's intention survives
+/// plan failure and interruption (MoveToRoom's treatment mirrored; the
+/// generation rule's \c kTransient is the self-generated beat's policy,
+/// SIM-045 D7 — the order's commitment is the player's), zero seeds
+/// (scoring reads the explicit channel, never the seed — SIM-022's
+/// ruling).
+OrderResult hide(WorldState &world, CharacterId id) {
+  // The ordered state of affairs already holds: a successful no-op.
+  // findConcealment's fail-safe posture (missing component reads as not
+  // hidden) keeps the check honest for the entt seam's component-less
+  // injections.
+  const ConcealmentState *concealment = findConcealment(world, id);
+  if (concealment != nullptr && concealment->hidden) {
+    return OrderResult::kAlreadyTrue;
+  }
+
+  const ObjectiveDefinition def{ObjectiveType::kHide,
+                                0.0f, 0.0f,
+                                ObjectivePersistence::kPersistent};
+  const ObjectiveTarget target{HideTarget{}};
+
+  // Replace-or-insert (the moveToRoom treatment mirrored): a same-type
+  // primary is replaced; anything else inserts.
+  const ObjectiveSet *set = world.objectives().findSet(world, id);
+  ObjectiveId newId;
+  if (set != nullptr && set->primary.has_value() &&
+      set->primary->instance.definition.type == ObjectiveType::kHide) {
+    if (world.objectives().replaceObjective(
+            world, set->primary->instance.id, def, target,
+            ObjectiveSource::kPlayer, kPlayerOrderPriority, newId) ==
+        ObjectiveReplaceResult::kReplaced) {
+      return OrderResult::kOk;
+    }
+    // The only reachable rejection here is kIdExhausted (practically
+    // unreachable), which collapses into kSlotsFull (D5: different cause,
+    // identical caller response). The other rejection values are
+    // unreachable via the order path (D5's documented-collapse pattern).
+    reject(world, id, OrderResult::kSlotsFull);
+    return OrderResult::kSlotsFull;
+  }
+
+  if (world.objectives().insertObjective(
+          world, id, def, target, ObjectiveSource::kPlayer,
+          kPlayerOrderPriority, newId) == ObjectiveInsertResult::kInserted) {
+    return OrderResult::kOk;
+  }
+  reject(world, id, OrderResult::kSlotsFull);
+  return OrderResult::kSlotsFull;
+}
+
 } // namespace
 
 OrderResult interpretOrder(WorldState &world, CharacterId id,
@@ -201,11 +275,13 @@ OrderResult interpretOrder(WorldState &world, CharacterId id,
         using T = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<T, MoveToRoom>) {
           return moveToRoom(world, id, payload.room, character->agent.room);
+        } else if constexpr (std::is_same_v<T, StayPut>) {
+          return stayPut(world, id);
         } else {
-          static_assert(std::is_same_v<T, StayPut>,
+          static_assert(std::is_same_v<T, Hide>,
                         "unhandled PlayerOrder alternative: add its "
                         "translation here");
-          return stayPut(world, id);
+          return hide(world, id);
         }
       },
       order);

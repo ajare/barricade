@@ -12,6 +12,7 @@
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/room.hpp"
@@ -546,6 +547,18 @@ void processAgent(WorldState &world, AgentId id) {
       }
       interrupt(world, id, *state, MovementInterruptReason::kPathInvalid);
       return;
+    }
+    // SIM-045 — moving blows cover: the crossing is the movement system's
+    // only room-transition site (the leg-phase write above stays inside
+    // the current leg's room, which is the agent's room by construction),
+    // and a room change reveals a hidden agent — concealment is
+    // same-room concealment (concealment.hpp's reveal path 1). The
+    // reveal is a state write, so it precedes the movement events (the
+    // house order). A missing component (entt-seam injection only — both
+    // spawn paths attach it) skips the write fail-safe.
+    if (ConcealmentState *concealment =
+            registry.try_get<ConcealmentState>(entity)) {
+      concealment->hidden = false;
     }
     world.events().publish(CharacterMoved{id, from, flipTo});
     world.events().publish(CharacterEnteredRoom{id, crossing.to});

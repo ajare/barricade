@@ -68,8 +68,8 @@ ActionDefinition makeDefinition(ActionKind kind) {
 TEST_CASE("Actions: the kind table covers every kind in declaration "
           "order", "[action]") {
   // kAllActionKinds: the operations, in enum declaration order (SIM-044
-  // appends kAttack — the first expansion since SIM-024).
-  REQUIRE(std::size(kAllActionKinds) == 7);
+  // appends kAttack; SIM-045 appends the concealment pair kHide/kSearch).
+  REQUIRE(std::size(kAllActionKinds) == 9);
   REQUIRE(kAllActionKinds[0] == ActionKind::kMove);
   REQUIRE(kAllActionKinds[1] == ActionKind::kOpenDoor);
   REQUIRE(kAllActionKinds[2] == ActionKind::kCloseDoor);
@@ -77,10 +77,13 @@ TEST_CASE("Actions: the kind table covers every kind in declaration "
   REQUIRE(kAllActionKinds[4] == ActionKind::kFollow);
   REQUIRE(kAllActionKinds[5] == ActionKind::kStop);
   REQUIRE(kAllActionKinds[6] == ActionKind::kAttack);
+  REQUIRE(kAllActionKinds[7] == ActionKind::kHide);
+  REQUIRE(kAllActionKinds[8] == ActionKind::kSearch);
 
   // kActionParameterKinds: the required ground parameter per kind (D2) —
-  // move→room, open/close door→door, follow/attack→entity, wait/stop→none.
-  REQUIRE(std::size(kActionParameterKinds) == 7);
+  // move→room, open/close door→door, follow/attack→entity,
+  // wait/stop/hide/search→none.
+  REQUIRE(std::size(kActionParameterKinds) == 9);
   REQUIRE(kActionParameterKinds[0] == ActionParameterKind::kRoom);
   REQUIRE(kActionParameterKinds[1] == ActionParameterKind::kDoor);
   REQUIRE(kActionParameterKinds[2] == ActionParameterKind::kDoor);
@@ -88,6 +91,8 @@ TEST_CASE("Actions: the kind table covers every kind in declaration "
   REQUIRE(kActionParameterKinds[4] == ActionParameterKind::kEntity);
   REQUIRE(kActionParameterKinds[5] == ActionParameterKind::kNone);
   REQUIRE(kActionParameterKinds[6] == ActionParameterKind::kEntity);
+  REQUIRE(kActionParameterKinds[7] == ActionParameterKind::kNone);
+  REQUIRE(kActionParameterKinds[8] == ActionParameterKind::kNone);
 
   // kAllActionParameterKinds: the four parameter kinds in declaration order
   // (the enum has no sentinel — this array IS the enumeration; the header
@@ -198,8 +203,9 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
           PredicateKind::kAttacked);
 
   // Every predicate kind appears in the enumeration, in declaration order
-  // (SIM-044 appends the position predicate and the attack's effect).
-  REQUIRE(std::size(kAllPredicateKinds) == 8);
+  // (SIM-044 appends the position predicate and the attack's effect;
+  // SIM-045 appends the concealment pair).
+  REQUIRE(std::size(kAllPredicateKinds) == 10);
   REQUIRE(kAllPredicateKinds[0] == PredicateKind::kInRoom);
   REQUIRE(kAllPredicateKinds[1] == PredicateKind::kDoorPassable);
   REQUIRE(kAllPredicateKinds[2] == PredicateKind::kDoorBlocked);
@@ -208,6 +214,8 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
   REQUIRE(kAllPredicateKinds[5] == PredicateKind::kKnowsAgent);
   REQUIRE(kAllPredicateKinds[6] == PredicateKind::kSameRoomAs);
   REQUIRE(kAllPredicateKinds[7] == PredicateKind::kAttacked);
+  REQUIRE(kAllPredicateKinds[8] == PredicateKind::kHidden);
+  REQUIRE(kAllPredicateKinds[9] == PredicateKind::kSearched);
 
   // The variant constructs, holds and visits each alternative — the visit
   // agrees with the kind the payload was built for.
@@ -244,8 +252,8 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
 
 TEST_CASE("Actions: declarations are complete and pinned per kind",
           "[action]") {
-  REQUIRE(std::size(kActionPreconditions) == 7);
-  REQUIRE(std::size(kActionEffects) == 7);
+  REQUIRE(std::size(kActionPreconditions) == 9);
+  REQUIRE(std::size(kActionEffects) == 9);
 
   // kMove: no preconditions (goal-driven); effects establish movement and
   // occupancy — the old room needs no removal (the functional ruling).
@@ -309,10 +317,24 @@ TEST_CASE("Actions: declarations are complete and pinned per kind",
   REQUIRE(kActionEffects[6][0].kind == PredicateKind::kAttacked);
   REQUIRE(kActionEffects[6][0].polarity == EffectPolarity::kAdd);
 
+  // kHide / kSearch (SIM-045): no preconditions (goal-driven); the
+  // planner-facing effects are the concealment pair (the decision side's
+  // half — the kAttacked shape: one add each). Hide's already-hidden skip
+  // lives in the executor's satisfaction check; search's goal is achieved
+  // by resolution.
+  REQUIRE(kActionPreconditions[7].empty());
+  REQUIRE(kActionEffects[7].size() == 1);
+  REQUIRE(kActionEffects[7][0].kind == PredicateKind::kHidden);
+  REQUIRE(kActionEffects[7][0].polarity == EffectPolarity::kAdd);
+  REQUIRE(kActionPreconditions[8].empty());
+  REQUIRE(kActionEffects[8].size() == 1);
+  REQUIRE(kActionEffects[8][0].kind == PredicateKind::kSearched);
+  REQUIRE(kActionEffects[8][0].polarity == EffectPolarity::kAdd);
+
   // The policies and estimates tables are complete and pinned per kind
   // (placeholder values, D5/D6 — the pin makes a silent value change a
   // test failure, which is the point of pinning placeholders).
-  REQUIRE(std::size(kActionInterruptionPolicies) == 7);
+  REQUIRE(std::size(kActionInterruptionPolicies) == 9);
   REQUIRE(kActionInterruptionPolicies[0] ==
           ActionInterruptionPolicy::kInterruptible); // kMove
   REQUIRE(kActionInterruptionPolicies[1] ==
@@ -327,8 +349,12 @@ TEST_CASE("Actions: declarations are complete and pinned per kind",
           ActionInterruptionPolicy::kInterruptible); // kStop
   REQUIRE(kActionInterruptionPolicies[6] ==
           ActionInterruptionPolicy::kInterruptible); // kAttack (SIM-044)
+  REQUIRE(kActionInterruptionPolicies[7] ==
+          ActionInterruptionPolicy::kInterruptible); // kHide (SIM-045)
+  REQUIRE(kActionInterruptionPolicies[8] ==
+          ActionInterruptionPolicy::kInterruptible); // kSearch (SIM-045)
 
-  REQUIRE(std::size(kActionDurationEstimates) == 7);
+  REQUIRE(std::size(kActionDurationEstimates) == 9);
   REQUIRE(kActionDurationEstimates[0] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[1] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[2] == SimDuration{1});
@@ -336,8 +362,10 @@ TEST_CASE("Actions: declarations are complete and pinned per kind",
   REQUIRE(kActionDurationEstimates[4] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[5] == SimDuration{0}); // kStop: instantaneous
   REQUIRE(kActionDurationEstimates[6] == SimDuration{1}); // kAttack (SIM-044)
+  REQUIRE(kActionDurationEstimates[7] == SimDuration{1}); // kHide (SIM-045)
+  REQUIRE(kActionDurationEstimates[8] == SimDuration{1}); // kSearch (SIM-045)
 
-  REQUIRE(std::size(kActionCostEstimates) == 7);
+  REQUIRE(std::size(kActionCostEstimates) == 9);
   REQUIRE(kActionCostEstimates[0] == 1.0f);
   REQUIRE(kActionCostEstimates[1] == 1.0f);
   REQUIRE(kActionCostEstimates[2] == 1.0f);
@@ -345,6 +373,8 @@ TEST_CASE("Actions: declarations are complete and pinned per kind",
   REQUIRE(kActionCostEstimates[4] == 1.0f);
   REQUIRE(kActionCostEstimates[5] == 0.0f); // kStop: instantaneous
   REQUIRE(kActionCostEstimates[6] == 1.0f); // kAttack (SIM-044)
+  REQUIRE(kActionCostEstimates[7] == 1.0f); // kHide (SIM-045)
+  REQUIRE(kActionCostEstimates[8] == 1.0f); // kSearch (SIM-045)
 }
 
 // ---------------------------------------------------------------------------
@@ -456,20 +486,21 @@ TEST_CASE("Actions: the registry registers and queries", "[action]") {
 // The builtin install
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Actions: installBuiltinActions registers the builtin seven",
+TEST_CASE("Actions: installBuiltinActions registers the builtin nine",
           "[action]") {
   ActionRegistry registry;
   installBuiltinActions(registry);
 
-  // Exactly seven (SIM-044 appends kAttack), ids 1..7, in declaration
-  // order (fixed install order -> fixed ids: the determinism pin at
-  // registry scale).
-  REQUIRE(registry.definitionCount() == 7);
+  // Exactly nine (SIM-044 appends kAttack; SIM-045 appends kHide/kSearch),
+  // ids 1..9, in declaration order (fixed install order -> fixed ids:
+  // the determinism pin at registry scale).
+  REQUIRE(registry.definitionCount() == 9);
   ActionKind expected[] = {ActionKind::kMove,   ActionKind::kOpenDoor,
                            ActionKind::kCloseDoor, ActionKind::kWait,
                            ActionKind::kFollow, ActionKind::kStop,
-                           ActionKind::kAttack};
-  for (std::size_t i = 0; i < 7; ++i) {
+                           ActionKind::kAttack, ActionKind::kHide,
+                           ActionKind::kSearch};
+  for (std::size_t i = 0; i < 9; ++i) {
     const ActionId id(i + 1);
     REQUIRE(registry.has(id));
     const ActionDefinition *def = registry.get(id);
@@ -487,21 +518,21 @@ TEST_CASE("Actions: installBuiltinActions registers the builtin seven",
             kActionParameterKinds[static_cast<std::size_t>(def->kind)]);
   }
 
-  // Registration extends, never renumbers: the next add issues id 8 (the
-  // M6 scenario-action extension path, D9).
+  // Registration extends, never renumbers: the next add issues id 10
+  // (the M6 scenario-action extension path, D9).
   ActionDefinition custom;
   custom.kind = ActionKind::kWait; // any kind; the registry stores data
   ActionId customId;
   REQUIRE(registry.add(custom, customId) == Status::kOk);
-  REQUIRE(customId.raw() == 8);
-  REQUIRE(registry.definitionCount() == 8);
+  REQUIRE(customId.raw() == 10);
+  REQUIRE(registry.definitionCount() == 10);
 
   // The install-once posture is documented, not policed: a second install
   // duplicates every kind under new ids (pinned so the posture's
   // consequence is on file).
   installBuiltinActions(registry);
-  REQUIRE(registry.definitionCount() == 15);
-  REQUIRE(registry.get(ActionId{9})->kind == ActionKind::kMove);
+  REQUIRE(registry.definitionCount() == 19);
+  REQUIRE(registry.get(ActionId{11})->kind == ActionKind::kMove);
 }
 
 // ---------------------------------------------------------------------------

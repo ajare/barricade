@@ -149,6 +149,10 @@ enum class ActionKind {
   kFollow,    ///< Track and stay with a known entity.
   kStop,      ///< Cancel the agent's current movement.
   kAttack,    ///< Strike a known entity in the same room (SIM-044).
+  kHide,      ///< Conceal oneself (SIM-045): the completion sets the
+              ///< agent's ConcealmentState.
+  kSearch,    ///< Look around for concealed agents (SIM-045): the
+              ///< completion runs the seeded detection contest.
   kCount,     ///< Sentinel: never a real kind; keeps the completeness
               ///< static_asserts below compile-checked.
 };
@@ -157,7 +161,7 @@ enum class ActionKind {
 inline constexpr ActionKind kAllActionKinds[] = {
     ActionKind::kMove, ActionKind::kOpenDoor, ActionKind::kCloseDoor,
     ActionKind::kWait, ActionKind::kFollow, ActionKind::kStop,
-    ActionKind::kAttack};
+    ActionKind::kAttack, ActionKind::kHide, ActionKind::kSearch};
 
 /// \brief The number of action kinds (\c kCount as \c std::size_t) —
 /// the bound of the generative checks below.
@@ -190,17 +194,17 @@ static_assert(kActionKindsInOrder(std::make_index_sequence<kActionKindCount>{}),
 ///
 /// The requirement side of "what an action needs to be invocable": \c
 /// kMove requires a room, \c kOpenDoor / \c kCloseDoor a door, \c kFollow
-/// and \c kAttack an entity, \c kWait / \c kStop nothing. SIM-025's
-/// grounding binds a concrete parameter (an objective target, a planner
-/// choice) against this requirement. No \c kCount sentinel: no table is
-/// indexed by this enum (the \c ObjectiveTargetKind precedent) — \c
-/// kAllActionParameterKinds below is the enumeration, with its own
-/// completeness guard.
+/// and \c kAttack an entity, \c kWait / \c kStop / \c kHide / \c kSearch
+/// nothing. SIM-025's grounding binds a concrete parameter (an objective
+/// target, a planner choice) against this requirement. No \c kCount
+/// sentinel: no table is indexed by this enum (the \c ObjectiveTargetKind
+/// precedent) — \c kAllActionParameterKinds below is the enumeration,
+/// with its own completeness guard.
 enum class ActionParameterKind {
   kRoom,   ///< A destination room (kMove).
   kDoor,   ///< A door to operate on (kOpenDoor, kCloseDoor).
   kEntity, ///< An agent to follow or attack (kFollow, kAttack).
-  kNone,   ///< No parameter (kWait, kStop).
+  kNone,   ///< No parameter (kWait, kStop, kHide, kSearch).
 };
 
 /// \brief Every action parameter kind, in enum declaration order.
@@ -232,7 +236,8 @@ static_assert(
 ///
 /// One entry per kind — the \c kObjectiveTargetKinds precedent — with the
 /// completeness assert below. The kind→parameter-kind relation is
-/// deliberately many-to-one (kDoor and kNone each serve two kinds).
+/// deliberately many-to-one (kDoor serves two kinds; kNone serves four —
+/// SIM-045's kHide and kSearch join the kWait/kStop precedent).
 inline constexpr ActionParameterKind kActionParameterKinds[] = {
     ActionParameterKind::kRoom,   // kMove
     ActionParameterKind::kDoor,   // kOpenDoor
@@ -240,7 +245,9 @@ inline constexpr ActionParameterKind kActionParameterKinds[] = {
     ActionParameterKind::kNone,   // kWait
     ActionParameterKind::kEntity, // kFollow
     ActionParameterKind::kNone,   // kStop
-    ActionParameterKind::kEntity}; // kAttack
+    ActionParameterKind::kEntity, // kAttack
+    ActionParameterKind::kNone,   // kHide
+    ActionParameterKind::kNone};  // kSearch
 
 static_assert(
     std::size(kActionParameterKinds) == kActionKindCount,
@@ -346,6 +353,14 @@ template <>
 struct ActionParameterOf<ActionKind::kAttack> {
   using Type = EntityParameter;
 };
+template <>
+struct ActionParameterOf<ActionKind::kHide> {
+  using Type = NoParameter;
+};
+template <>
+struct ActionParameterOf<ActionKind::kSearch> {
+  using Type = NoParameter;
+};
 
 /// Generative triangle check: for every action kind, the payload registered
 /// by \c ActionParameterOf carries exactly the kind the kind's
@@ -405,10 +420,13 @@ static_assert(
 /// The initial set is the minimum the six actions and the five objective
 /// goal-shapes need (proposal D3). SIM-044 spent the reserved position
 /// predicate slot with \c kSameRoomAs (the attack's range) and added
-/// \c kAttacked (its effect). Missing on purpose: resource/item predicates
-/// (SIM-032/052 — the first resource consumers), and door-status-precision
-/// predicates (the broken-door edge case is recorded in the \c kDoorPassable
-/// docs and accepted for M2).
+/// \c kAttacked (its effect). SIM-045 appends the concealment pair:
+/// \c kHidden (kHide's effect — the acting agent is concealed) and
+/// \c kSearched (kSearch's effect — the acting agent has searched a
+/// room). Missing on purpose: resource/item predicates (SIM-032/052 —
+/// the first resource consumers), and door-status-precision predicates
+/// (the broken-door edge case is recorded in the \c kDoorPassable docs
+/// and accepted for M2).
 ///
 /// \c kCount ships even though no table is indexed by this enum *yet*:
 /// SIM-025's evaluation rules are the first indexed table, next ticket,
@@ -423,6 +441,9 @@ enum class PredicateKind {
   kKnowsAgent,   ///< The agent knows an entity (knowledge lens).
   kSameRoomAs,   ///< The agent and an entity share a room (SIM-044).
   kAttacked,     ///< The agent has attacked an entity (SIM-044's effect).
+  kHidden,       ///< The acting agent is concealed (SIM-045's effect).
+  kSearched,     ///< The acting agent has searched the given room
+                 ///< (SIM-045's effect).
   kCount,        ///< Sentinel: never a real kind; bounds the generative
                  ///< checks below.
 };
@@ -432,7 +453,8 @@ inline constexpr PredicateKind kAllPredicateKinds[] = {
     PredicateKind::kInRoom,      PredicateKind::kDoorPassable,
     PredicateKind::kDoorBlocked, PredicateKind::kAtDoor,
     PredicateKind::kMoving,      PredicateKind::kKnowsAgent,
-    PredicateKind::kSameRoomAs,  PredicateKind::kAttacked};
+    PredicateKind::kSameRoomAs,  PredicateKind::kAttacked,
+    PredicateKind::kHidden,      PredicateKind::kSearched};
 
 /// \brief The number of predicate kinds (\c kCount as \c std::size_t).
 inline constexpr std::size_t kPredicateKindCount =
@@ -534,6 +556,29 @@ struct AttackedPredicate {
   EntityId target; ///< The entity that was attacked.
 };
 
+/// \brief Predicate payload for \c kHidden: no data — the proposition is
+/// about the acting agent's own concealment (SIM-045).
+///
+/// The \c MovingPredicate shape: the acting agent is concealed — its
+/// \c ConcealmentState says \c hidden. The authoritative lens reads the
+/// REAL state (an honest answer — the \c kSameRoomAs authoritative arm's
+/// precedent); the planner's lens reads the simulated state's initial
+/// concealment (goap_planner.cpp's \c holdsSim).
+struct HiddenPredicate {};
+
+/// \brief Predicate payload for \c kSearched: the room searched
+/// (SIM-045's effect of \c kSearch).
+///
+/// "The acting agent has searched the given room." The authoritative lens
+/// answers **false, fail-closed** — no search store exists (predicates are
+/// vocabulary, not truth; the \c AttackedPredicate precedent verbatim):
+/// the authoritative trace of a search is the event stream
+/// (\c SearchResolved), not a predicate. The planner-facing effect is the
+/// \c SimState searched-room set.
+struct SearchedPredicate {
+  RoomId room; ///< The room that was searched.
+};
+
 /// \brief The closed sum of predicate payloads.
 ///
 /// Fail-closed visits; alternative order aligns with \c PredicateKind
@@ -543,7 +588,8 @@ struct AttackedPredicate {
 using Predicate = std::variant<InRoomPredicate, DoorPassablePredicate,
                                DoorBlockedPredicate, AtDoorPredicate,
                                MovingPredicate, KnowsAgentPredicate,
-                               SameRoomAsPredicate, AttackedPredicate>;
+                               SameRoomAsPredicate, AttackedPredicate,
+                               HiddenPredicate, SearchedPredicate>;
 
 /// \brief Trait mapping a predicate payload to the kind it carries.
 ///
@@ -586,6 +632,14 @@ template <>
 struct PredicateTraits<AttackedPredicate> {
   static constexpr PredicateKind kKind = PredicateKind::kAttacked;
 };
+template <>
+struct PredicateTraits<HiddenPredicate> {
+  static constexpr PredicateKind kKind = PredicateKind::kHidden;
+};
+template <>
+struct PredicateTraits<SearchedPredicate> {
+  static constexpr PredicateKind kKind = PredicateKind::kSearched;
+};
 
 /// \brief The payload type a predicate kind's propositions carry.
 ///
@@ -626,6 +680,14 @@ struct PredicateOf<PredicateKind::kSameRoomAs> {
 template <>
 struct PredicateOf<PredicateKind::kAttacked> {
   using Type = AttackedPredicate;
+};
+template <>
+struct PredicateOf<PredicateKind::kHidden> {
+  using Type = HiddenPredicate;
+};
+template <>
+struct PredicateOf<PredicateKind::kSearched> {
+  using Type = SearchedPredicate;
 };
 
 /// Generative triangle check: for every predicate kind, the payload
@@ -767,13 +829,36 @@ inline constexpr PredicateKind kAttackPreconditions[] = {
 inline constexpr ActionEffect kAttackEffects[] = {
     {PredicateKind::kAttacked, EffectPolarity::kAdd}};
 
+/// \brief kHide's effects: the agent is concealed (SIM-045).
+///
+/// The planner-facing effect of the concealment beat (SIM-045 D10); the
+/// \c kAttackEffects shape — one add. Resolution point (SIM-027's duty,
+/// extended by SIM-045): completion — the executor's \c ConcealmentState
+/// write, which the planner's simulated state mirrors.
+inline constexpr ActionEffect kHideEffects[] = {
+    {PredicateKind::kHidden, EffectPolarity::kAdd}};
+
+/// \brief kSearch's effects: the agent's room has been searched
+/// (SIM-045).
+///
+/// The planner-facing effect of the search (SIM-045 D10); the
+/// \c kAttackEffects shape — one add. Resolution point: completion — the
+/// executor's \c resolveSearch, whose authoritative trace is the
+/// \c SearchResolved event stream, not a predicate (the
+/// \c AttackedPredicate precedent).
+inline constexpr ActionEffect kSearchEffects[] = {
+    {PredicateKind::kSearched, EffectPolarity::kAdd}};
+
 /// \brief Preconditions per action kind, indexed by \c ActionKind.
 ///
 /// The ticket's "consistent representation" made structural: one
 /// mechanism, one table, every kind. kMove and kWait declare none — move
 /// is driven by its goal (\c kInRoom of the destination) and wait is the
 /// timing sink whose whole planner-visible content is its duration
-/// estimate.
+/// estimate. SIM-045's kHide and kSearch declare none too (the kWait
+/// shape): hide's already-hidden skip lives in the executor's
+/// satisfaction check, and search's goal is achieved by resolution —
+/// neither needs a grounded precondition.
 inline constexpr std::span<const PredicateKind> kActionPreconditions[] = {
     /* kMove      */ {},
     /* kOpenDoor  */ kOpenDoorPreconditions,
@@ -781,12 +866,21 @@ inline constexpr std::span<const PredicateKind> kActionPreconditions[] = {
     /* kWait      */ {},
     /* kFollow    */ kFollowPreconditions,
     /* kStop      */ kStopPreconditions,
-    /* kAttack    */ kAttackPreconditions};
+    /* kAttack    */ kAttackPreconditions,
+    /* kHide      */ {},
+    /* kSearch    */ {}};
 
 /// \brief Effects per action kind, indexed by \c ActionKind.
 ///
 /// kWait declares none: an action with an empty planner-facing footprint
 /// is legitimate — its duration estimate is its whole content.
+///
+/// SIM-045's kHide and kSearch declare the concealment pair's effects
+/// (\c +kHidden / \c +kSearched — the decision side of the ticket): the
+/// planner's simulated state mirrors the executor's completion writes
+/// (the \c ConcealmentState set, the search contest), so a search plan's
+/// goal (\c kSearched) is reachable in planning exactly as an attack's
+/// (\c +kAttacked, SIM-044).
 inline constexpr std::span<const ActionEffect> kActionEffects[] = {
     /* kMove      */ kMoveEffects,
     /* kOpenDoor  */ kOpenDoorEffects,
@@ -794,7 +888,9 @@ inline constexpr std::span<const ActionEffect> kActionEffects[] = {
     /* kWait      */ {},
     /* kFollow    */ kFollowEffects,
     /* kStop      */ kStopEffects,
-    /* kAttack    */ kAttackEffects};
+    /* kAttack    */ kAttackEffects,
+    /* kHide      */ kHideEffects,
+    /* kSearch    */ kSearchEffects};
 
 static_assert(std::size(kActionPreconditions) == kActionKindCount,
               "every ActionKind must have exactly one precondition set");
@@ -891,7 +987,9 @@ inline constexpr ActionInterruptionPolicy kActionInterruptionPolicies[] = {
     ActionInterruptionPolicy::kInterruptible,   // kWait
     ActionInterruptionPolicy::kInterruptible,   // kFollow
     ActionInterruptionPolicy::kInterruptible,   // kStop
-    ActionInterruptionPolicy::kInterruptible};  // kAttack (SIM-044 D1)
+    ActionInterruptionPolicy::kInterruptible,   // kAttack (SIM-044 D1)
+    ActionInterruptionPolicy::kInterruptible,   // kHide (SIM-045)
+    ActionInterruptionPolicy::kInterruptible};  // kSearch (SIM-045)
 
 static_assert(
     std::size(kActionInterruptionPolicies) == kActionKindCount,
@@ -914,6 +1012,8 @@ inline constexpr SimDuration kActionDurationEstimates[] = {
     SimDuration{1}, // kFollow    — placeholder (D5)
     SimDuration{0}, // kStop      — instantaneous (cancelMovement is synchronous)
     SimDuration{1}, // kAttack    — placeholder (SIM-044 D1)
+    SimDuration{1}, // kHide      — placeholder (SIM-063 tunes)
+    SimDuration{1}, // kSearch    — placeholder (SIM-063 tunes)
 };
 
 /// \brief Cost estimate per action kind, indexed by \c ActionKind.
@@ -929,6 +1029,8 @@ inline constexpr float kActionCostEstimates[] = {
     1.0f, // kFollow    — placeholder (D5)
     0.0f, // kStop      — instantaneous
     1.0f, // kAttack    — placeholder (SIM-044 D1)
+    1.0f, // kHide      — placeholder (SIM-063 tunes)
+    1.0f, // kSearch    — placeholder (SIM-063 tunes)
 };
 
 static_assert(std::size(kActionDurationEstimates) == kActionKindCount,
@@ -1062,10 +1164,11 @@ private:
 /// \brief Register the engine-builtin actions.
 ///
 /// Registers **every \c ActionKind exactly once, in declaration order** —
-/// the builtin seven today (move=1, openDoor=2, closeDoor=3, wait=4,
-/// follow=5, stop=6, attack=7); a kind added to the enum is builtin by being
-/// added, and the table completeness asserts guarantee its declarations
-/// exist. Estimates and policy are read from the indexed tables — the single
+/// the builtin nine today (move=1, openDoor=2, closeDoor=3, wait=4,
+/// follow=5, stop=6, attack=7, hide=8, search=9 — SIM-045 appends the
+/// concealment pair); a kind added to the enum is builtin by being added,
+/// and the table completeness asserts guarantee its declarations exist.
+/// Estimates and policy are read from the indexed tables — the single
 /// place builtin values are spelled.
 ///
 /// \par Install once per registry

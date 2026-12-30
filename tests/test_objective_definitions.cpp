@@ -40,8 +40,8 @@ TEST_CASE("Objectives: the kind table covers every type in declaration "
           "order", "[objective]") {
   // kAllObjectiveTypes: the plan kinds, in enum declaration order (SIM-044
   // appends kAttack and kRetreat — the first expansion since the enum's
-  // founding).
-  REQUIRE(std::size(kAllObjectiveTypes) == 7);
+  // founding; SIM-045 appends kHide and kSearchArea).
+  REQUIRE(std::size(kAllObjectiveTypes) == 9);
   REQUIRE(kAllObjectiveTypes[0] == ObjectiveType::kMoveToLocation);
   REQUIRE(kAllObjectiveTypes[1] == ObjectiveType::kFollow);
   REQUIRE(kAllObjectiveTypes[2] == ObjectiveType::kStay);
@@ -54,7 +54,7 @@ TEST_CASE("Objectives: the kind table covers every type in declaration "
   // list from the plan (move-to-location, follow, stay, investigate,
   // avoid-area) with the proposal's target shapes (D4–D6), plus SIM-044's
   // two entity-targeted types (kAttack, kRetreat).
-  REQUIRE(std::size(kObjectiveTargetKinds) == 7);
+  REQUIRE(std::size(kObjectiveTargetKinds) == 9);
   REQUIRE(kObjectiveTargetKinds[0] == ObjectiveTargetKind::kRoom);
   REQUIRE(kObjectiveTargetKinds[1] == ObjectiveTargetKind::kEntity);
   REQUIRE(kObjectiveTargetKinds[2] == ObjectiveTargetKind::kNone);
@@ -131,15 +131,15 @@ TEST_CASE("Objectives: type, required kind and payload agree for every "
               ObjectiveType::kRetreat)]);
 
   // One payload per type (the variant's extent — SIM-044 appends
-  // AttackTarget and RetreatTarget; the distinct types keep std::get
-  // unambiguous).
-  REQUIRE(std::variant_size_v<ObjectiveTarget> == 7);
+  // AttackTarget and RetreatTarget, SIM-045 HideTarget and
+  // SearchAreaTarget; the distinct types keep std::get unambiguous).
+  REQUIRE(std::variant_size_v<ObjectiveTarget> == 9);
 
   // kObjectivePayloadKinds: the derived mirror table — entry i is the kind
   // of the variant's i-th alternative. The header's generative alignment
   // assert guards it at compile time; these REQUIREs pin it from the test
   // side (it had no coverage at all before).
-  REQUIRE(std::size(kObjectivePayloadKinds) == 7);
+  REQUIRE(std::size(kObjectivePayloadKinds) == 9);
   REQUIRE(kObjectivePayloadKinds[0] == ObjectiveTargetKind::kRoom);
   REQUIRE(kObjectivePayloadKinds[1] == ObjectiveTargetKind::kEntity);
   REQUIRE(kObjectivePayloadKinds[2] == ObjectiveTargetKind::kNone);

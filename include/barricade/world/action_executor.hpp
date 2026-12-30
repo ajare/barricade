@@ -60,7 +60,8 @@
 /// silent retries.
 ///
 /// \par The per-kind contract (D7, wired from SIM-024 §3.7; SIM-044
-/// appends the \c kAttack row)
+/// appends the \c kAttack row; SIM-045 appends the \c kHide/\c kSearch
+/// rows)
 /// \code
 /// kind        satisfaction (skip if)     start op            completion
 /// kMove       already in destination     findPath+startMove  arrival stamp
@@ -72,18 +73,28 @@
 /// kAttack     never (achieved by         record, wait        elapsed ≥ dur →
 ///              resolution, not a held     (SIM-044 D2)        resolve (D2)
 ///              state predicate)
+/// kHide       already hidden             record, wait        elapsed ≥ dur →
+///              (no re-hide runs;          (SIM-045)           set ConcealmentState
+///              the skip carries no        no domain event     (state write first)
+///              action events)
+/// kSearch     never (achieved by         record, wait        elapsed ≥ dur →
+///              resolution, not a held     (SIM-045)           resolveSearch — the
+///              state predicate)                                    seeded contest
 /// \endcode
 /// Effects are applied **through the mapped operations, never through a
 /// predicate store** (there is no predicate store — predicates are
 /// vocabulary, not truth): \c startMovement, the door transitions,
-/// \c cancelMovement, and the movement system's own room flip. SIM-044's
-/// \c kAttack resolution is the only kind-aware site **the ticket adds** —
-/// and the only one reading kind-specific **threat content** (the config
-/// read \c findThreatDefinition, the record write
-/// \c ThreatState.retreatFrom). The executor's pre-existing kind-aware
-/// sites (satisfaction, door completion, delegated routing) are untouched
-/// and read no threat content (SIM-043's purity, preserved outside the
-/// resolution).
+/// \c cancelMovement, the movement system's own room flip, and SIM-045's
+/// \c ConcealmentState write. SIM-044's \c kAttack resolution is the only
+/// kind-aware site **the ticket adds** — and the only one reading
+/// kind-specific **threat content** (the config read
+/// \c findThreatDefinition, the record write \c
+/// ThreatState.retreatFrom). SIM-045's \c kSearch resolution is the
+/// second kind-aware block (the resolveAttack template): the seeded
+/// detection contest against concealed agents — it reads no threat
+/// content. The executor's pre-existing kind-aware sites (satisfaction,
+/// door completion, delegated routing) are untouched and read no threat
+/// content (SIM-043's purity, preserved outside the resolutions).
 ///
 /// \par Movement-outcome detection (D8)
 /// Delegated kinds (move, follow) hand their duration to the movement
@@ -104,8 +115,12 @@
 /// codebase's first production RNG draw — the seeded hit check from the
 /// executor's own stream (\c kAttackStreamKey, the SIM-006
 /// stream-independence property: the attack's draws never affect any other
-/// stream). The same setup plus the same operation journal (and the same
-/// master seed) yields identical state and an identical event stream.
+/// stream). SIM-045's \c kSearch resolution adds the second — the seeded
+/// contest roll from \c kSearchStreamKey, drawn once per resolution and
+/// only when a concealed contender exists (a stream's draws depend on the
+/// draw count; an empty room draws nothing). The same setup plus the same
+/// operation journal (and the same master seed) yields identical state and
+/// an identical event stream.
 ///
 /// \par Scope boundaries
 /// No objective-status transitions (the executor writes only the sanctioned

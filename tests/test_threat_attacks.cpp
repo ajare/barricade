@@ -2178,8 +2178,8 @@ TEST_CASE("Threat attacks: the event catalog — AttackResolved in the "
   static_assert(kVariantIndex<AttackResolved> <
                     std::variant_size_v<AnyEvent>,
                 "AttackResolved must be an AnyEvent alternative");
-  static_assert(std::variant_size_v<AnyEvent> == 30,
-                "the catalog grew 29 → 30 with AttackResolved (D10)");
+  static_assert(std::variant_size_v<AnyEvent> == 31,
+                "the catalog grew 30 → 31 with SearchResolved (SIM-045)");
 
   // The stream order (the D2 composition): the resolution's writes
   // (the condition, the producers) precede AttackResolved, which
@@ -2268,10 +2268,14 @@ TEST_CASE("Threat attacks: the character chain runs untouched beside the "
           "[threat-attacks]") {
   // The additive vocabulary (the counts grew with SIM-044; the
   // character surface did not).
-  static_assert(kActionKindCount == 7, "+kAttack");
-  static_assert(kObjectiveTypeCount == 7, "+kAttack, +kRetreat");
-  static_assert(kPredicateKindCount == 8, "+kSameRoomAs, +kAttacked");
-  static_assert(kGenerationRuleCount == 7, "+kAttackTarget, +kRetreatTarget");
+  static_assert(kActionKindCount == 9, "+kAttack; +kHide, +kSearch (SIM-045)");
+  static_assert(kObjectiveTypeCount == 9,
+                "+kAttack, +kRetreat; +kHide, +kSearchArea (SIM-045)");
+  static_assert(kPredicateKindCount == 10,
+                "+kSameRoomAs, +kAttacked; +kHidden, +kSearched (SIM-045)");
+  static_assert(kGenerationRuleCount == 9,
+                "+kAttackTarget, +kRetreatTarget; +kSearchHidden, +kHideSelf "
+                "(SIM-045)");
 
   AttackWorld fx(kAttackSeed);
   SIM_HARNESS_CONTEXT(fx.harness);

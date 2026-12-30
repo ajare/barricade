@@ -35,9 +35,11 @@
 /// Every objective type requires exactly one kind of target, and every
 /// payload carries exactly one kind: \c kMoveToLocation needs a room, \c
 /// kFollow an entity, \c kStay nothing, \c kInvestigate a point, \c
-/// kAvoidArea an area — and SIM-044's \c kAttack / \c kRetreat need an
-/// entity too (the \c kEntity *kind* is shared by three types; each still
-/// has its own distinct payload). The correspondence is **structural, not
+/// kAvoidArea an area — SIM-044's \c kAttack / \c kRetreat need an entity
+/// too (the \c kEntity *kind* is shared by three types), and SIM-045's
+/// \c kHide needs nothing and \c kSearchArea a point (the \c kNone and
+/// \c kPoint kinds are shared further; every type still has its own
+/// distinct payload). The correspondence is **structural, not
 /// conventional** (proposal D3), checked three ways that fail the build:
 /// - \c kObjectiveTargetKinds is indexed by \c ObjectiveType (the
 ///   \c kFactStaleDurations precedent — the enum is a policy key, side
@@ -121,7 +123,8 @@ namespace barricade {
 /// scoping decision R2 deferred it ("it re-enters as an objective type and
 /// an action"). SIM-044 appended \c kAttack and \c kRetreat (the threat's
 /// strike and its withdrawal) — the first additions since the enum's
-/// founding.
+/// founding. SIM-045 appended \c kHide and \c kSearchArea (the
+/// concealment beat and the same-room search) — the second additions.
 enum class ObjectiveType {
   kMoveToLocation, ///< Reach a room (M1: the \c MoveToRoom order).
   kFollow,         ///< Track and stay with an entity.
@@ -130,6 +133,11 @@ enum class ObjectiveType {
   kAvoidArea,      ///< Keep out of a known or feared region.
   kAttack,         ///< Strike a known entity in the same room (SIM-044).
   kRetreat,        ///< Withdraw from a just-attacked entity (SIM-044).
+  kHide,           ///< Conceal oneself (SIM-045): the acting agent's own
+                   ///< concealment state is the goal.
+  kSearchArea,     ///< Search a position for concealed agents (SIM-045):
+                   ///< the payload is the last-known position the rule
+                   ///< grounds on.
   kCount,          ///< Sentinel: never a real type; keeps the completeness
                    ///< static_asserts below compile-checked.
 };
@@ -139,7 +147,8 @@ inline constexpr ObjectiveType kAllObjectiveTypes[] = {
     ObjectiveType::kMoveToLocation, ObjectiveType::kFollow,
     ObjectiveType::kStay, ObjectiveType::kInvestigate,
     ObjectiveType::kAvoidArea, ObjectiveType::kAttack,
-    ObjectiveType::kRetreat};
+    ObjectiveType::kRetreat, ObjectiveType::kHide,
+    ObjectiveType::kSearchArea};
 
 /// \brief The number of objective types (\c kCount as \c std::size_t) —
 /// the bound of the generative checks below.
@@ -182,8 +191,10 @@ enum class ObjectiveTargetKind {
   kRoom,   ///< A room to reach or hold (kMoveToLocation).
   kEntity, ///< An agent — to follow (kFollow), attack (kAttack) or
            ///< retreat from (kRetreat).
-  kNone,   ///< No target (kStay).
-  kPoint,  ///< A world-space point (kInvestigate).
+  kNone,   ///< No target (kStay; SIM-045's kHide — the agent hides
+           ///< itself, the kStay kind).
+  kPoint,  ///< A world-space point (kInvestigate; SIM-045's kSearchArea
+           ///< — the searched position, the kInvestigate kind).
   kArea,   ///< A region to keep out of (kAvoidArea).
 };
 
@@ -198,7 +209,10 @@ enum class ObjectiveTargetKind {
 /// \c kRetreat are entity-targeted like \c kFollow, so \c kEntity is now
 /// required by three types — the shape is shared, the payloads are distinct
 /// (the \c ObjectiveTarget variant keeps one alternative per type, so every
-/// \c std::get stays unambiguous).
+/// \c std::get stays unambiguous). SIM-045 extends the sharing further:
+/// \c kHide is target-less like \c kStay (\c kNone) and \c kSearchArea is
+/// point-targeted like \c kInvestigate (\c kPoint) — again the payloads
+/// stay distinct types.
 inline constexpr ObjectiveTargetKind kObjectiveTargetKinds[] = {
     ObjectiveTargetKind::kRoom,   // kMoveToLocation
     ObjectiveTargetKind::kEntity, // kFollow
@@ -206,7 +220,9 @@ inline constexpr ObjectiveTargetKind kObjectiveTargetKinds[] = {
     ObjectiveTargetKind::kPoint,  // kInvestigate
     ObjectiveTargetKind::kArea,   // kAvoidArea
     ObjectiveTargetKind::kEntity, // kAttack  (SIM-044)
-    ObjectiveTargetKind::kEntity}; // kRetreat (SIM-044)
+    ObjectiveTargetKind::kEntity, // kRetreat (SIM-044)
+    ObjectiveTargetKind::kNone,   // kHide     (SIM-045 — the kStay kind)
+    ObjectiveTargetKind::kPoint}; // kSearchArea (SIM-045 — the kInvestigate kind)
 
 static_assert(
     std::size(kObjectiveTargetKinds) == kObjectiveTypeCount,
@@ -283,18 +299,43 @@ struct RetreatTarget {
   EntityId entity; ///< The entity being retreated from.
 };
 
+/// \brief Target payload for \c kHide: no target (SIM-045).
+///
+/// The \c StayTarget{} precedent — the acting agent hides **itself**: no
+/// entity, no room, no point. A distinct type for the variant's
+/// one-alternative-per-type rule, exactly as \c AttackTarget is for
+/// \c kAttack despite carrying \c EntityTarget's shape.
+struct HideTarget {};
+
+/// \brief Target payload for \c kSearchArea: the point to search
+/// (SIM-045).
+///
+/// \c PointTarget's shape, a **distinct type** (the SIM-044 §8.2 lesson:
+/// sharing \c PointTarget would make \c std::get ambiguous). The point is
+/// the searched position — the rule's \c lastKnownPosition, the position
+/// the threat's belief last placed the target at; the goal mapping reduces
+/// it to the containing room (the \c kInvestigate mapping's
+/// \c roomContaining path).
+struct SearchAreaTarget {
+  Vec2 point; ///< The position to search.
+};
+
 /// \brief The closed sum of target payloads (the \c PlayerOrder pattern).
 ///
 /// A type-safe variant: pure value data, fail-closed visits (a consumer
 /// that does not handle an alternative does not compile), one alternative
 /// per \c ObjectiveType (SIM-044: \c kAttack and \c kRetreat share the
 /// \c kEntity *kind* with \c kFollow but carry distinct payloads, so the
-/// alternatives stay distinct types). The alternative **order is
-/// deliberately aligned with \c ObjectiveType declaration order** — asserted
-/// below — so index \c i of the variant is the payload of type \c i.
+/// alternatives stay distinct types; SIM-045 extends the pattern —
+/// \c HideTarget and \c SearchAreaTarget are distinct despite sharing
+/// shapes with \c StayTarget and \c PointTarget). The alternative
+/// **order is deliberately aligned with \c ObjectiveType declaration
+/// order** — asserted below — so index \c i of the variant is the payload
+/// of type \c i.
 using ObjectiveTarget =
     std::variant<RoomTarget, EntityTarget, StayTarget, PointTarget,
-                 AreaTarget, AttackTarget, RetreatTarget>;
+                 AreaTarget, AttackTarget, RetreatTarget, HideTarget,
+                 SearchAreaTarget>;
 
 // ---------------------------------------------------------------------------
 // The type↔kind↔payload triangle (structural, proposal D3)
@@ -335,6 +376,14 @@ template <>
 struct ObjectiveTargetTraits<RetreatTarget> {
   static constexpr ObjectiveTargetKind kKind = ObjectiveTargetKind::kEntity;
 };
+template <>
+struct ObjectiveTargetTraits<HideTarget> {
+  static constexpr ObjectiveTargetKind kKind = ObjectiveTargetKind::kNone;
+};
+template <>
+struct ObjectiveTargetTraits<SearchAreaTarget> {
+  static constexpr ObjectiveTargetKind kKind = ObjectiveTargetKind::kPoint;
+};
 
 /// \brief The payload type an objective type's target must carry.
 ///
@@ -371,6 +420,14 @@ template <>
 struct ObjectiveTargetOf<ObjectiveType::kRetreat> {
   using Type = RetreatTarget;
 };
+template <>
+struct ObjectiveTargetOf<ObjectiveType::kHide> {
+  using Type = HideTarget;
+};
+template <>
+struct ObjectiveTargetOf<ObjectiveType::kSearchArea> {
+  using Type = SearchAreaTarget;
+};
 
 /// \brief The kind carried by each \c ObjectiveTarget alternative, in
 /// variant order.
@@ -387,7 +444,9 @@ inline constexpr ObjectiveTargetKind kObjectivePayloadKinds[] = {
     ObjectiveTargetTraits<PointTarget>::kKind,
     ObjectiveTargetTraits<AreaTarget>::kKind,
     ObjectiveTargetTraits<AttackTarget>::kKind,
-    ObjectiveTargetTraits<RetreatTarget>::kKind};
+    ObjectiveTargetTraits<RetreatTarget>::kKind,
+    ObjectiveTargetTraits<HideTarget>::kKind,
+    ObjectiveTargetTraits<SearchAreaTarget>::kKind};
 
 static_assert(
     std::variant_size_v<ObjectiveTarget> == kObjectiveTypeCount,

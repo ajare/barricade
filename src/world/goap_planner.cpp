@@ -19,6 +19,7 @@
 
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/physical_condition.hpp"
@@ -56,8 +57,10 @@ struct DoorRefLess {
 /// replacement is the only removal), the moving flag, door
 /// passability **overrides only** (absent entries evaluate against live
 /// state — the simulated state stays small regardless of blueprint size),
-/// and SIM-044's struck-entity set (the kAttack effect's resolution
-/// point — the doors map's pattern: ordered, deterministic).
+/// SIM-044's struck-entity set (the kAttack effect's resolution point —
+/// the doors map's pattern: ordered, deterministic), and SIM-045's
+/// concealment flag + searched-room set (the kHide / kSearch effects'
+/// resolution points — the struck set's pattern).
 struct SimState {
   RoomId room;
   bool moving = false;
@@ -65,6 +68,15 @@ struct SimState {
   std::set<EntityId> struck; ///< Entities this sequence has attacked
                              ///< (kAttack's +kAttacked effect; ordered —
                              ///< the determinism rule).
+  bool hidden = false;       ///< The agent is concealed (kHide's
+                             ///< +kHidden effect; initialised from the
+                             ///< planning agent's REAL ConcealmentState
+                             ///< at plan start — the simulated state
+                             ///< starts from the truth about itself).
+  std::set<RoomId> searched; ///< Rooms this sequence has searched
+                             ///< (kSearch's +kSearched effect; ordered —
+                             ///< the determinism rule, the struck set's
+                             ///< pattern).
 };
 
 /// \brief Lexicographic map comparison: \c std::map's relational operators
@@ -94,7 +106,13 @@ bool operator<(const SimState &a, const SimState &b) noexcept {
   if (doorsLess(b.doors, a.doors)) return false;
   // SIM-044: the struck set compares after the doors (std::set ships a
   // lexicographic operator< — EntityId has one, ids.hpp).
-  return a.struck < b.struck;
+  if (a.struck != b.struck) return a.struck < b.struck;
+  // SIM-045: the concealment flag compares after the struck set, the
+  // searched set last — the order is fixed and documented (the
+  // determinism rule: the state's canonical form must not depend on
+  // declaration luck; every member compares, in one fixed sequence).
+  if (a.hidden != b.hidden) return a.hidden < b.hidden;
+  return a.searched < b.searched;
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +267,16 @@ bool holdsSim(const PlanningContext &ctx, const SimState &sim,
         } else if constexpr (std::is_same_v<T, AttackedPredicate>) {
           // SIM-044: the struck set — kAttack's planner-facing effect.
           return sim.struck.count(pred.target) > 0;
+        } else if constexpr (std::is_same_v<T, HiddenPredicate>) {
+          // SIM-045: the agent's own concealment — the simulated state's
+          // flag (kHide's +kHidden effect; initialised from the REAL
+          // ConcealmentState at plan start, so an already-hidden agent's
+          // kHide goal is already satisfied).
+          return sim.hidden;
+        } else if constexpr (std::is_same_v<T, SearchedPredicate>) {
+          // SIM-045: the searched-room set — kSearch's planner-facing
+          // effect (the struck set's pattern).
+          return sim.searched.count(pred.room) > 0;
         } else if constexpr (std::is_same_v<T, KnowsAgentPredicate>) {
           // The knowledge lens: belief or nothing, never authoritative
           // state (D2).
@@ -310,11 +338,27 @@ bool preconditionsHold(const PlanningContext &ctx, const SimState &sim,
 /// polarity updates the same boolean — open's \c {+kDoorPassable,
 /// −kDoorBlocked} agree, close's mirror agrees). Ungroundable effects are
 /// skipped (fail-closed, as above); \c kAtDoor and \c kKnowsAgent carry no
-/// declared effects, and SIM-044's \c kAttacked lands on the struck set.
+/// declared effects, SIM-044's \c kAttacked lands on the struck set, and
+/// SIM-045's \c kHidden / \c kSearched land on the concealment flag and
+/// the searched-room set.
 void applyEffects(SimState &sim, ActionKind kind, const ActionParameter &param) {
   for (const ActionEffect &eff :
        kActionEffects[static_cast<std::size_t>(kind)]) {
-    const std::optional<Predicate> grounded = groundPredicate(eff.kind, param);
+    std::optional<Predicate> grounded = groundPredicate(eff.kind, param);
+    if (!grounded.has_value() &&
+        eff.kind == PredicateKind::kSearched &&
+        std::holds_alternative<NoParameter>(param)) {
+      // SIM-045: kSearch is parameterless — it searches the agent's
+      // CURRENT room (D5: the contender set is resolved at execution from
+      // the searcher's room, and the plan's kMove leg has already moved
+      // the simulated room there by the time this step applies). The
+      // +kSearched effect's room therefore binds from the simulated
+      // state — the type-matching rule has no field to fill from a
+      // NoParameter, so the grounding re-runs with the simulated room as
+      // the parameter (the shared surface stays the single grounding
+      // implementation).
+      grounded = groundPredicate(eff.kind, RoomParameter{sim.room});
+    }
     if (!grounded.has_value()) continue;
     std::visit(
         [&](const auto &pred) {
@@ -333,6 +377,19 @@ void applyEffects(SimState &sim, ActionKind kind, const ActionParameter &param) 
               sim.struck.insert(pred.target);
             } else {
               sim.struck.erase(pred.target);
+            }
+          } else if constexpr (std::is_same_v<T, HiddenPredicate>) {
+            // SIM-045: the concealment flag — kHide's declared effect
+            // (the struck set's add/remove handling mirrored: no kind
+            // declares the remove polarity today, the arm stays total).
+            sim.hidden = (eff.polarity == EffectPolarity::kAdd);
+          } else if constexpr (std::is_same_v<T, SearchedPredicate>) {
+            // SIM-045: the searched-room set — kSearch's declared
+            // effect (the struck set's add/remove handling mirrored).
+            if (eff.polarity == EffectPolarity::kAdd) {
+              sim.searched.insert(pred.room);
+            } else {
+              sim.searched.erase(pred.room);
             }
           }
           // AtDoor / KnowsAgent / SameRoomAs: no declared effects;
@@ -521,6 +578,14 @@ PlanResult runSearch(Search &search) {
   start.room = findAgent(ctx.world, ctx.planner)->room;
   const MovementState *mv = findMovement(ctx.world, ctx.planner);
   start.moving = (mv != nullptr && mv->status == MovementStatus::kMoving);
+  // SIM-045: the simulated state starts from the truth about the
+  // planner's OWN concealment (the real ConcealmentState — the
+  // findConcealment fail-safe posture: missing component reads as not
+  // hidden). An already-hidden agent's kHide goal is already satisfied
+  // (the empty-plan case, D5).
+  const ConcealmentState *concealment =
+      findConcealment(ctx.world, ctx.planner);
+  start.hidden = (concealment != nullptr && concealment->hidden);
 
   best[start] = 0.0f;
   frontier.push(Node{start, 0.0f, {}});
@@ -855,6 +920,48 @@ PlanResult GOAPPlanner::plan(const PlanningContext &context) {
     search.goal.push_back(Predicate{InRoomPredicate{destination}});
     break;
   }
+  case ObjectiveType::kHide: {
+    if (!std::holds_alternative<HideTarget>(context.target)) {
+      return invalidContext(InvalidContextReason::kTargetMismatch);
+    }
+    // SIM-045: the agent is its own target — the goal is the acting
+    // agent's own concealment state (self-state: no entity binding, no
+    // knowledge gate, no room reading). The plan is [kHide] — or empty
+    // when the agent is already hidden (the initial state's concealment
+    // flag reads the real ConcealmentState, so the already-satisfied
+    // check below answers that naturally — the kStay empty-plan
+    // sibling).
+    search.goal.push_back(Predicate{HiddenPredicate{}});
+    break;
+  }
+  case ObjectiveType::kSearchArea: {
+    if (!std::holds_alternative<SearchAreaTarget>(context.target)) {
+      return invalidContext(InvalidContextReason::kTargetMismatch);
+    }
+    // SIM-045: the searched point reduces to its containing room — the
+    // kInvestigate mapping's roomContaining validation verbatim (point
+    // outside every room → kPointOutsideRooms; a room navigation does
+    // not know → kUnknownRoom; both fail-closed, honest).
+    const std::optional<RoomId> room =
+        roomContaining(context.world,
+                       std::get<SearchAreaTarget>(context.target).point);
+    if (!room.has_value()) {
+      return invalidContext(InvalidContextReason::kPointOutsideRooms);
+    }
+    if (!context.nav.hasRoom(*room)) {
+      return invalidContext(InvalidContextReason::kUnknownRoom);
+    }
+    // No entity binding (the kAttack precedent's contrast, deliberate):
+    // the search contest picks its contenders at execution — the room's
+    // concealment population is truth, and truth is re-read at the
+    // executor, not frozen in the plan (D5). The goal is kSearch's own
+    // effect: the room has been searched; the plan composes as
+    // [kMove(room)?, kSearch] — the move leg only when the room is not
+    // the agent's (the search grounds against the simulated state, its
+    // effect binding the room the agent is in).
+    search.goal.push_back(Predicate{SearchedPredicate{*room}});
+    break;
+  }
   default:
     // kCount — the sentinel answers fail-closed, as an unsupported goal.
     return noPlan(NoPlanReason::kGoalUnsupported);
@@ -868,6 +975,12 @@ PlanResult GOAPPlanner::plan(const PlanningContext &context) {
     initial.room = agent->room;
     const MovementState *mv = findMovement(context.world, context.planner);
     initial.moving = (mv != nullptr && mv->status == MovementStatus::kMoving);
+    // SIM-045: the same own-state initialisation runSearch starts from
+    // (the concealment flag reads the REAL ConcealmentState) — the
+    // already-satisfied check must see the same truth the search does.
+    const ConcealmentState *concealment =
+        findConcealment(context.world, context.planner);
+    initial.hidden = (concealment != nullptr && concealment->hidden);
     if (goalSatisfied(context, initial, search.goal)) {
       return search.success({}, 0.0f);
     }

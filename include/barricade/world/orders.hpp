@@ -21,7 +21,10 @@
 /// the decision pipeline). \c MoveToRoom creates or modifies a
 /// \c kMoveToLocation intention (replace-or-insert, \c kPlayer source);
 /// \c StayPut cancels any in-flight movement and suspends the active
-/// primary with its plan (the \c kObjectiveSuspended composition). The
+/// primary with its plan (the \c kObjectiveSuspended composition);
+/// \c Hide (SIM-045) commits a \c kHide intention — replace-or-insert,
+/// the \c MoveToRoom treatment — with an idempotent no-op for an
+/// already-hidden character. The
 /// decision loop (SIM-028) then selects, plans and executes through the
 /// M2 chain; routing, planning and movement are the pipeline's, not the
 /// order layer's. Reachability is still answered at issue time
@@ -98,13 +101,26 @@ struct MoveToRoom {
 /// again \c kOk.
 struct StayPut {};
 
-/// \brief A player order: the closed sum of M1's order kinds.
+/// \brief Order kind: conceal the character (SIM-045 D11).
+///
+/// Player-driven concealment — the ruled character hide trigger (Q5:
+/// order only; fear-driven autonomous hiding is SIM-046's). The order
+/// commits a \c kHide intention (the acting agent hides **itself** — no
+/// target, no position; the \c StayPut{} empty-payload precedent), and
+/// the pipeline plans and executes the beat ([kHide], or empty when the
+/// character is already hidden). Idempotent: a second \c Hide on an
+/// already-hidden character is a successful no-op (\c kAlreadyTrue —
+/// the \c MoveToRoom same-room precedent).
+struct Hide {};
+
+/// \brief A player order: the closed sum of the order kinds.
 ///
 /// A type-safe variant (the \c AgentCatalog / \c AnyEvent precedent):
 /// extending the model is adding an alternative plus its translation in
 /// \c interpretOrder — the visit there is fail-closed, so a kind cannot
-/// ship without one.
-using PlayerOrder = std::variant<MoveToRoom, StayPut>;
+/// ship without one. M1 shipped move-to-room and stay; SIM-045 appended
+/// Hide.
+using PlayerOrder = std::variant<MoveToRoom, StayPut, Hide>;
 
 // ---------------------------------------------------------------------------
 // The outcome vocabulary
@@ -189,7 +205,13 @@ inline constexpr float kPlayerOrderPriority = 1.0f;
 /// supersession preserved), otherwise \c insertObjective adds it at
 /// \c kPlayerOrderPriority (else \c kSlotsFull). For \c StayPut: \c
 /// cancelMovement, then suspend the active primary and set aside its
-/// engaged plan (SIM-028 D9); idempotent.
+/// engaged plan (SIM-028 D9); idempotent. For \c Hide (SIM-045): the
+/// character's own concealment answers \c kAlreadyTrue without touching
+/// anything when it already holds; otherwise a \c kHide intention is
+/// committed — a same-type primary is replaced, otherwise \c
+/// insertObjective adds it at \c kPlayerOrderPriority (else \c
+/// kSlotsFull); no movement is cancelled (the order's goal is the
+/// agent's own state, not a new destination).
 ///
 /// Validate-first: every failure path changes no simulation state — no
 /// component change, no position write, existing movement untouched

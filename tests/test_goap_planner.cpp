@@ -738,7 +738,7 @@ TEST_CASE("Planner: plans reference the world's registry, custom definitions "
   }
 
   // A custom definition is searched like a builtin: its estimate flows
-  // into the search. A cheap custom open-door (id 7, cost 0.5) beats
+  // into the search. A cheap custom open-door (id 10, cost 0.5) beats
   // the builtin (id 2, cost 1.0) on the closed-door chain — observable
   // proof the planner iterates the registry and consumes its data.
   ActionDefinition cheap;
@@ -750,7 +750,7 @@ TEST_CASE("Planner: plans reference the world's registry, custom definitions "
   ChainWorld fx2; // both doors closed
   ActionId customId;
   REQUIRE(fx2.world.actions().add(cheap, customId) == Status::kOk);
-  REQUIRE(customId.raw() == 8); // SIM-044 grew the builtin seven
+  REQUIRE(customId.raw() == 10); // SIM-045 grew the builtin nine
 
   const RoomTarget toB2{fx2.b};
   const PlanResult r2 =

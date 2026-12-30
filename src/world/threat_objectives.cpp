@@ -8,6 +8,7 @@
 
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/world/character.hpp" // findAgent, findCharacter
+#include "barricade/world/concealment.hpp" // findConcealment (SIM-045)
 #include "barricade/world/knowledge.hpp" // knowledge queries
 #include "barricade/world/threat.hpp"    // findThreatDefinition, ThreatState
 #include "barricade/world/world_state.hpp"
@@ -349,6 +350,133 @@ void retreatTarget(const WorldState &world, ThreatId threat,
       GenerationRuleId::kRetreatTarget});
 }
 
+/// Search hidden (SIM-045): a fresh belief about a live character
+/// believed to be in the threat's OWN room whose most recent observation
+/// is older than \c kSearchSightGap — the character has gone unseen —
+/// \c kSearchArea at the belief's \c lastKnownPosition. Gated
+/// \c canSearch ("permissions, never obligations": unset degrades
+/// silently).
+///
+/// Mirrors \c searchLastKnown's body — the same gates (definition, the
+/// capability gate, own knowledge, own state, the self-skip, the
+/// \c findCharacter target gate, the freshness gate, the lowest-token
+/// qualifier, zero or one candidate, own knowledge only) — with the
+/// room check INVERTED (believed HERE — \c searchLastKnown owns the
+/// elsewhere case) and the trigger extended with the **unobserved gap**
+/// (SIM-045 D8): the entry's \c lastObserved older than \c
+/// kSearchSightGap → the threat has lost sight of the target → the
+/// search owns the case; pursued/attacked own the visible case. The age
+/// comparison mirrors \c factIsStale's posture verbatim (strictly past).
+/// The emitted point is the belief's \c lastKnownPosition — the
+/// rule's grounding input (the knowledge layer's consumer contract:
+/// belief only, never the target's authoritative position, SIM-041).
+void searchHidden(const WorldState &world, ThreatId threat,
+                  std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return; // Fail-closed: no definition, no rules.
+  }
+  if (!def->properties.capabilities.canSearch) {
+    return; // Capability gate: the threat does not search.
+  }
+  const KnowledgeBase *kb = findKnowledge(world, threat);
+  if (kb == nullptr) {
+    return; // No knowledge: no beliefs, nothing to search for.
+  }
+  const AgentState *self = findAgent(world, threat);
+  if (self == nullptr) {
+    return; // Defensive: a walked threat always carries AgentState.
+  }
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kSearchHidden);
+  for (const auto &[token, entry] : kb->known) {
+    if (token == EntityId(threat)) {
+      continue; // Self.
+    }
+    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+      continue; // Not a live character.
+    }
+    // Freshness gate: act on fresh belief only (the SIM-020 D5
+    // discipline) — kRoom is the trigger fact the same-room split reads.
+    if (factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+      continue; // Stale: pruned territory, not a search trigger.
+    }
+    if (entry.lastKnownRoom != self->room) {
+      continue; // Believed elsewhere: searchLastKnown's domain.
+    }
+    // The unobserved-gap gate (SIM-045 D8): the target's most recent
+    // observation is this old or older → the threat has lost sight of
+    // it → search owns the case; pursue/attack own the visible case
+    // (observed within the gap). Strictly-past comparison — the
+    // factIsStale posture verbatim.
+    if ((world.now() - entry.lastObserved) <= kSearchSightGap) {
+      continue; // Observed recently: the visible case.
+    }
+    out.push_back(ObjectiveCandidate{
+        rule.definition, SearchAreaTarget{entry.lastKnownPosition},
+        rule.priority * objectiveScale(*def, rule.definition.type),
+        GenerationRuleId::kSearchHidden});
+    return; // Zero or one: the lowest-token qualifying character.
+  }
+}
+
+/// Hide self (SIM-045): \c kHide — lurk — when nothing fresher wants
+/// the threat and it is not already concealed. Gated \c canHide (the
+/// reserved capability's consumer, SIM-039: "The threat may conceal
+/// itself (SIM-045)").
+///
+/// Mirrors \c guardLocation's body — the negative trigger (no fresh
+/// character belief — pursue/investigate/search/attack own every fresher
+/// case) with the \c canHide gate in place of \c canGuard, plus the
+/// **own-concealment gate** (the retreatFrom precedent — the rule reads
+/// the threat's OWN state, never another agent's): already concealed →
+/// the premise fails, no churn (a hidden threat has nothing to want —
+/// the kRetreat record's posture). The kb-null handling mirrors
+/// \c guardLocation exactly: no knowledge base is trivially no fresh
+/// belief, and the negative trigger holds.
+void hideSelf(const WorldState &world, ThreatId threat,
+              std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return; // Fail-closed: no definition, no rules.
+  }
+  if (!def->properties.capabilities.canHide) {
+    return; // Capability gate: the threat does not hide.
+  }
+  // The own-concealment gate: findConcealment resolves the threat's OWN
+  // component (the fail-safe posture — missing reads as not hidden, and
+  // a missing component cannot suppress the rule).
+  const ConcealmentState *concealment = findConcealment(world, threat);
+  if (concealment != nullptr && concealment->hidden) {
+    return; // Already concealed: the premise fails (no churn).
+  }
+  const KnowledgeBase *kb = findKnowledge(world, threat);
+  if (kb != nullptr) {
+    for (const auto &[token, entry] : kb->known) {
+      if (token == EntityId(threat)) {
+        continue; // Self.
+      }
+      if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+        continue; // Not a character: beliefs about other threats do not
+                  // suppress hiding.
+      }
+      if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+        return; // A fresh character belief: something fresher wants the
+                // threat (pursue/investigate/search/attack); the lurk
+                // stands down.
+      }
+    }
+  }
+  // No fresh character belief — or no knowledge base at all, which is
+  // trivially no fresh belief (the guardLocation posture, mirrored
+  // exactly): the negative trigger holds, so lurk.
+  const GenerationRule &rule = generationRuleFor(GenerationRuleId::kHideSelf);
+  out.push_back(ObjectiveCandidate{
+      rule.definition, HideTarget{},
+      rule.priority * objectiveScale(*def, rule.definition.type),
+      GenerationRuleId::kHideSelf});
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch: fixed table order (the character dispatcher's shape)
 // ---------------------------------------------------------------------------
@@ -356,14 +484,17 @@ void retreatTarget(const WorldState &world, ThreatId threat,
 /// Consult the threat rules over one threat's state and beliefs; append
 /// every produced candidate.
 ///
-/// Fixed order — pursue, investigate, search, guard, attack, retreat
-/// (SIM-044 appends the last two, keeping the deterministic order: the
+/// Fixed order — pursue, investigate, search, guard, attack, retreat,
+/// searchHidden, hideSelf (SIM-044 appended the attack/retreat pair,
+/// SIM-045 the search/hide pair, keeping the deterministic order: the
 /// enum's order). Dispatch order is enum order, and the within-run dedup
 /// is first-wins per type: when a disturbance candidate and a search
 /// candidate coexist (both \c kInvestigate), the disturbance wins the
 /// shared slot — consistent with their priorities (0.6 > 0.5) and with
 /// the reading that a heard disturbance is the more immediate signal
-/// (sim-042 proposal D3.1).
+/// (sim-042 proposal D3.1). The SIM-045 pair shares no type with the
+/// earlier rules (kSearchArea vs the pair's kInvestigate; kHide is new)
+/// — no new dedup interaction.
 void generateThreatCandidates(const WorldState &world, ThreatId threat,
                               std::vector<ObjectiveCandidate> &out) {
   pursueTarget(world, threat, out);
@@ -372,6 +503,8 @@ void generateThreatCandidates(const WorldState &world, ThreatId threat,
   guardLocation(world, threat, out);
   attackTarget(world, threat, out);
   retreatTarget(world, threat, out);
+  searchHidden(world, threat, out);
+  hideSelf(world, threat, out);
 }
 
 } // namespace

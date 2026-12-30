@@ -8,9 +8,11 @@
 
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp" // findConcealment (SIM-045)
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/objective_manager.hpp"
 #include "barricade/world/threat.hpp" // findThreatDefinition, findThreat
+#include "barricade/world/threat_objectives.hpp" // kSearchSightGap (SIM-045)
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
@@ -500,6 +502,96 @@ bool rulePremiseHolds(const WorldState &world, AgentId agent,
       }
       if (findCharacter(world, CharacterId(retreat->entity.raw())) == nullptr) {
         return false; // The record's target is not a live character.
+      }
+      return true;
+    }
+    case GenerationRuleId::kSearchHidden: {
+      // SIM-045: mirrors the rule body's gates — canSearch (the
+      // capability is part of the trigger, the kAttackTarget posture),
+      // a live character, a fresh kRoom belief, the believed room still
+      // the agent's own, and the unobserved gap. The position-match scan
+      // is the kSearchLastKnown premise's shape (the candidate's point
+      // is the belief's lastKnownPosition, exact value match).
+      //
+      // The gap re-check runs at COLLECTION time — a turn after the rule
+      // body fired it — and reads the SAME constant (kSearchSightGap,
+      // threat_objectives.hpp: the two consumers are one trigger's two
+      // measurement points, D8's recorded edge). The age only grows
+      // between the two readings (no observation refreshes a concealed
+      // target's record), so a produced candidate passes unless the
+      // belief itself moved — the re-check stays honest either way.
+      const SearchAreaTarget *area =
+          std::get_if<SearchAreaTarget>(&candidate.target);
+      if (area == nullptr) {
+        return false; // Wrong payload kind: malformed, fail-closed.
+      }
+      const ThreatDefinition *def =
+          findThreatDefinition(world, ThreatId(agent.raw()));
+      if (def == nullptr || !def->properties.capabilities.canSearch) {
+        return false;
+      }
+      const AgentState *self = findAgent(world, agent);
+      if (self == nullptr) {
+        return false;
+      }
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return false;
+      }
+      for (const auto &[token, entry] : kb->known) {
+        if (token == EntityId(agent)) {
+          continue; // Self: malformed, the same posture.
+        }
+        if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+          continue; // Not a live character: the rule's gate.
+        }
+        if (entry.lastKnownPosition != area->point) {
+          continue; // Not the candidate's belief record.
+        }
+        if (factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+          continue; // Stale: the trigger lapsed.
+        }
+        if (entry.lastKnownRoom != self->room) {
+          continue; // Believed elsewhere: searchLastKnown's domain.
+        }
+        if ((world.now() - entry.lastObserved) <= kSearchSightGap) {
+          continue; // Observed within the gap: the visible case.
+        }
+        return true;
+      }
+      return false;
+    }
+    case GenerationRuleId::kHideSelf: {
+      // SIM-045: mirrors the rule body — canHide (the capability is part
+      // of the trigger), the negative trigger (no fresh character belief
+      // exists — the kGuardLocation premise's shape), and the
+      // own-concealment gate (the threat is not already hidden — the
+      // retreatFrom precedent: the rule reads the agent's OWN state).
+      // The candidate carries no target data (HideTarget is empty), so
+      // the premise IS the trigger, re-measured.
+      const ThreatDefinition *def =
+          findThreatDefinition(world, ThreatId(agent.raw()));
+      if (def == nullptr || !def->properties.capabilities.canHide) {
+        return false;
+      }
+      const ConcealmentState *concealment = findConcealment(world, agent);
+      if (concealment != nullptr && concealment->hidden) {
+        return false; // Already concealed: the premise fails.
+      }
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return true; // No knowledge: trivially no fresh belief.
+      }
+      for (const auto &[token, entry] : kb->known) {
+        if (token == EntityId(agent)) {
+          continue; // Self: not a character belief.
+        }
+        if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+          continue; // Not a character.
+        }
+        if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+          return false; // A fresh character belief: the trigger lapsed.
+        }
       }
       return true;
     }

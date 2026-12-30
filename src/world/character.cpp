@@ -7,6 +7,7 @@
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/blueprint.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/perception.hpp"
@@ -81,6 +82,13 @@ Status spawnCharacter(WorldState &world, AgentDefinitionId definition,
   world.entities().enttRegistry().emplace<MovementState>(entity);
   world.entities().enttRegistry().emplace<Senses>(
       entity, Senses{{ObservationKind::kSameRoom}, {}});
+  // SIM-045: the ConcealmentState is attached here and never detached
+  // (the Senses/MovementState precedent): always attached, default NOT
+  // hidden — spawning is not hiding. Concealment is runtime state: the
+  // kHide action's completion sets it, and the three reveal paths
+  // (concealment.hpp — room-changing movement, a landed attack, a
+  // successful search) clear it.
+  world.entities().enttRegistry().emplace<ConcealmentState>(entity);
   // SIM-014: the empty KnowledgeBase is attached here and never detached
   // (the Senses/MovementState precedent). It is updated only by the
   // installed knowledge subscriber (installKnowledge) — perception

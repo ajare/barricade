@@ -13,9 +13,11 @@
 // visibility lag (D8) is uniform. SIM-044's kAttack resolution adds the
 // codebase's first production RNG draw — the seeded hit check from the
 // executor's own stream (kAttackStreamKey; the SIM-006
-// stream-independence property). The same setup plus the same operation
-// journal (and the same master seed) yields identical state and an
-// identical event stream.
+// stream-independence property); SIM-045's kSearch resolution adds the
+// second — the seeded contest roll from kSearchStreamKey, drawn once per
+// resolution and only when a concealed contender exists. The same setup
+// plus the same operation journal (and the same master seed) yields
+// identical state and an identical event stream.
 //
 // Include discipline (plan_manager.cpp's): the catalog (events.hpp) and the
 // evaluation surface (predicate_eval.hpp) live here, not in the header;
@@ -27,6 +29,7 @@
 
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/knowledge.hpp"
@@ -42,6 +45,7 @@
 #include <entt/entity/registry.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <optional>
@@ -73,6 +77,44 @@ inline constexpr RelationshipValue kAttackHostilityDelta = 5;
 /// flagged for SIM-063): an attack lowers the attacked character's trust
 /// in its attacker by this much, hit or miss.
 inline constexpr RelationshipValue kAttackTrustLoss = 5;
+
+// ---------------------------------------------------------------------------
+// SIM-045: the search resolution's isolated constants (flagged, the
+// kAttackStreamKey posture — SIM-063's archetypes tune them)
+// ---------------------------------------------------------------------------
+
+/// The search stream's key (SIM-045 — the codebase's SECOND production
+/// RNG consumer). The SIM-006 convention: an \c inline constexpr key
+/// adjacent to the system that draws, so the stream's provenance is
+/// visible at the call site and the stream-independence property holds
+/// (the search's draws never affect any other stream — the attack's
+/// draws included). Arbitrary constant, chosen once and documented (the
+/// kAttackStreamKey precedent).
+inline constexpr std::uint64_t kSearchStreamKey = 0x045000045ULL;
+
+/// The search's base contest chance (SIM-045 — isolated placeholder,
+/// flagged for SIM-063): the seeded roll's baseline before the three
+/// attribute terms. Neutral/neutral/neutral is \c × 1.0f on every term,
+/// so the neutral contest is exactly this constant.
+inline constexpr float kSearchBaseChance = 0.5f;
+
+/// How much the searcher's awareness shifts the contest chance (SIM-045
+/// — isolated placeholder, flagged for SIM-063): the centred multiplier
+/// \c (1 + (a − 0.5) × 2 × this) — neutral (0.5) is \c × 1.0f exactly
+/// (the \c kAwarenessRangeWeight shape).
+inline constexpr float kSearchAwarenessWeight = 0.3f;
+
+/// How much the contender's stealth shifts the contest chance (SIM-045 —
+/// isolated placeholder, flagged for SIM-063): the inverted centred
+/// multiplier \c (1 − (s − 0.5) × 2 × this) — neutral is \c × 1.0f
+/// exactly (the \c kStealthVisibilityWeight shape).
+inline constexpr float kSearchStealthWeight = 0.3f;
+
+/// How much the contender's agility shifts the contest chance (SIM-045 —
+/// isolated placeholder, flagged for SIM-063): the inverted centred
+/// multiplier \c (1 − (g − 0.5) × 2 × this) — neutral is \c × 1.0f
+/// exactly.
+inline constexpr float kSearchAgilityWeight = 0.3f;
 
 // ---------------------------------------------------------------------------
 // Enumeration (the objective_generation / movement precedent)
@@ -241,6 +283,23 @@ bool isSatisfied(const WorldState &world, AgentId agent,
     // (the completion's damage), not by a state predicate already
     // holding; a repeated swing is a fresh attack, not a skip.
     return false;
+  case ActionKind::kHide: {
+    // SIM-045: satisfied iff the agent's ConcealmentState already says
+    // hidden — the already-hidden skip (the step's goal is true; no
+    // re-hide runs). The skip is the standard satisfaction shape:
+    // startNext advances the step with **no action events** (nothing was
+    // run). A missing component (entt-seam injection only) answers NOT
+    // hidden: the action runs, and the completion's write degrades
+    // fail-safe.
+    const ConcealmentState *concealment = findConcealment(world, agent);
+    return concealment != nullptr && concealment->hidden;
+  }
+  case ActionKind::kSearch:
+    // SIM-045: never satisfied — the goal is achieved by RESOLUTION
+    // (the seeded contest), not by a state predicate already holding
+    // (the kAttack precedent); a repeated search is a fresh contest,
+    // not a skip.
+    return false;
   case ActionKind::kCount:
     break; // Sentinel: never a real kind.
   }
@@ -249,7 +308,7 @@ bool isSatisfied(const WorldState &world, AgentId agent,
 
 // ---------------------------------------------------------------------------
 // SIM-044: the attack resolution (the completion point's kind-aware block,
-// proposal D2 — the executor's ONLY kind-aware site)
+// proposal D2; SIM-045 appends the kSearch sibling — resolveSearch below)
 // ---------------------------------------------------------------------------
 
 /// The resolution's verdict: \c kResolved (the writes landed and
@@ -317,6 +376,21 @@ AttackResolutionOutcome resolveAttack(WorldState &world, AgentId attacker,
   if (hit) {
     static_cast<void>(applyConditionDelta(
         world, target, PhysicalDimension::kHealth, -damage));
+    // SIM-045 — a landed blow blows cover; a miss leaves concealment
+    // intact (concealment.hpp's reveal path 2). The reveal is a write,
+    // so it lands here with the other resolution writes — before the
+    // AttackResolved publication (the house order). The component
+    // resolver answers null fail-safe (entt-seam injection only — both
+    // spawn paths attach it): nothing to reveal, the resolution carries
+    // on.
+    entt::entity targetEntity{};
+    if (EntityRegistry::tokenToEntt(EntityId(target), targetEntity)) {
+      if (ConcealmentState *concealment =
+              world.entities().enttRegistry().try_get<ConcealmentState>(
+                  targetEntity)) {
+        concealment->hidden = false;
+      }
+    }
   }
   // (e) Producers (Q2-A) — the character target ONLY (the producers are
   //     character-side components; a non-character target takes damage
@@ -370,6 +444,169 @@ AttackResolutionOutcome resolveAttack(WorldState &world, AgentId attacker,
   //     (hit = false, damage 0 — the attack resolved).
   world.events().publish(AttackResolved{attacker, target, hit, damage});
   return AttackResolutionOutcome::kResolved;
+}
+
+// ---------------------------------------------------------------------------
+// SIM-045: the search resolution (the completion point's second kind-aware
+// block — the resolveAttack template)
+// ---------------------------------------------------------------------------
+
+/// \brief Apply one search's resolution, in SIM-045's fixed order: the
+/// searcher's own room, the concealed-contender filter (the observables
+/// seam, ascending token order), ONE contender (the first — lowest
+/// token), the attribute-driven contest chance, the seeded roll, the
+/// reveal + observation on success, and the \c SearchResolved publication.
+/// The caller always completes the record afterwards: every outcome
+/// publishes (found / missed / no concealed contender) — there is no
+/// executor-precise failure shape here (an unresolvable searcher and an
+/// empty room both resolve \c kNoConcealed). The resolution's writes
+/// precede \c ActionCompleted (the \c AttackResolved precedent).
+///
+/// The same-room filter is **resolution-time truth, not AI detection**:
+/// the contender's authoritative room is re-read through \c findAgent
+/// (the \c resolveAttack authoritative-recheck precedent) — a search
+/// finds who is actually there, whatever the searcher believes. ONE
+/// contender per resolution — the first (lowest token): a success reveals
+/// it, dropping it out of the concealed set, so later searches contest
+/// the next concealed agent in token order; a miss leaves the contender
+/// hidden (the contest may repeat against the same agent).
+void resolveSearch(WorldState &world, AgentId searcher) {
+  // (a) The searcher's own room (own state — findAgent, the agent-scoped
+  //     resolver). Unresolvable (the world moved under the step): nothing
+  //     can share "the searcher's room" — the kNoConcealed outcome below.
+  const AgentState *searcherState = findAgent(world, searcher);
+
+  // (b) Contenders: the observables seam (R1 — ascending token order by
+  //     construction), filtered to the entities that are not the
+  //     searcher, share the searcher's room (the authoritative
+  //     findAgent re-check above — resolution-time truth, not AI
+  //     detection), and are concealed (findConcealment → hidden; a
+  //     missing component answers NOT hidden — fail-safe, the gate's
+  //     posture). The first match is THE contender: one per resolution.
+  EntityId contender = invalidId<EntityId>();
+  if (searcherState != nullptr) {
+    for (const EntityId candidate : findObservables(world)) {
+      if (candidate == EntityId(searcher)) {
+        continue; // Self-searching is not a contest.
+      }
+      const AgentState *candidateState = findAgent(world, candidate);
+      if (candidateState == nullptr) {
+        continue; // Defensive: the seam answers observable entities only.
+      }
+      if (candidateState->room != searcherState->room) {
+        continue; // Resolution-time same-room truth.
+      }
+      const ConcealmentState *concealment =
+          findConcealment(world, candidate);
+      if (concealment == nullptr || !concealment->hidden) {
+        continue; // Not concealed: not a contender.
+      }
+      contender = candidate;
+      break; // The first (lowest token): ONE contender per resolution.
+    }
+  }
+
+  // (c) No concealed contender: the kNoConcealed outcome — \c target is
+  //     the invalid AgentId marker (the payload doc's contract). NO draw
+  //     is made: a stream's draws depend on the draw count (SIM-006), so
+  //     drawing for an empty room would shift every later draw of the
+  //     stream; the contest draws only when there is someone to contest
+  //     (determinism holds — the draw script is a function of the world,
+  //     not of the walk's length).
+  if (!contender.valid()) {
+    world.events().publish(
+        SearchResolved{searcher, invalidId<AgentId>(), false,
+                       SearchOutcomeReason::kNoConcealed});
+    return;
+  }
+
+  // (d) The contest chance: base × the searcher's awareness term × the
+  //     contender's stealth term × the contender's agility term — the
+  //     centred-multiplier shape of the detection family
+  //     (effectiveRangeFrom's pattern), each fraction sanitised through
+  //     attributeFractionNormalised (non-finite → neutral 0.5 — the
+  //     fail-closed normaliser; an unresolvable definition is average,
+  //     never extreme) and the arithmetic order fixed (determinism). At
+  //     neutral/neutral/neutral every term is × 1.0f exactly, so the
+  //     neutral contest is kSearchBaseChance bit-for-bit.
+  const std::array<float, kAttributeCount> searcherFractions =
+      attributeFractionsOf(world, searcher);
+  const std::array<float, kAttributeCount> contenderFractions =
+      attributeFractionsOf(world, contender);
+  const float awareness = attributeFractionNormalised(
+      searcherFractions[static_cast<std::size_t>(AttributeKind::kAwareness)]);
+  const float stealth = attributeFractionNormalised(
+      contenderFractions[static_cast<std::size_t>(AttributeKind::kStealth)]);
+  const float agility = attributeFractionNormalised(
+      contenderFractions[static_cast<std::size_t>(AttributeKind::kAgility)]);
+  const float awarenessTerm =
+      1.0f + (awareness - 0.5f) * 2.0f * kSearchAwarenessWeight;
+  const float stealthTerm =
+      1.0f - (stealth - 0.5f) * 2.0f * kSearchStealthWeight;
+  const float agilityTerm =
+      1.0f - (agility - 0.5f) * 2.0f * kSearchAgilityWeight;
+  float chance = kSearchBaseChance * awarenessTerm * stealthTerm * agilityTerm;
+  // The clamp: chance() degrades gracefully per its contract (p ≤ 0
+  // always misses, p ≥ 1 always hits), but the clamped value is what the
+  // seeded roll consumes AND what the observation's confidence records
+  // — an out-of-range probability must not ride out as a confidence
+  // either (the weights are placeholders: extreme attribute extremes
+  // could push the raw product past a bound until SIM-063 tunes).
+  if (chance < 0.0f) {
+    chance = 0.0f;
+  } else if (chance > 1.0f) {
+    chance = 1.0f;
+  }
+
+  // (e) The seeded roll — ONE draw (SIM-006's stream-independence: this
+  //     stream's draws never affect any other stream — the attack's
+  //     included).
+  const bool found = world.random().stream(kSearchStreamKey).chance(chance);
+
+  if (found) {
+    // (f) Success: cover blown — the contender's hidden flag clears
+    //     (concealment.hpp's reveal path 3). The write precedes the
+    //     publications (the house order). The component resolver answers
+    //     null fail-safe (entt-seam injection only — both spawn paths
+    //     attach it): nothing to reveal, the resolution still records
+    //     the find.
+    entt::entity contenderEntity{};
+    if (EntityRegistry::tokenToEntt(contender, contenderEntity)) {
+      if (ConcealmentState *concealment =
+              world.entities().enttRegistry().try_get<ConcealmentState>(
+                  contenderEntity)) {
+        concealment->hidden = false;
+      }
+    }
+    // The observation — the ONE observation channel: observer=searcher,
+    // observed=contender, the contender's ACTUAL current position
+    // (findAgent — resolution-time truth; the defensive null is
+    // unreachable — the contender resolved moments ago inside this
+    // resolution), time = world.now(), confidence = the contest chance
+    // (the graded-confidence field's first grader — the field existed
+    // for exactly this, perception.hpp's R5 placeholder), reason =
+    // kSameRoom. NO ThreatDetected rides out: recognition stays
+    // perception's job (SIM-040 D8); future fear wiring may subscribe to
+    // the search event instead (the recorded seam).
+    const AgentState *contenderState = findAgent(world, contender);
+    if (contenderState != nullptr) {
+      world.events().publish(ObservationMade{Observation{
+          searcher, contender, contenderState->room,
+          contenderState->position, world.now(), chance,
+          ObservationKind::kSameRoom}});
+    }
+    // The raw() domain exit (the resolveAttack precedent): the seam's
+    // EntityId re-tags into the executor's AgentId domain for the
+    // payload — the lookup, not the tag, decided it is an agent.
+    world.events().publish(SearchResolved{
+        searcher, AgentId(contender.raw()), true, SearchOutcomeReason::kFound});
+    return;
+  }
+
+  // (g) Miss: the contender stays hidden; the search resolved anyway
+  //     (the record publishes — a miss is an outcome, not a failure).
+  world.events().publish(SearchResolved{
+      searcher, AgentId(contender.raw()), false, SearchOutcomeReason::kMissed});
 }
 
 // ---------------------------------------------------------------------------
@@ -614,8 +851,11 @@ void ActionExecutor::tryCompleteTimed(WorldState &world,
   // the kind-aware site the ticket adds, the only reader of threat
   // content); a rejection is the same
   // executor-precise failure shape, with kTargetUnavailable separating
-  // "the world moved under the swing" from body refusal (D8). kWait has
-  // no transition and completes directly.
+  // "the world moved under the swing" from body refusal (D8). SIM-045's
+  // kHide is a state write (the ConcealmentState set — no domain event,
+  // no failure shape) and kSearch applies the search resolution block
+  // (every outcome publishes SearchResolved; the completion always
+  // follows). kWait has no transition and completes directly.
   if (record.kind == ActionKind::kAttack) {
     const EntityParameter *param =
         std::get_if<EntityParameter>(&record.parameter);
@@ -641,6 +881,28 @@ void ActionExecutor::tryCompleteTimed(WorldState &world,
     case AttackResolutionOutcome::kResolved:
       break; // The resolution's writes precede ActionCompleted (D2 step 8).
     }
+  } else if (record.kind == ActionKind::kHide) {
+    // SIM-045: the completion sets the agent's ConcealmentState — the
+    // state write first, then the lifecycle event (the house order;
+    // finishComplete's ActionCompleted follows). No domain event for
+    // hide: the state change + ActionCompleted are the record. A missing
+    // component (entt-seam injection only — both spawn paths attach it)
+    // degrades fail-safe: nothing to conceal, the completion carries on.
+    entt::entity entity{};
+    if (EntityRegistry::tokenToEntt(EntityId(agent), entity)) {
+      if (ConcealmentState *concealment =
+              world.entities().enttRegistry().try_get<ConcealmentState>(
+                  entity)) {
+        concealment->hidden = true;
+      }
+    }
+  } else if (record.kind == ActionKind::kSearch) {
+    // SIM-045: the search resolution — the kind-aware block the
+    // resolveAttack template. Every outcome publishes SearchResolved
+    // (the resolution's writes precede the event, the event precedes
+    // ActionCompleted — the house order); there is no executor-precise
+    // failure shape, so the completion always follows.
+    resolveSearch(world, agent);
   } else if (record.kind == ActionKind::kOpenDoor ||
              record.kind == ActionKind::kCloseDoor) {
     const DoorParameter *param = std::get_if<DoorParameter>(&record.parameter);

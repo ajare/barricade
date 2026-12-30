@@ -44,7 +44,7 @@ follows automatically.
 | `kIntelligence` | SIM-036 (shipped): search reach — shrink-only plan bounds, *not* specialised skill success |
 | `kAwareness` | SIM-036 (shipped): widens the detection range (the knowledge-staleness seam is deferred — SIM-036 proposal D10) |
 | `kStrength` | SIM-036 (shipped): exertion scaling at the condition mutation path — feasibility follows indirectly through the unchanged gate |
-| `kAgility` | SIM-036 (shipped): movement speed; evasion is recorded, not built (SIM-045) |
+| `kAgility` | SIM-036 (shipped): movement speed; SIM-045 (shipped): the search contest's defender term — evasion's hook spent (the dodge-roll shape was ruled out, Q4-A) |
 | `kStealth` | SIM-036 (shipped): shrinks the detection range; the noise half waits for a noise model |
 | `kLeadership` | SIM-036 (shipped): strengthens the benefit raw of social goal types (today `kFollow`). SIM-035 shipped the relationship data model; SIM-050 (group cohesion) remains a candidate |
 

@@ -29,13 +29,16 @@ The order model is a closed `std::variant`:
 |---|---|---|
 | `MoveToRoom` | `RoomId room` | reach the room: commit a `kMoveToLocation` intention toward it (replace-or-insert, `kPlayer` source, `kPlayerOrderPriority`) |
 | `StayPut` | — | hold position: cancel any in-flight movement; suspend the active primary with its plan; idempotent |
+| `Hide` *(SIM-045)* | — | conceal yourself: commit a `kHide` intention (the character hides **itself** — no target, the `Hide{}` payload is empty); idempotent `kAlreadyTrue` when already hidden; no `cancelMovement` (below) |
 
-Both are pure value data — a room id, nothing else — which is what maps
-each kind 1:1 onto an objective target type (`RoomTarget`; follow —
-deferred to the objective layer, SIM-017/024 — carries an `EntityTarget`)
-and makes the model extensible: a new order kind (investigate;
-avoid-area) is one new alternative plus one translation case, enforced at
-compile time by the fail-closed visit.
+All three are pure value data — a room id, or nothing else — which is what
+maps the first two kinds 1:1 onto objective target types (`RoomTarget`;
+follow — deferred to the objective layer, SIM-017/024 — carries an
+`EntityTarget`) and makes the model extensible: a new order kind
+(investigate; avoid-area) is one new alternative plus one translation
+case, enforced at compile time by the fail-closed visit. SIM-045 exercised
+the recipe: `Hide` is the third alternative, its translation the
+`kHide` commit (objective.hpp's payload half shipped with SIM-045).
 
 ## The interpreter
 
@@ -76,6 +79,27 @@ idle one — then, if the agent holds an active primary objective, it is
 suspended (slot-retaining, no cascade) and its engaged plan is set aside
 (`PlanInterruptReason::kObjectiveSuspended`). No `kStay` objective is
 created; a second `StayPut` is again `kOk`.
+
+For `Hide` (SIM-045 D11): idempotent no-op first — a character whose
+`ConcealmentState` already says hidden answers `kAlreadyTrue`, touching
+nothing (no objective churn, no event; the `MoveToRoom` same-room
+precedent; `findConcealment`'s fail-safe posture keeps the check honest
+for the entt seam's component-less injections). Otherwise the commit
+mirrors `MoveToRoom`'s replace-or-insert treatment exactly: a same-type
+(`kHide`) primary is replaced (`replaceObjective`, make-before-break; the
+displaced abandons `kSuperseded`), anything else inserts at
+`kPlayerOrderPriority` (1.0 — the player's order, SIM-028 D6); a full set
+answers `kSlotsFull` (reported). The committed definition is authored
+ad-hoc like `MoveToRoom`'s (no catalog): `kPersistent` — the player's
+intention survives plan failure and interruption (the generation rule's
+`kTransient` is the *self-generated* lurk beat's policy, SIM-045 D7 —
+the order's commitment is the player's); zero seeds (scoring reads the
+explicit channel, never the seed). **No `cancelMovement`**: `MoveToRoom`'s
+replace path cancels because the superseded order's *walk* is obsolete; a
+`kHide` primary never walks, and an insert leaves any in-flight movement
+to the pipeline's selection and validity. The plan the pipeline lays is
+`[kHide]` — or empty when the agent is already hidden by the time the
+plan runs (the goal mapping reads the real concealment state).
 
 The hold is *kept* by the decision loop's hold check
 ([decision-loop.md](decision-loop.md)'s unit of work, step 0): while the
@@ -164,9 +188,11 @@ event logs — pinned by `tests/test_orders.cpp`.
 ## References
 
 - Ticket: [#15 — SIM-015](https://github.com/ajare/barricade/issues/15);
-  SIM-028 (the rewire)
+  SIM-028 (the rewire); SIM-045 (the `Hide` order)
 - Proposals: `docs/proposals/sim-015-player-movement-orders.md`;
-  `docs/proposals/sim-028-integration.md`
+  `docs/proposals/sim-028-integration.md`;
+  `docs/proposals/sim-045-hiding-and-detection.md` (D11 — the order and
+  its idempotent no-op)
 - Tests: `tests/test_orders.cpp` (tag `[orders]`)
 - Related: [decision-loop.md](decision-loop.md) (the pipeline that
   executes committed intentions), [objectives.md](objectives.md) (what

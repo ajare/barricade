@@ -331,12 +331,12 @@ constexpr float exertionScale(float strengthFraction) noexcept {
 ///   by \c ActionKind (completeness-asserted).
 ///
 /// The declaration of **which actions the rule can refuse**: the physically
-/// exerting five — move, openDoor, closeDoor, follow, attack — are gated;
-/// \c kWait (the timing sink) and \c kStop (a synchronous cancel) involve
-/// no exertion and are never refused (SIM-032 Q2; SIM-044 D1 extends the
-/// exerting set with the strike). The table lives here — with the rule that
-/// reads it — so the planner and the executor hold no kind lists of their
-/// own.
+/// exerting kinds — move, openDoor, closeDoor, follow, attack (SIM-044
+/// D1), and SIM-045's hide/search, which declare fatigue costs like every
+/// exerting kind — are gated; \c kWait (the timing sink) and \c kStop (a
+/// synchronous cancel) involve no exertion and are never refused (SIM-032
+/// Q2). The table lives here — with the rule that reads it — so the
+/// planner and the executor hold no kind lists of their own.
 inline constexpr bool kActionConditionGated[] = {
     /* kMove      */ true,
     /* kOpenDoor  */ true,
@@ -344,7 +344,9 @@ inline constexpr bool kActionConditionGated[] = {
     /* kWait      */ false,
     /* kFollow    */ true,
     /* kStop      */ false,
-    /* kAttack    */ true};
+    /* kAttack    */ true,
+    /* kHide      */ true,
+    /* kSearch    */ true};
 
 static_assert(std::size(kActionConditionGated) == kActionKindCount,
               "every ActionKind must have exactly one entry in "
@@ -436,6 +438,22 @@ inline constexpr ConditionEffect kFollowConditionEffects[] = {
 inline constexpr ConditionEffect kAttackConditionEffects[] = {
     {PhysicalDimension::kFatigue, 3}};
 
+/// \brief kHide's effects: settling into cover tires a little (SIM-045).
+///
+/// Placeholder, flagged for SIM-063's archetype tuning (the
+/// kAttackConditionEffects precedent): the concealment crouch strains
+/// differently from the strike — the value is tuning, not structure.
+inline constexpr ConditionEffect kHideConditionEffects[] = {
+    {PhysicalDimension::kFatigue, 1}};
+
+/// \brief kSearch's effects: hunting eyes tires more (SIM-045).
+///
+/// Placeholder, flagged for SIM-063 (the same posture): actively scanning
+/// a room for concealed agents costs more than settling into cover, less
+/// than swinging.
+inline constexpr ConditionEffect kSearchConditionEffects[] = {
+    {PhysicalDimension::kFatigue, 2}};
+
 /// \brief Effects per action kind, indexed by \c ActionKind
 ///   (completeness-asserted).
 ///
@@ -443,8 +461,10 @@ inline constexpr ConditionEffect kAttackConditionEffects[] = {
 /// existing constants to derive them from, and tuning is gameplay's call.
 /// \c kWait and \c kStop declare nothing: recovery policy has no ticket
 ///   (Q4 — restoration is SIM-051's territory), and an instantaneous
-///   cancel is no exertion. The executor applies this table at successful
-///   completion only; failed and interrupted steps apply nothing.
+///   cancel is no exertion. SIM-045's \c kHide / \c kSearch declare the
+///   concealment exertion (SIM-063 tunes). The executor applies this
+///   table at successful completion only; failed and interrupted steps
+///   apply nothing.
 inline constexpr std::span<const ConditionEffect> kActionConditionEffects[] = {
     /* kMove      */ kMoveConditionEffects,
     /* kOpenDoor  */ kOpenDoorConditionEffects,
@@ -452,7 +472,9 @@ inline constexpr std::span<const ConditionEffect> kActionConditionEffects[] = {
     /* kWait      */ {},
     /* kFollow    */ kFollowConditionEffects,
     /* kStop      */ {},
-    /* kAttack    */ kAttackConditionEffects};
+    /* kAttack    */ kAttackConditionEffects,
+    /* kHide      */ kHideConditionEffects,
+    /* kSearch    */ kSearchConditionEffects};
 
 static_assert(std::size(kActionConditionEffects) == kActionKindCount,
               "every ActionKind must have exactly one effect set");

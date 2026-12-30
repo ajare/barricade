@@ -14,6 +14,7 @@
 
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
@@ -41,6 +42,16 @@ std::optional<Predicate> groundPredicate(PredicateKind pk,
           }
           if (pk == PredicateKind::kMoving) {
             return Predicate{MovingPredicate{}};
+          }
+          // SIM-045: kSearch's planner-facing effect — the type-matching
+          // rule (the parameter's room fills the payload's RoomId field).
+          // No builtin kind declares kSearched with a room parameter
+          // today (kSearch is parameterless — the planner binds its
+          // effect's room from the simulated state, goap_planner.cpp's
+          // applyEffects); the arm is the shared grounding rule's
+          // instantiation, first consumed there.
+          if (pk == PredicateKind::kSearched) {
+            return Predicate{SearchedPredicate{p.room}};
           }
           return std::nullopt;
         } else if constexpr (std::is_same_v<T, DoorParameter>) {
@@ -76,6 +87,12 @@ std::optional<Predicate> groundPredicate(PredicateKind pk,
         } else { // NoParameter
           if (pk == PredicateKind::kMoving) {
             return Predicate{MovingPredicate{}};
+          }
+          // SIM-045: kHide's planner-facing effect — the proposition is
+          // about the acting agent's own state, so the parameterless
+          // grounding fills no field (the MovingPredicate precedent).
+          if (pk == PredicateKind::kHidden) {
+            return Predicate{HiddenPredicate{}};
           }
           return std::nullopt;
         }
@@ -171,6 +188,26 @@ bool holdsPredicate(const WorldState &world, AgentId agent,
           // (predicates are vocabulary, not truth; the file's own rule).
           // The authoritative trace of an attack is the event stream
           // (AttackResolved) plus the condition state, not a predicate.
+          (void)p;
+          return false;
+        } else if constexpr (std::is_same_v<T, HiddenPredicate>) {
+          // SIM-045: the EVALUATING agent's own concealment — the real
+          // ConcealmentState (findConcealment), an honest authoritative
+          // answer (the kSameRoomAs authoritative arm's precedent:
+          // concealment is state, and state answers state). Missing
+          // component reads as NOT hidden (the fail-safe accessor's
+          // contract — the spawn paths attach it; only the entt seam can
+          // produce a missing one).
+          const ConcealmentState *concealment =
+              findConcealment(world, agent);
+          return concealment != nullptr && concealment->hidden;
+        } else if constexpr (std::is_same_v<T, SearchedPredicate>) {
+          // SIM-045: fail-closed FALSE — no search store exists (the
+          // AttackedPredicate precedent verbatim: predicates are
+          // vocabulary, not truth). The authoritative trace of a search
+          // is the event stream (SearchResolved), not a predicate; the
+          // planner-facing effect is goap_planner.cpp's SimState
+          // searched-room set.
           (void)p;
           return false;
         } else if constexpr (std::is_same_v<T, KnowsAgentPredicate>) {

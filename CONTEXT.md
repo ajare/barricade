@@ -155,7 +155,8 @@ _Avoid_: travel, transit
 
 **Order**:
 A player-intent instruction issued to a character: a request for a
-state of affairs — reaching a room, holding position. An order is
+state of affairs — reaching a room, holding position, or concealing
+oneself (hide — SIM-045 appended the third kind). An order is
 translated into an **objective** — the agent's durable *why* — and never
 prescribes low-level actions; routing, planning and execution are the
 decision pipeline's (SIM-028).
@@ -166,7 +167,9 @@ _Avoid_: command, directive
 **Objective**:
 An agent's intended state of affairs — reaching a room, holding
 position, following, investigating, avoiding, striking (attack) or
-withdrawing (retreat — SIM-044's two threat types). An objective is the
+withdrawing (retreat — SIM-044's two threat types), concealing oneself
+(hide) or combing a position for the concealed (search-area — SIM-045's
+concealment pair). An objective is the
 agent's durable *why*: it is independent of any plan or action pursuing
 it, survives their interruption, and ends only when completed,
 abandoned, or invalidated. Objectives originate from player orders or
@@ -255,7 +258,8 @@ _Avoid_: decision log (the event stream's role), trace store
 
 **Action**:
 A concrete operation an agent performs in the built environment: move,
-open door, close door, wait, follow, stop — and, since SIM-044, attack.
+open door, close door, wait, follow, stop — attack (SIM-044) — and,
+since SIM-045, hide and search.
 The triad's third member — the objective is the durable *why*, the plan
 proposes the sequence, the action is the operation executed. An action
 is defined once, as immutable data, and its execution is runtime
@@ -274,7 +278,8 @@ _Avoid_: action type
 The world's store of action definitions. Issues ActionIds and is the
 planner's discovery surface: what actions exist, what each needs as a
 parameter, what each establishes and removes. Ships with the
-engine-builtin seven (SIM-044 appended the attack); extensible by
+engine-builtin nine (SIM-044 appended the attack; SIM-045 appended the
+concealment pair, hide and search); extensible by
 registration.
 _Avoid_: library
 
@@ -324,6 +329,28 @@ known. Predicates are vocabulary, not truth: which lens evaluates one
 state) is the planner's decision, never the vocabulary's.
 _Avoid_: fact (the knowledge domain owns that term), signal
 
+### Concealment
+
+**Concealment**:
+An agent's binary hidden state (SIM-045): concealed or not — no levels,
+no per-observer values, no randomness in the state itself. One shared
+component (`ConcealmentState`), attached at spawn for both agent kinds
+and never detached; kind-agnostic by construction (a symmetry ruling —
+threats and characters conceal through the same state). Concealment is
+**same-room concealment**: a hidden agent is excluded from same-room
+vision detection (the gate lives in perception's same-room rule; hearing
+is untouched — no noise model exists to gate, SIM-048's orbit). The state
+ends through exactly **three reveal paths**, each a write site in its
+owning module: room-changing movement (crossing into a different room
+blows cover), a landed attack (a hit reveals the victim; a miss leaves
+concealment intact; the attacker's own concealment is untouched — the
+stealthy strike), and a successful search discovery (the contest's
+success reveals the contender beside the search's observation). The
+search contest itself (the seeded roll that decides discovery) is the
+action executor's resolution, not concealment's — the component is inert
+data; the gate reads it, the reveal paths write it.
+_Avoid_: invisibility, camouflage, stealth (the attribute)
+
 ### Perception
 
 **Observation**:
@@ -331,7 +358,11 @@ A record that an agent's perception has detected an entity: who observed
 whom, where, when, and under which capability. Observations are generated
 by perception under an agent's capabilities and are the only channel
 through which agents learn about the world; they grant no access to
-authoritative world state.
+authoritative world state. SIM-045 extends the channel by usage: a
+successful search discovery publishes an observation of the same record
+shape (the executor is its publisher; graded confidence — the contest's
+probability — is the field's first grader), and the belief handler
+installs it unchanged.
 _Avoid_: sensor reading, sighting, detection report
 
 ### Beliefs

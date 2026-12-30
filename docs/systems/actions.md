@@ -53,6 +53,8 @@ shipped with SIM-017); `events.hpp` pre-declared `ActionStarted` /
 | `kFollow` | entity | `kKnowsAgent` | `+kMoving` | interruptible |
 | `kStop` | none | `kMoving` | `−kMoving` | interruptible |
 | `kAttack` | entity | `kKnowsAgent`, `kSameRoomAs` | `+kAttacked` | interruptible |
+| `kHide` | none | — | `+kHidden` | interruptible |
+| `kSearch` | none | — | `+kSearched` | interruptible |
 
 The first six kinds are SIM-024's list; SIM-044 appended the seventh —
 `kAttack` (registry id 7), the codebase's first vocabulary expansion since
@@ -67,12 +69,32 @@ both keeps each lens honest. `kAttack` is a goal achieved by **resolution**
 (the completion's damage), never by a held state predicate — see
 [action-execution.md](action-execution.md)'s per-kind contract.
 
+SIM-045 appended the eighth and ninth — the concealment pair
+`kHide`/`kSearch` (registry ids 8/9), the second vocabulary expansion and
+SIM-024 §3.9's recipe exercised twice over. Both are **parameterless**
+(`kNone` — the `kWait`/`kStop` shape: the hiding agent is its own target;
+the searching agent searches its own room, and the contest's contender set
+is resolved at execution, not authored at planning), **timed** (duration
+estimate 1 each — placeholders, SIM-063 tunes; cost 1.0 each),
+**interruptible** (`kHide`'s interrupted concealment is *nothing* — no
+state was written; `kSearch`'s interrupted contest is a fresh contest
+next turn) and **precondition-free** beyond the shipped start pipeline
+(any agent in any room may hide or search; the condition gate applies as
+for every exerting kind). Their condition effects: `kHide` fatigue +1,
+`kSearch` fatigue +2 (placeholders — settling into cover is mild
+exertion, searching harder work;
+[physical-condition.md](physical-condition.md)'s table; flagged for
+SIM-063). `kHide` is a goal achieved by a **state write** (the completion
+sets `ConcealmentState`); `kSearch` is a goal achieved by **resolution**
+(the completion runs the seeded detection contest — the `kAttack`
+posture; see [action-execution.md](action-execution.md)).
+
 `ActionKind` is a closed, append-only
 enum and a **policy key** (the `ObjectiveType` pattern): SIM-025 looks up
 parameters, declarations, policies and estimates by kind; SIM-027's
 executor dispatches on it. Estimates and policies are placeholders pending
-review and tuning (proposal D5/D6; SIM-044's rows likewise — flagged for
-SIM-063) — and the move row carries a recorded
+review and tuning (proposal D5/D6; SIM-044's and SIM-045's rows likewise —
+flagged for SIM-063) — and the move row carries a recorded
 obligation: a nominal move cost makes plan comparisons degenerate, so
 SIM-025 must refine it from `NavigationGraph` path cost.
 
@@ -84,14 +106,14 @@ tracking semantics are SIM-027/028's.
 ## Ground parameters: the triangle
 
 Each kind requires exactly one ground parameter — move → room, open/close
-door → door, follow/attack → entity, wait/stop → none — checked by the
-SIM-017 triangle pattern: `kActionParameterKinds` indexed by kind,
-fail-closed `ActionParameterTraits` / `ActionParameterOf`, generative folds
-that fail the build at the add site of a half-wired kind. Kind→payload is
-deliberately **many-to-one** (two door kinds, two no-parameter kinds, and
-since SIM-044 follow and attack share `EntityParameter`), so the
-kind-level bijection check of objectives does not apply; the
-parameter-kind↔payload bijection does.
+door → door, follow/attack → entity, wait/stop/hide/search → none —
+checked by the SIM-017 triangle pattern: `kActionParameterKinds` indexed
+by kind, fail-closed `ActionParameterTraits` / `ActionParameterOf`,
+generative folds that fail the build at the add site of a half-wired kind.
+Kind→payload is deliberately **many-to-one** (two door kinds, four
+no-parameter kinds — wait/stop/hide/search — and since SIM-044 follow and
+attack share `EntityParameter`), so the kind-level bijection check of
+objectives does not apply; the parameter-kind↔payload bijection does.
 
 *Grounding* — binding a concrete parameter (an objective target, a
 planner choice) to an action kind — is SIM-025's; the payloads
@@ -115,6 +137,8 @@ the ticket's "consistent representation" AC:
 | `kKnowsAgent` | `KnowsAgentPredicate { EntityId agent }` | knowledge |
 | `kSameRoomAs` | `SameRoomAsPredicate { EntityId agent }` | knowledge (planner) / authoritative (executor) |
 | `kAttacked` | `AttackedPredicate { EntityId target }` | struck set (planner sim) / none — authoritative fails closed false |
+| `kHidden` | `HiddenPredicate {}` | own state — the acting agent's real `ConcealmentState` (planner sim flag initialised from the real state; authoritative reads the state) |
+| `kSearched` | `SearchedPredicate { RoomId room }` | searched-room set (planner sim) / none — authoritative fails closed false |
 
 The six original predicates are SIM-024's list; SIM-044 appended the pair
 the attack needs — the reserved position-predicate slot spent and one
@@ -134,7 +158,33 @@ effect predicate:
   trace of an attack is the event stream (`AttackResolved`) plus the
   condition state, not a predicate.
 
-Both ground from `EntityParameter.entity` by the type-matching rule.
+SIM-045 appended the concealment pair — the effects `kHide`/`kSearch`
+reach for (the decision side of the ticket; the planner-side lenses live
+in [planning.md](planning.md)'s `SimState` and the authoritative lenses in
+`holdsPredicate`):
+
+- **`kHidden`** ("the acting agent is concealed") is `kHide`'s effect and
+  `kHide` objective's goal — payload-less (`HiddenPredicate{}`, the
+  `MovingPredicate` shape): the proposition is about the acting agent's
+  own state, so grounding fills no field. The authoritative lens reads the
+  agent's **real** `ConcealmentState` (`findConcealment` — an honest
+  authoritative answer; concealment is state, and state answers state; the
+  `kSameRoomAs` authoritative arm's precedent). A missing component reads
+  as NOT hidden (the fail-safe accessor's contract).
+- **`kSearched`** ("the acting agent has searched the given room") is
+  `kSearch`'s effect — the goal a search plan reaches. The authoritative
+  lens answers **false, fail-closed**: no search store exists (the
+  `AttackedPredicate` precedent verbatim — predicates are vocabulary, not
+  truth); the authoritative trace of a search is the event stream
+  (`SearchResolved`), not a predicate. The planner-facing effect is the
+  `SimState` searched-room set; `kSearch` is parameterless, so the effect's
+  room binds from the simulated state (the agent's own room), not from the
+  grounding parameter.
+
+SIM-044's pair grounds from `EntityParameter.entity` by the
+type-matching rule; SIM-045's ground from no parameter at all (the
+`MovingPredicate` precedent — `kHidden` fills no field; `kSearched`'s room
+comes from the simulated state).
 
 Predicates are **vocabulary, not truth**: which lens evaluates one —
 authoritative world state, an agent's knowledge, the agent's own state —
@@ -160,7 +210,9 @@ production are `kRemove`/`kAdd` effects — no parallel resource machinery,
 proposal D7), and door-status-precision predicates (the broken-door edge).
 The position/visibility reservation this list once carried is **spent**
 (SIM-044): `kSameRoomAs` landed as the attack's range and `kAttacked` as
-its effect; visibility predicates remain absent (no consumer yet).
+its effect; per-target visibility predicates remain absent (no consumer
+yet — SIM-045's `kHidden`/`kSearched` are own-state concealment and
+search predicates, not visibility ones).
 SIM-032's capability gate shipped **without** extending this vocabulary —
 a direct call at the planner's expansion check and the executor's start
 pipeline (D12/Q7, recorded deviation; items keep D7's predicate shape).
@@ -207,8 +259,8 @@ surface. It is world-owned (`WorldState::actions()`) and **not** an entt
 store: action definitions are data, never entities (SIM-002 scope rule).
 
 `installBuiltinActions` registers **every `ActionKind` exactly once, in
-declaration order** — the builtin seven today (SIM-044 appended `kAttack`),
-ids 1..7; a kind added to the
+declaration order** — the builtin nine today (SIM-044 appended `kAttack`,
+SIM-045 appended `kHide`/`kSearch`), ids 1..9; a kind added to the
 enum is builtin by being added, and the table completeness asserts
 guarantee its declarations exist. `WorldState`'s constructor installs once:
 fixed install order → fixed ids across every world, no caller precondition.
@@ -258,4 +310,8 @@ pin). SIM-044's `kAttack` does not touch the vocabulary's determinism —
 the kind's only runtime randomness is the resolution's seeded hit check,
 the executor's business and the codebase's first production RNG draw (see
 [action-execution.md](action-execution.md) and
-[randomness.md](randomness.md)).
+[randomness.md](randomness.md)). SIM-045's pair is the same shape: the
+vocabulary stays inert; `kSearch`'s runtime randomness is the resolution's
+single seeded contest roll on `kSearchStreamKey` — the executor's business
+and the codebase's **second** production RNG draw, drawn only when a
+concealed contender exists.

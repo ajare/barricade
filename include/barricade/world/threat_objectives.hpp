@@ -12,7 +12,8 @@
 /// paragraph) and adds the four threat rules: pursue, investigate
 /// disturbance, search last-known location, guard location. SIM-044
 /// appends the attack and retreat rules (the module's rule bodies grow
-/// to six). This module owns the threat side of that split: the walk,
+/// to six); SIM-045 appends the search and hide rules (the bodies grow
+/// to eight). This module owns the threat side of that split: the walk,
 /// the kind-scoped dispatcher, the rule bodies and the system entry. The shared
 /// commit step (\c commitGeneratedCandidates) is composed, not
 /// duplicated — the discipline is shared, the rule sets are not
@@ -31,7 +32,8 @@
 /// consumer contract, recorded in knowledge.md's boundaries), never the
 /// perception system directly.
 ///
-/// \par The rules (sim-042 proposal D3; SIM-044 appends the last two)
+/// \par The rules (sim-042 proposal D3; SIM-044 appends the attack and
+/// retreat pair; SIM-045 appends the search and hide pair)
 /// \code
 /// kPursueTarget            — fresh belief, live character, believed
 ///                             HERE   → kFollow    (priority 0.7)
@@ -51,19 +53,33 @@
 /// kRetreatTarget           — the pending-withdrawal record present,
 ///                             canRetreat
 ///                             → kRetreat (withdraw) (priority 1.0)
+/// kSearchHidden            — fresh belief, live character, believed
+///                             HERE, lastObserved older than
+///                             kSearchSightGap, canSearch
+///                             → kSearchArea at the
+///                               last-known position  (priority 0.8)
+/// kHideSelf                — no fresh belief about any live
+///                             character, not already concealed,
+///                             canHide
+///                             → kHide (lurk)       (priority 0.35)
 /// \endcode
 /// "Approach detected character" is absorbed by \c kPursueTarget (the
-/// same knowledge fact, the same output — proposal D3.1); hide defers
-/// (\c canHide's consumer is SIM-045; the house refuses dormant stubs,
-/// the SIM-020 precedent); retreat landed whole with SIM-044 (Q1-A —
-/// its trigger is the attack resolution's pending-withdrawal record,
-/// which only exists once attacks exist). The
+/// same knowledge fact, the same output — proposal D3.1); retreat landed
+/// whole with SIM-044 (Q1-A — its trigger is the attack resolution's
+/// pending-withdrawal record, which only exists once attacks exist); the
+/// SIM-020-era hide deferral resolved with SIM-045 (\c canHide got its
+/// consumer — \c kHideSelf). The
 /// pursue-vs-search discriminator is the **room** the belief places the
 /// character in, not the belief's age: \c updateKnowledge prunes
 /// fully-stale entries before generation runs in the same turn, so every
 /// surviving belief is fresh (proposal D3.2's correction to SIM-041
 /// D4's assumption); \c factIsStale remains the rules' freshness gate,
-/// load-bearing when per-fact windows diverge.
+/// load-bearing when per-fact windows diverge. SIM-045 adds a second,
+/// finer discriminator — the belief's \c lastObserved age against the
+/// unobserved gap (\c kSearchSightGap): a fresh belief about a
+/// character believed HERE that has gone unobserved past the gap is the
+/// hidden case (\c kSearchHidden), while the same belief observed within
+/// the gap is the visible case (\c kPursueTarget / \c kAttackTarget).
 ///
 /// \par Determinism
 /// Inherited discipline, applied: the threat walk is a sorted token list
@@ -85,11 +101,35 @@
 /// generation overload (the first-consumer rule — no threat editor surface
 /// exists).
 
+#include "barricade/core/time.hpp"
 #include "barricade/world/objective_generation.hpp"
 
 namespace barricade {
 
 class WorldState; ///< The system entry takes it by reference only.
+
+// ---------------------------------------------------------------------------
+// SIM-045's isolated constant
+// ---------------------------------------------------------------------------
+
+/// \brief The unobserved gap: how old the target's most recent
+/// observation must be before the threat searches instead of pursuing.
+///
+/// The \c kSearchHidden rule's trigger gate (SIM-045 D8): the entry's
+/// \c lastObserved older than this gap → the threat has lost sight of
+/// the target → the search owns the case; observed within the gap → the
+/// visible case belongs to pursue/attack. The age comparison mirrors
+/// \c factIsStale's posture verbatim (\c (now − lastObserved) > window —
+/// "older than" is strictly past).
+///
+/// **Gameplay placeholder** (SIM-045 D8, flagged): the shipped
+/// belief-freshness constant is \c 2 simulation seconds — isolated here,
+/// one edit point, SIM-063 owns the final tuning. Shared between the
+/// rule body (threat_objectives.cpp) and the premise re-check
+/// (objective_generation.cpp — the collection-time re-measurement must
+/// read the SAME constant; the two consumers are one trigger's two
+/// measurement points, D8's recorded edge).
+inline constexpr SimDuration kSearchSightGap{2};
 
 /// \brief The per-turn threat generation system: every live threat
 /// proposes, dedups and commits (or pools) its self-generated objectives.

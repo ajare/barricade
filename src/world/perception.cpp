@@ -1,7 +1,9 @@
 // SIM-013: Basic perception implementation; SIM-040 added the hearing
 // kind (D2), the authored range table on Senses (D3), the parameterised
 // range calculation (D4) and the ThreatDetected recognition emission
-// (D8). See perception.hpp for the observation pipeline, the capability
+// (D8); SIM-045 added the concealment gate to detectSameRoom (a hidden
+// target is skipped — hearing untouched, SIM-048's orbit). See
+// perception.hpp for the observation pipeline, the capability
 // model (R1-R6) and the detection rules' contracts;
 // docs/proposals/sim-013-basic-perception.md and
 // docs/proposals/sim-040-threat-perception.md for the design rationale;
@@ -12,6 +14,7 @@
 #include "barricade/core/entity_registry.hpp"
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/room.hpp"
@@ -185,6 +188,18 @@ std::vector<Observation> detectSameRoom(const WorldState &world,
 
     // Same room: one id compare. M1 detection never crosses rooms.
     if (targetState->room != observerState->room) {
+      continue;
+    }
+
+    // SIM-045: the concealment gate — a hidden agent is excluded from
+    // same-room VISION (the gate lives in this rule, not in the
+    // observables seam). Hearing is untouched (SIM-048's orbit — no
+    // noise model exists to gate). A missing component answers NOT
+    // hidden: the shipped behaviour stays bit-identical (only entt-seam
+    // injection can produce a missing component — both spawn paths
+    // attach it).
+    if (const ConcealmentState *concealment = findConcealment(world, target);
+        concealment != nullptr && concealment->hidden) {
       continue;
     }
 

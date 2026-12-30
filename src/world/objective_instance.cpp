@@ -67,7 +67,19 @@ ObjectiveValidity validityOfTarget(const WorldState &world,
           }
         } else if constexpr (std::is_same_v<T, StayTarget>) {
           // Always valid: there is nothing to invalidate.
+        } else if constexpr (std::is_same_v<T, HideTarget>) {
+          // SIM-045: the kStay arm — the acting agent hides itself;
+          // there is nothing to invalidate.
         } else if constexpr (std::is_same_v<T, PointTarget>) {
+          if (!isFinitePoint(payload.point)) {
+            validity = ObjectiveValidity::kMalformedGeometry;
+          }
+        } else if constexpr (std::is_same_v<T, SearchAreaTarget>) {
+          // SIM-045: the kInvestigate point-validity arm — the searched
+          // point must carry finite coordinates (the non-finite geometry
+          // rule verbatim; the room-containment reduction is the goal
+          // mapping's concern, goap_planner.cpp — the instance layer
+          // validates the payload, not the navigation).
           if (!isFinitePoint(payload.point)) {
             validity = ObjectiveValidity::kMalformedGeometry;
           }

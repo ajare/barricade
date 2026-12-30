@@ -300,11 +300,19 @@ inline constexpr EvaluationTerms kDefaultEvaluationTerms = {
      {0.4f, 0.2f, 0.2f},   // kAvoidArea — the goal *is* safety, but
                            //   proximity to the feared area costs
      {0.8f, 0.6f, 0.5f},   // kAttack (SIM-044) — valuable, risky, costly
-     {1.0f, 0.9f, 0.7f}},  // kRetreat (SIM-104 retune) — under attack,
+     {1.0f, 0.9f, 0.7f},   // kRetreat (SIM-104 retune) — under attack,
                            //   withdrawal is the top-stakes, top-value
                            //   goal. Every factor adds positively, so a
                            //   safe-and-cheap row would score below the
                            //   attack it must displace. SIM-063 tunes.
+     {0.5f, 0.1f, 0.2f},   // kHide (SIM-045) — concealment is valuable,
+                           //   low-risk, cheap (a lurk costs little; the
+                           //   upside is survival, not the strike)
+     {0.7f, 0.3f, 0.3f}},  // kSearchArea (SIM-045) — searching is
+                           //   valuable, moderately risky, costly (the
+                           //   physical sweep; the contest may find
+                           //   nothing). Both SIM-045 rows are M2
+                           //   placeholders — SIM-063 tunes.
     1.0f, // commitmentPrimary — full standing bias.
     0.5f, // commitmentSecondary — partial.
     0.0f  // commitmentUnheld — none; the bias is "what's in hand".
@@ -611,7 +619,10 @@ inline constexpr bool kSocialObjectiveTypes[kObjectiveTypeCount] = {
     /* kInvestigate    */ false,
     /* kAvoidArea      */ false,
     /* kAttack         */ false,
-    /* kRetreat        */ false};
+    /* kRetreat        */ false,
+    /* kHide           */ false,     // SIM-045: self-concealment is not
+    /* kSearchArea     */ false};    //   coordination (the kStay
+                                     //   precedent: safety/holding).
 
 static_assert(std::size(kSocialObjectiveTypes) == kObjectiveTypeCount,
               "every ObjectiveType must have exactly one entry in "
@@ -718,10 +729,10 @@ inline constexpr float kConditionEffortWeight = 0.75f;
 ///
 /// The objective-level reading of SIM-032 Q2's exertion reasoning: the
 /// types that walk or strain (travel, following, investigating a
-/// disturbance, striking — SIM-044) are exerting; holding position and
-/// retreating from an area are not. The planner-level action gate (\c
-/// kActionConditionGated) is a different table for a different enum — this
-/// one never feeds it.
+/// disturbance, striking — SIM-044, hiding and searching — SIM-045) are
+/// exerting; holding position and retreating from an area are not. The
+/// planner-level action gate (\c kActionConditionGated) is a different
+/// table for a different enum — this one never feeds it.
 inline constexpr bool kExertingObjectiveTypes[kObjectiveTypeCount] = {
     /* kMoveToLocation */ true,
     /* kFollow         */ true,
@@ -729,7 +740,9 @@ inline constexpr bool kExertingObjectiveTypes[kObjectiveTypeCount] = {
     /* kInvestigate    */ true,
     /* kAvoidArea      */ false,
     /* kAttack         */ true,
-    /* kRetreat        */ false};
+    /* kRetreat        */ false,
+    /* kHide           */ true,  // SIM-045: kHide's fatigue cost.
+    /* kSearchArea     */ true}; // SIM-045: the search's physical sweep.
 
 static_assert(std::size(kExertingObjectiveTypes) == kObjectiveTypeCount,
               "every ObjectiveType must have exactly one entry in "

@@ -124,6 +124,17 @@ Movement fires **no door events** — doors remain the Environment's
 silent layer (the doors.md boundary stands). Restoration is the movement's
 own bookkeeping: it remembers only whether it opened the door.
 
+**Crossings blow cover (SIM-045).** Each crossing flip that changes rooms
+clears the mover's `ConcealmentState.hidden` (movement.cpp:551-562 — the
+write precedes the `CharacterMoved`/`CharacterEnteredRoom` publications,
+the house order): a room change reveals a hidden agent — concealment is
+**same-room concealment**. Same-room motion never touches it (the
+leg-phase position write stays inside the current leg's room, which is
+the agent's room by construction), and the reveal is silent — a state
+write publishes nothing of its own (the `ConcealmentState` family's
+precedent). A missing component skips the write fail-safe (entt-seam
+injection only — both spawn paths attach it).
+
 ## Interruption and re-planning (R3)
 
 A blocked agent re-plans **to the same destination** or gives up in
@@ -196,10 +207,17 @@ is geometry, not speed, and stays a constant. See
 - **No steering or avoidance**: legs are straight segments validated
   against room interiors; door-aware routing is navigation's, not
   movement's.
-- **No evasion** — agility's second ticket domain is recorded, not built:
-  no evasion mechanic exists (SIM-045 owns hiding/detection interactions);
-  the hook is agility as a target-side detection term alongside stealth, or
-  a dodge roll (SIM-036's change-map entry).
+- **No evasion mechanic — but evasion-shaped behaviour now exists**
+  (SIM-045 spent SIM-036's recorded hook): concealment is real state
+  (`ConcealmentState`), and **moving blows cover** — a room-changing
+  crossing clears the mover's hidden flag (movement.cpp:551-562, the
+  crossing-flip reveal; same-room movement does not). Agility's second
+  ticket domain landed as the search contest's defender term (centred
+  multiplier, neutral at 50, SIM-063 tunes —
+  [attribute-modifiers.md](attribute-modifiers.md),
+  [action-execution.md](action-execution.md)); there is still no dodge
+  roll (Q4-A ruled it out). The "no evasion mechanic exists" claim this
+  boundary once carried is obsolete.
 - **No door events**: the doors.md boundary stands; restoration is
   silent bookkeeping.
 - **No multi-floor or elevation**: one shared coordinate plane
@@ -215,7 +233,9 @@ is geometry, not speed, and stays a constant. See
 - Proposal: `docs/proposals/sim-012-movement-system.md`,
   `docs/proposals/sim-036-attribute-modifiers.md` (the agility-scaled
   budget, D9), `docs/proposals/sim-043-threat-planning-and-movement.md`
-  (the agent-scope generalisation)
+  (the agent-scope generalisation),
+  `docs/proposals/sim-045-hiding-and-detection.md` (the crossing-flip
+  reveal, D2)
 - Tests: `tests/test_movement.cpp` (tag `[movement]`),
   `tests/test_attribute_modifiers.cpp` (the speed arithmetic and arrival
   timing),
