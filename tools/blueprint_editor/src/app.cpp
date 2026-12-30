@@ -4550,10 +4550,11 @@ void drawTurnPanel(AppState &state) {
       "the event bus delivers the turn's queued events"};
 
   // The phase-4 systems, in installSimulationSystems' registration order.
-  static constexpr const char *kSystemLabel[9] = {
+  static constexpr const char *kSystemLabel[10] = {
       "Movement", "Actions", "Perception", "Beliefs", "Knowledge",
-      "Fear", "Group fear", "Objectives", "Decision loop"};
-  static constexpr const char *kSystemDesc[9] = {
+      "Fear", "Group fear", "Objectives", "Threat objectives",
+      "Decision loop"};
+  static constexpr const char *kSystemDesc[10] = {
       "updateMovement: positions, door crossings, arrivals finalize",
       "updateActions: start / progress / clear against final movement",
       "updatePerception: read-only; enqueues ObservationMade",
@@ -4562,6 +4563,7 @@ void drawTurnPanel(AppState &state) {
       "updateFear: fear recovery toward calm (SIM-033)",
       "updateGroupFear: group fear influence and reassurance (SIM-034)",
       "generatePersonalObjectives: per-agent self-generated objectives",
+      "generateThreatObjectives: per-threat self-generated objectives (SIM-042)",
       "runDecisionLoop: selection + reconciliation (the M2 pipeline)"};
 
   // --- Status line ----------------------------------------------------------
@@ -4687,7 +4689,7 @@ void drawTurnPanel(AppState &state) {
 
           ImGui::TableSetColumnIndex(0);
           ImGui::TextDisabled("    - %s",
-                              sys < 9 ? kSystemLabel[sys] : "System");
+                              sys < 10 ? kSystemLabel[sys] : "System");
 
           // A system is past when the walk is through it: already in phase
           // 5, or in phase 4 with this system's index below the run count.
@@ -4709,7 +4711,7 @@ void drawTurnPanel(AppState &state) {
           }
 
           ImGui::TableSetColumnIndex(2);
-          const char *desc = sys < 9 ? kSystemDesc[sys] : "a registered system";
+          const char *desc = sys < 10 ? kSystemDesc[sys] : "a registered system";
           if (systemPast) {
             ImGui::TextDisabled("%s  - done", desc);
           } else {

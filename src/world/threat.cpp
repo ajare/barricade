@@ -142,6 +142,22 @@ const ThreatState *findThreat(const WorldState &world, ThreatId id) noexcept {
   return world.entities().enttRegistry().try_get<ThreatState>(entity);
 }
 
+const ThreatDefinition *findThreatDefinition(const WorldState &world,
+                                             ThreatId id) noexcept {
+  // The findThreat chain, then the catalog hop: the ThreatState's
+  // definition reference resolves through the catalog, whose variant
+  // answers null for a wrong-kind or unknown id (the spawnThreat
+  // check's shape). Fail-closed end to end: null for invalid, stale,
+  // foreign or garbage tokens, for live non-threat entities, and for a
+  // dangling definition reference (unreachable from spawnThreat —
+  // which validates against the catalog — but answered safely anyway).
+  const ThreatState *state = findThreat(world, id);
+  if (state == nullptr) {
+    return nullptr;
+  }
+  return world.catalog().get<ThreatDefinition>(state->definition);
+}
+
 Status setThreatLocation(WorldState &world, ThreatId id, RoomId room,
                          const Vec2 &position) {
   // Validate before touching anything: room/position first, then the

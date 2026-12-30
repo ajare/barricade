@@ -1,0 +1,297 @@
+// SIM-042: Threat objective generation — where a threat's self-generated
+// wants come from. See threat_objectives.hpp for the public surface and the
+// design decisions (D1-D6 of the ticket), docs/proposals/
+// sim-042-threat-objectives.md for the rationale, and
+// docs/systems/objectives.md for the high-level concept doc.
+
+#include "barricade/world/threat_objectives.hpp"
+
+#include "barricade/core/entity_registry.hpp"
+#include "barricade/world/character.hpp" // findAgent, findCharacter
+#include "barricade/world/knowledge.hpp" // knowledge queries
+#include "barricade/world/threat.hpp"    // findThreatDefinition, ThreatState
+#include "barricade/world/world_state.hpp"
+
+#include <entt/entity/registry.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+namespace barricade {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Enumeration (the characterTokens / knowledgeHolders precedent)
+// ---------------------------------------------------------------------------
+
+/// Every live threat as an entity token, in ascending order.
+///
+/// The SIM-012 determinism rule: entt's iteration order depends on the
+/// create/destroy history, so every walk that could ever become observable
+/// sorts explicitly. \c ThreatState is the threat-ness marker — every
+/// threat carries it (spawn-attached, the Senses/KnowledgeBase precedent);
+/// the view cannot silently widen to characters or other kinds.
+std::vector<EntityId> threatTokens(const WorldState &world) {
+  const auto &registry = world.entities().enttRegistry();
+  std::vector<EntityId> out;
+  auto view = registry.view<ThreatState>();
+  for (const entt::entity entity : view) {
+    out.push_back(EntityRegistry::tokenFromEntt(entity));
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Preferences (SIM-042 D5): the per-type scale, fail-closed to neutral
+// ---------------------------------------------------------------------------
+
+/// The definition's priority scale for \c type — 1.0 for a non-finite
+/// entry (the scoring normaliser's posture: a NaN scale must never poison
+/// a committed priority). The index bound is unreachable (the array is
+/// indexed by \c kObjectiveTypeCount); fail-closed anyway.
+float objectiveScale(const ThreatDefinition &def, ObjectiveType type) {
+  const std::size_t index = static_cast<std::size_t>(type);
+  if (index >= def.properties.objectives.priorityScale.size()) {
+    return 1.0f;
+  }
+  const float scale = def.properties.objectives.priorityScale[index];
+  return std::isfinite(scale) ? scale : 1.0f;
+}
+
+// ---------------------------------------------------------------------------
+// The rules (SIM-042 D3): zero or one candidate each, own knowledge only
+// ---------------------------------------------------------------------------
+
+/// Pursue: a fresh belief about a live character believed to be in the
+/// threat's own room — \c kFollow on the lowest-token qualifier (the \c
+/// std::map key order is the total-order tie-break; the \c
+/// kRemainWithGroup posture, extended).
+///
+/// The target liveness gate is \c findCharacter, not \c findAgent: a
+/// threat pursuing or searching for another threat is not authored, and
+/// the gate keeps it that way even though threats observe each other (the
+/// SIM-040 D11 seam). The belief scan reads the threat's own \c
+/// KnowledgeBase only — never the target's authoritative position (SIM-041
+/// 's consumer contract): a character that moved after the last
+/// observation is still pursued toward where it was believed to be.
+void pursueTarget(const WorldState &world, ThreatId threat,
+                  std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return; // Fail-closed: no definition, no rules.
+  }
+  const KnowledgeBase *kb = findKnowledge(world, threat);
+  if (kb == nullptr) {
+    return; // No knowledge: no beliefs, nothing to pursue.
+  }
+  const AgentState *self = findAgent(world, threat);
+  if (self == nullptr) {
+    return; // Defensive: a walked threat always carries AgentState.
+  }
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kPursueTarget);
+  for (const auto &[token, entry] : kb->known) {
+    if (token == EntityId(threat)) {
+      continue; // Self: the rule's own semantics exclude it (the
+                // perception rules never produce self-records anyway).
+    }
+    // The CharacterId construction is the raw() domain exit the ids.hpp
+    // contract documents: the token came from the threat's own belief
+    // index, and the gate asks "is it a live character" — exactly what
+    // findCharacter answers.
+    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+      continue; // Not a live character: not a pursuit target.
+    }
+    // Freshness gate: act on fresh belief only (the SIM-020 D5
+    // discipline). kRoom is the trigger fact the same-room split reads;
+    // M2's uniform staleness window makes the fact choice moot — a
+    // future per-fact window divergence is a revisit point (the
+    // kRemainWithGroup case's note, SIM-021 §3.5).
+    if (factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+      continue;
+    }
+    if (entry.lastKnownRoom != self->room) {
+      continue; // Believed elsewhere: search's domain, not pursuit's.
+    }
+    out.push_back(ObjectiveCandidate{
+        rule.definition, EntityTarget{token},
+        rule.priority * objectiveScale(*def, rule.definition.type),
+        GenerationRuleId::kPursueTarget});
+    return; // Zero or one: the lowest-token qualifying character.
+  }
+}
+
+/// Investigate disturbance: a point heard within the retention window —
+/// \c kInvestigate at the most recent hearing's position.
+///
+/// Entity-agnostic: the rule reads the **log** (disturbances are point
+/// beliefs — CONTEXT.md's Disturbance term: "where did I hear
+/// something?", never "what is where"), so it fires for any heard
+/// disturbance whatever the observed entity is. "Most recent" is the
+/// delivery-order tail of \c recentHearings' answer — deterministic;
+/// within-run time ties resolve to delivery order (the log's own order).
+void investigateDisturbance(const WorldState &world, ThreatId threat,
+                            std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return;
+  }
+  const std::vector<Observation> hearings =
+      recentHearings(world, threat, world.now());
+  if (hearings.empty()) {
+    return; // No disturbance within the window.
+  }
+  const Observation &latest = hearings.back();
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kInvestigateDisturbance);
+  out.push_back(ObjectiveCandidate{
+      rule.definition, PointTarget{latest.position},
+      rule.priority * objectiveScale(*def, rule.definition.type),
+      GenerationRuleId::kInvestigateDisturbance});
+}
+
+/// Search last-known location: a fresh belief about a live character
+/// believed **elsewhere** — \c kInvestigate at that belief's
+/// \c lastKnownPosition. Gated \c canSearch (the capability's first
+/// reader — SIM-041 §6): unset degrades silently, it does not fail
+/// ("permissions, never obligations").
+///
+/// The trigger is the **room** the belief places the character in, not
+/// the belief's age: \c updateKnowledge prunes fully-stale entries before
+/// generation runs in the same turn, so every surviving belief is fresh
+/// (sim-042 proposal D3.2's correction). \c factIsStale remains the
+/// freshness gate — load-bearing when per-fact windows diverge.
+void searchLastKnown(const WorldState &world, ThreatId threat,
+                     std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return;
+  }
+  if (!def->properties.capabilities.canSearch) {
+    return; // Capability gate: the threat does not search.
+  }
+  const KnowledgeBase *kb = findKnowledge(world, threat);
+  if (kb == nullptr) {
+    return;
+  }
+  const AgentState *self = findAgent(world, threat);
+  if (self == nullptr) {
+    return; // Defensive.
+  }
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kSearchLastKnown);
+  for (const auto &[token, entry] : kb->known) {
+    if (token == EntityId(threat)) {
+      continue; // Self.
+    }
+    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+      continue; // Not a live character.
+    }
+    if (factIsStale(entry, KnowledgeFact::kPosition, world.now())) {
+      continue; // Stale: no fresh handle on the position.
+    }
+    if (entry.lastKnownRoom == self->room) {
+      continue; // Believed here: pursue's domain, not search's.
+    }
+    out.push_back(ObjectiveCandidate{
+        rule.definition, PointTarget{entry.lastKnownPosition},
+        rule.priority * objectiveScale(*def, rule.definition.type),
+        GenerationRuleId::kSearchLastKnown});
+    return; // Zero or one: the lowest-token qualifying character.
+  }
+}
+
+/// Guard location: \c kStay — hold position — when nothing fresher wants
+/// the threat. Gated \c canGuard.
+///
+/// The negative trigger gives guarding complementary semantics: it is
+/// what a threat wants **when it has no one to pursue or search for**.
+/// A held guard objective survives a later detection (the
+/// held/generated asymmetry — a committed want outlives its triggering
+/// belief), and generation's dedup keeps the set stable. The location is
+/// the threat's current position (sim-042 proposal D4): authored guard
+/// points, if SIM-063's archetypes need them, extend the preferences.
+void guardLocation(const WorldState &world, ThreatId threat,
+                   std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return;
+  }
+  if (!def->properties.capabilities.canGuard) {
+    return; // Capability gate: the threat does not guard.
+  }
+  const KnowledgeBase *kb = findKnowledge(world, threat);
+  if (kb == nullptr) {
+    return; // No knowledge: trivially no fresh belief.
+  }
+  for (const auto &[token, entry] : kb->known) {
+    if (token == EntityId(threat)) {
+      continue; // Self.
+    }
+    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+      continue; // Not a character: beliefs about other threats do not
+                // suppress guarding.
+    }
+    if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+      return; // A fresh character belief: something fresher wants the
+              // threat (pursue/search); guarding stands down.
+    }
+  }
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kGuardLocation);
+  out.push_back(ObjectiveCandidate{
+      rule.definition, StayTarget{},
+      rule.priority * objectiveScale(*def, rule.definition.type),
+      GenerationRuleId::kGuardLocation});
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch: fixed table order (the character dispatcher's shape)
+// ---------------------------------------------------------------------------
+
+/// Consult the threat rules over one threat's state and beliefs; append
+/// every produced candidate.
+///
+/// Fixed order — pursue, investigate, search, guard. Dispatch order is
+/// enum order, and the within-run dedup is first-wins per type: when a
+/// disturbance candidate and a search candidate coexist (both \c
+/// kInvestigate), the disturbance wins the shared slot — consistent with
+/// their priorities (0.6 > 0.5) and with the reading that a heard
+/// disturbance is the more immediate signal (sim-042 proposal D3.1).
+void generateThreatCandidates(const WorldState &world, ThreatId threat,
+                              std::vector<ObjectiveCandidate> &out) {
+  pursueTarget(world, threat, out);
+  investigateDisturbance(world, threat, out);
+  searchLastKnown(world, threat, out);
+  guardLocation(world, threat, out);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// The system
+// ---------------------------------------------------------------------------
+
+void generateThreatObjectives(WorldState &world) {
+  // Ascending token order (the SIM-012 rule) — the one processing order.
+  for (const EntityId token : threatTokens(world)) {
+    // The domain conversion is the established pattern (the character
+    // walk's): the view guarantees threat-ness, the raw token becomes the
+    // ThreatId the catalog and capability queries take.
+    const ThreatId threat{token.raw()};
+    // The scoped D3: this threat's pool entry is the run-start reset —
+    // the threat run never clears the whole pool, which belongs to the
+    // world-wide personal run (and is what reaps dead threats' stale
+    // entries, hidden by findGeneratedCandidates' liveness filter in the
+    // meantime).
+    world.candidatePool().remove(threat);
+    std::vector<ObjectiveCandidate> candidates;
+    generateThreatCandidates(world, threat, candidates);
+    commitGeneratedCandidates(world, threat, candidates);
+  }
+}
+
+} // namespace barricade

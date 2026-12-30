@@ -199,7 +199,7 @@ struct OrderRejected {
 /// (the \c ActionStarted{action, actor} shape).
 struct ObjectiveStarted {
   ObjectiveId objective; ///< The objective that started.
-  CharacterId owner;     ///< Whose objective it is.
+  AgentId owner;          ///< Whose objective it is (SIM-042: any agent).
 };
 
 /// \brief An objective was suspended (SIM-018).
@@ -209,19 +209,19 @@ struct ObjectiveStarted {
 /// was set aside, never that it was diminished.
 struct ObjectiveSuspended {
   ObjectiveId objective; ///< The objective that was suspended.
-  CharacterId owner;     ///< Whose objective it is.
+  AgentId owner;          ///< Whose objective it is (SIM-042: any agent).
 };
 
 /// \brief An objective was resumed (SIM-018).
 struct ObjectiveResumed {
   ObjectiveId objective; ///< The objective that was resumed.
-  CharacterId owner;     ///< Whose objective it is.
+  AgentId owner;          ///< Whose objective it is (SIM-042: any agent).
 };
 
 /// \brief An objective was completed (SIM-018).
 struct ObjectiveCompleted {
   ObjectiveId objective; ///< The objective that was completed.
-  CharacterId owner;     ///< Whose objective it is.
+  AgentId owner;          ///< Whose objective it is (SIM-042: any agent).
 };
 
 /// \brief An objective was abandoned (SIM-018).
@@ -237,7 +237,7 @@ struct ObjectiveCompleted {
 /// what the world needs recorded is the ending.
 struct ObjectiveAbandoned {
   ObjectiveId objective;         ///< The objective that was abandoned.
-  CharacterId owner;             ///< Whose objective it is.
+  AgentId owner;             ///< Whose objective it is (SIM-042: any agent).
   ObjectiveAbandonReason reason; ///< Why (objective_instance.hpp).
 };
 

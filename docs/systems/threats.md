@@ -52,11 +52,14 @@ Threat *types* are authored data, never entities, and they live in the
     threat-specific branch.
   - `capabilities` — `ThreatCapabilities`: five explicit `bool`s, all
     default-false, one per behaviour M4's tickets name — `canAttack`
-    (SIM-044), `canHide` (SIM-045), `canRetreat` (SIM-042/043),
-    `canSearch` (SIM-042/043), `canGuard` (SIM-042). Default-false is the
-    fail-closed direction (a threat that can do nothing until authored);
-    the flags are *permissions, never obligations* — a system reading an
-    unset flag degrades, it does not fail.
+    (SIM-044), `canHide` (SIM-045), `canRetreat` (SIM-043/044 — SIM-042
+    declined the retreat rule: no knowledge input exists yet),
+    `canSearch` (SIM-042/043 — SIM-042 ships the generation rule's
+    reader), `canGuard` (SIM-042 — the generation rule's reader; the
+    action side is SIM-043). Default-false is the fail-closed direction
+    (a threat that can do nothing until authored); the flags are
+    *permissions, never obligations* — a system reading an unset flag
+    degrades, it does not fail.
   - `senses` — `ThreatSenses`: vision/hearing booleans + ranges. **Read by
     `spawnThreat` since SIM-040** (proposal D6): a sense is wired into the
     runtime `Senses` component iff its flag is true and its range is finite
@@ -65,11 +68,13 @@ Threat *types* are authored data, never entities, and they live in the
     `kSameRoom` rule's base range; hearing is the `kHearing` kind's radius
     (same-room, no sightline). No geometry validation is needed: the
     same-room rules bound the domain (SIM-040 D7).
-  - *Behaviour configuration* has no member yet — the one-member-per-ticket
-    doctrine (the `CharacterProperties` precedent: the struct gains exactly
-    one member per content type, when its ticket lands) defers it to SIM-042,
-    where the preference shape is known. A recorded deviation from the
-    ticket's content list (proposal D4).
+  - `objectives` — `ThreatObjectivePreferences` (SIM-042): the
+    behaviour-configuration member the one-member-per-ticket doctrine (the
+    `CharacterProperties` precedent: the struct gains exactly one member per
+    content type, when its ticket lands) deferred until SIM-042 made the
+    preference shape known. One multiplicative priority scale per objective
+    type (default: neutral `1.0`), read by the threat generation rules
+    (threat_objectives.cpp) — the knob SIM-063's archetypes tune.
 - **`AgentCatalog`** — shared with characters
   ([characters.md](characters.md)): `add<Def>` issues an
   `AgentDefinitionId` from 1 across **both** definition types (one id
@@ -173,8 +178,25 @@ that:
 | `findAgent` | the standalone `AgentState` | **none** — the reserved arm was already live |
 | `findAttributeSet` / `attributeFractionsOf` | `ThreatState` → catalog → `properties.attributes` | the promised state arm |
 | `findSenses` | the component | none (component-based) |
+| `findThreatDefinition` | `ThreatState` → catalog → the `ThreatDefinition` (SIM-042 — the `findPersonalityDefinition` precedent, resolving the definition the generation rules read) | the SIM-042 addition |
 | `findPersonalityDefinition` | `nullptr` — threats carry no personality | none — the correct answer, not a gap |
 | `findPhysicalCondition` / psychology / relationship | `nullptr` — fail-closed | none |
+
+## Objective generation (SIM-042)
+
+SIM-042 makes threats the first agent kind beside characters to *generate*
+objectives. The generation module (`threat_objectives.cpp`) reads this
+module's authored data — the capability gates (`canSearch`, `canGuard`) and
+the `ThreatObjectivePreferences` priority scales — through
+`findThreatDefinition`, plus the threat's own `AgentState` and
+`KnowledgeBase`; it produces `kFollow` (pursue), `kInvestigate` (investigate
+a heard disturbance, or search a last-known position) and `kStay` (guard)
+candidates that commit through the shared objective manager (owner domain
+`AgentId`). The full rule table, the pursue-vs-search room discriminator and
+the preference arithmetic live in [objectives.md](objectives.md); this module
+ships the **data** they read and the **resolver** that reaches it. Committed
+threat objectives are inert until SIM-043 wires the threat decision chain —
+no consumer reads a threat holding yet.
 
 ## Determinism
 
@@ -192,9 +214,12 @@ validate-first battery are order-independent reads.
   [perception.md](perception.md)); knowledge content landed with SIM-041
   on the knowledge layer — `recentHearings` and the staleness lifecycle,
   no new threat-side storage ([knowledge.md](knowledge.md)); objective
-  generation (SIM-042), planning and movement driving (SIM-043), attacks
-  (SIM-044), hiding (SIM-045) are their own systems; this module ships the
-  data they read, nothing more.
+  generation landed with SIM-042 on the **generation** layer
+  ([objectives.md](objectives.md)) — this module ships the data it reads
+  (capabilities, preference scales) and the resolver (`findThreatDefinition`);
+  planning and movement driving (SIM-043), attacks (SIM-044), hiding
+  (SIM-045) are their own systems; this module ships the data they read,
+  nothing more.
 - **No scenario/blueprint authoring yet.** SIM-038's D3 ("No threats slot")
   reserved nothing for threats in the scenario format — they enter as new
   executable constructs, and the fail-closed loader covers the interim.
@@ -209,10 +234,13 @@ validate-first battery are order-independent reads.
 
 - Proposal: [sim-039-threat-definitions.md](../proposals/sim-039-threat-definitions.md)
   (decisions D1–D10, the change map, the follow-up index).
+- Proposal (SIM-042 — threat objectives): [sim-042-threat-objectives.md](../proposals/sim-042-threat-objectives.md).
 - Shared infrastructure: [characters.md](characters.md),
   [attributes.md](attributes.md), [entity-system.md](entity-system.md),
   [movement.md](movement.md), [perception.md](perception.md),
-  [knowledge.md](knowledge.md).
+  [knowledge.md](knowledge.md), [objectives.md](objectives.md).
 - Code: `include/barricade/world/threat.hpp` (the contracts),
   `src/world/threat.cpp`, `src/world/character.cpp` (the resolver arms),
-  `tests/test_threats.cpp`.
+  `include/barricade/world/threat_objectives.hpp`,
+  `src/world/threat_objectives.cpp`, `tests/test_threats.cpp`,
+  `tests/test_threat_objectives.cpp`.

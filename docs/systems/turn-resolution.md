@@ -20,7 +20,7 @@ the action boundary (CONTEXT.md, *Turn*).
 
 ## The canonical step lifecycle
 
-Phase 4 of the step lifecycle (the system update) runs the nine installed
+Phase 4 of the step lifecycle (the system update) runs the ten installed
 systems in the canonical order:
 
 | Phase | What runs | Fairness role |
@@ -28,7 +28,7 @@ systems in the canonical order:
 | 1. Snapshot preparation | no-op (reserved for SIM-065 — untouched) | — |
 | 2. Time advancement | `WorldState::advance(stepSize())` | — |
 | 3. Scheduled work | due one-shot tasks — e.g. an order issued here | the committed intention is selected and planned by *this* turn's decision loop |
-| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `updateFear` → `updateGroupFear` → `generatePersonalObjectives` → `runDecisionLoop`** | see below |
+| 4. System update | **`updateMovement` → `updateActions` → `updatePerception` → `resolveObservations` → `updateKnowledge` → `updateFear` → `updateGroupFear` → `generatePersonalObjectives` → `generateThreatObjectives` → `runDecisionLoop`** | see below |
 | 5. Event resolution | `EventBus::resolve()` — the action executor's stamps and the decision loop's discards deliver here | the turn's remaining events resolve after every phase-4 system |
 
 Two timeline properties:
@@ -189,7 +189,7 @@ installKnowledge(world);             // once per world, before first resolve
 installActionExecutor(world);        // movement-outcome stamps (SIM-027)
 installDecisionLoop(world);          // objective-end -> discardPlan (SIM-028)
 Scheduler scheduler;                 // fixed step, default 1 s
-installSimulationSystems(scheduler); // the canonical order (nine systems)
+installSimulationSystems(scheduler); // the canonical order (ten systems)
 // ... author rooms, spawn characters, issue orders ...
 scheduler.step(world);               // the canonical turn
 ```
@@ -209,11 +209,12 @@ completion. The three installs are one recipe, not three options.
   (belief installation after every perception run) *is* the consistency
   guarantee.
 - **The M2 decision pipeline has joined the list** (SIM-028): generation
-  (`generatePersonalObjectives`, SIM-020) runs after `resolveObservations`
-  and the belief prune — it reads each agent's own state, own *fresh*
-  beliefs and own holdings only, writes only to that agent's set and the
+  (`generatePersonalObjectives`, SIM-020, and its threat half
+  `generateThreatObjectives`, SIM-042) runs after `resolveObservations`
+  and the belief prune — each reads its own agents' state, own *fresh*
+  beliefs and own holdings only, writes only to those agents' sets and the
   world's candidate pool, and walks agents in ascending token order — and
-  the decision loop (`runDecisionLoop`, SIM-028) runs last, ninth. The
+  the decision loop (`runDecisionLoop`, SIM-028) runs last, tenth. The
   former one-turn belief lag is **gone**: `resolveObservations` (system 4)
   installs this turn's observations as belief before generation runs, so
   both act on the turn's own resolution. (The one-turn engage→execute lag

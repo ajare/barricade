@@ -9,12 +9,15 @@
 /// value.
 ///
 /// \par Subtype relationships
-/// Some domains are subtypes of others: a CharacterId *is* an EntityId, and
-/// a ThreatId *is* an EntityId. These relationships are expressed as implicit
-/// conversions (static polymorphism): CharacterId → EntityId compiles, but
-/// EntityId → CharacterId does not. The underlying raw values are identical —
-/// the conversion is zero-cost type reinterpretation with no registry
-/// involvement. See IdUpcastTraits below.
+/// Some domains are subtypes of others: a CharacterId *is* an AgentId, a
+/// ThreatId *is* an AgentId, and an AgentId *is* an EntityId. These
+/// relationships are expressed as implicit conversions (static
+/// polymorphism): CharacterId → AgentId compiles, but AgentId →
+/// CharacterId does not. The underlying raw values are identical — the
+/// conversion is zero-cost type reinterpretation with no registry
+/// involvement. See IdUpcastTraits below. (C++ user-defined conversions do
+/// not chain, so the direct CharacterId → EntityId and ThreatId →
+/// EntityId upcasts stay declared alongside the Agent layer.)
 ///
 /// \par Invalid / null semantics
 /// A default-constructed Id is **invalid**. The invalid representation is the
@@ -160,6 +163,12 @@ struct EntityTag {};
 struct CharacterTag {};
 /// \brief Tag for the ThreatId domain (antagonist agents).
 struct ThreatTag {};
+/// \brief Tag for the AgentId domain (the supertype of every agent kind:
+/// characters and threats — SIM-042). Agents act in the built environment
+/// (CONTEXT.md's Agent term); the domain exists so agent-level surfaces —
+/// objective ownership among them — can be typed once across kinds
+/// instead of per kind.
+struct AgentTag {};
 /// \brief Tag for the RoomId domain (world rooms/areas).
 struct RoomTag {};
 /// \brief Tag for the AgentDefinitionId domain (authored agent definitions:
@@ -178,6 +187,10 @@ using EntityId = Id<EntityTag>;
 using CharacterId = Id<CharacterTag>;
 /// \brief Identifier for a threat.
 using ThreatId = Id<ThreatTag>;
+/// \brief Identifier for an agent — the supertype of characters and
+/// threats (SIM-042). An objective's owner is an AgentId: whichever agent
+/// kind holds it.
+using AgentId = Id<AgentTag>;
 /// \brief Identifier for a room.
 using RoomId = Id<RoomTag>;
 /// \brief Identifier for an authored agent definition (SIM-010).
@@ -190,12 +203,17 @@ using ActionId = Id<ActionTag>;
 // ---------------------------------------------------------------------------
 // Subtype relationships (static polymorphism).
 //
-// Characters and threats ARE entities. These specialisations enable implicit
-// upcast from subtype domains to EntityId. The raw values are identical —
-// a CharacterId(5) and EntityId(5) refer to the same underlying token.
+// Characters and threats ARE entities, and both ARE agents. These
+// specialisations enable implicit upcast from subtype domains to their
+// supertypes. The raw values are identical — a CharacterId(5), an
+// AgentId(5) and an EntityId(5) refer to the same underlying token.
 //
-// Direction matters: CharacterId → EntityId compiles; EntityId → CharacterId
-// does not (not every entity is a character).
+// Direction matters: CharacterId → AgentId compiles; AgentId →
+// CharacterId does not (not every agent is a character). The Agent layer
+// sits between the kind domains and EntityId: CharacterId → AgentId →
+// EntityId. User-defined conversions do not chain, so the direct
+// CharacterId → EntityId and ThreatId → EntityId upcasts are declared
+// alongside — every pair in the lattice has its own specialisation.
 // ---------------------------------------------------------------------------
 
 template <>
@@ -205,6 +223,21 @@ struct IdUpcastTraits<CharacterTag, EntityTag> {
 
 template <>
 struct IdUpcastTraits<ThreatTag, EntityTag> {
+  static constexpr bool kUpcasts = true;
+};
+
+template <>
+struct IdUpcastTraits<CharacterTag, AgentTag> {
+  static constexpr bool kUpcasts = true;
+};
+
+template <>
+struct IdUpcastTraits<ThreatTag, AgentTag> {
+  static constexpr bool kUpcasts = true;
+};
+
+template <>
+struct IdUpcastTraits<AgentTag, EntityTag> {
   static constexpr bool kUpcasts = true;
 };
 

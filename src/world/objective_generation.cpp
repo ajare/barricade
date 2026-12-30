@@ -57,7 +57,7 @@ std::vector<EntityId> characterTokens(const WorldState &world) {
 /// type, so it still suppresses (a suspended follow is not a free follow).
 /// The manager permits multiple same-type holdings; generation's policy is
 /// deliberately stricter (proposal §3.6) — predictable beats permissive.
-bool holdsType(const WorldState &world, CharacterId owner,
+bool holdsType(const WorldState &world, AgentId owner,
                ObjectiveType type) {
   const ObjectiveSet *set = world.objectives().findSet(world, owner);
   if (set == nullptr) {
@@ -150,16 +150,25 @@ void generateCandidates(const WorldState &world, CharacterId owner,
   remainWithGroup(world, owner, out);
 }
 
+/// One character agent's generation run: produce, then the shared commit.
+void processAgent(WorldState &world, CharacterId owner) {
+  std::vector<ObjectiveCandidate> candidates;
+  generateCandidates(world, owner, candidates);
+  commitGeneratedCandidates(world, owner, candidates);
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
-// Per-agent processing: dedup, then commit or pool (D1, D2)
+// The shared commit step (SIM-042): dedup, then commit or pool (D1, D2)
 // ---------------------------------------------------------------------------
 
-/// One agent's generation run: produce, dedup, commit-or-pool.
+/// One agent's produced candidates: dedup, then commit-or-pool.
 ///
 /// Dedup is one pass, first-wins: a candidate whose type was already
 /// produced this run, or is already held, is suppressed (D2). Survivors
 /// commit through \c insertObjective with \c ObjectiveSource::kInternal and
-/// the rule row's priority — \c kInserted is done (the instance layer
+/// the candidate's priority — \c kInserted is done (the instance layer
 /// published \c ObjectiveStarted; generation publishes nothing of its own,
 /// D6), \c kSlotsFull lands the candidate in the pool (SIM-019 §5.1: a full
 /// set rejecting generation is correct behaviour, not a failure), and any
@@ -169,10 +178,13 @@ void generateCandidates(const WorldState &world, CharacterId owner,
 /// practically-unreachable guard) and pinned as such in the tests. A future
 /// rule that can produce a legitimate rejection reopens the drop line
 /// deliberately.
-void processAgent(WorldState &world, CharacterId owner) {
-  std::vector<ObjectiveCandidate> candidates;
-  generateCandidates(world, owner, candidates);
-
+///
+/// SIM-042 extracted this from the character walker's processAgent so the
+/// threat walker composes the identical discipline — the code is shared,
+/// the rule sets are not.
+void commitGeneratedCandidates(WorldState &world, AgentId owner,
+                               const std::vector<ObjectiveCandidate>
+                                   &candidates) {
   // Within-run collapse: at most one candidate per type per agent per run
   // (fixed array indexed by type — the table pattern; generative bounds
   // come from kObjectiveTypeCount, so a new ObjectiveType extends it for
@@ -208,25 +220,23 @@ void processAgent(WorldState &world, CharacterId owner) {
   }
 }
 
-} // namespace
-
 // ---------------------------------------------------------------------------
 // ObjectiveCandidatePool (D8)
 // ---------------------------------------------------------------------------
 
 void ObjectiveCandidatePool::clear() noexcept { pools_.clear(); }
 
-void ObjectiveCandidatePool::remove(CharacterId owner) noexcept {
+void ObjectiveCandidatePool::remove(AgentId owner) noexcept {
   pools_.erase(owner);
 }
 
-void ObjectiveCandidatePool::add(CharacterId owner,
+void ObjectiveCandidatePool::add(AgentId owner,
                                  const ObjectiveCandidate &candidate) {
   pools_[owner].push_back(candidate);
 }
 
 const std::vector<ObjectiveCandidate> *ObjectiveCandidatePool::find(
-    CharacterId owner) const noexcept {
+    AgentId owner) const noexcept {
   const auto it = pools_.find(owner);
   return it == pools_.end() ? nullptr : &it->second;
 }
@@ -267,18 +277,19 @@ void generatePersonalObjectives(WorldState &world, CharacterId owner) {
 }
 
 const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
-    const WorldState &world, CharacterId owner) noexcept {
+    const WorldState &world, AgentId owner) noexcept {
   // The liveness boundary (the SIM-019 D12 pattern): a dead owner's
   // candidates are invisible, never actionable. Fail-safe: null for
   // invalid, dead or foreign tokens; null for a live owner with no
-  // unaccepted candidates.
-  if (findCharacter(world, owner) == nullptr) {
+  // unaccepted candidates. SIM-042: findAgent — the kind-agnostic check,
+  // so threat owners resolve too.
+  if (findAgent(world, owner) == nullptr) {
     return nullptr;
   }
   return world.candidatePool().find(owner);
 }
 
-bool rulePremiseHolds(const WorldState &world, CharacterId agent,
+bool rulePremiseHolds(const WorldState &world, AgentId agent,
                       const ObjectiveCandidate &candidate) noexcept {
   // Per-rule dispatch (SIM-021 §3.5, D4): the rule layer owns its rules'
   // trigger knowledge; the candidate layer composes the answer, never
@@ -321,6 +332,101 @@ bool rulePremiseHolds(const WorldState &world, CharacterId agent,
         return false; // No record: no handle on the target.
       }
       return !factIsStale(belief->second, KnowledgeFact::kRoom, world.now());
+    }
+    case GenerationRuleId::kPursueTarget: {
+      // Mirrors the rule body (SIM-042): an EntityTarget resolving as a
+      // live **character** — the rule's findCharacter gate, so a threat
+      // belief never silently becomes a pursuit target — and the agent
+      // still holds a fresh belief record for it. The CharacterId
+      // construction is the raw() domain exit the ids.hpp contract
+      // documents: the token came from the agent's own belief index.
+      const EntityTarget *entity =
+          std::get_if<EntityTarget>(&candidate.target);
+      if (entity == nullptr) {
+        return false;
+      }
+      if (entity->entity == EntityId(agent)) {
+        return false; // Self-target: malformed, the same posture.
+      }
+      if (findCharacter(world, CharacterId(entity->entity.raw())) == nullptr) {
+        return false;
+      }
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return false;
+      }
+      const auto belief = kb->known.find(entity->entity);
+      if (belief == kb->known.end()) {
+        return false;
+      }
+      return !factIsStale(belief->second, KnowledgeFact::kRoom, world.now());
+    }
+    case GenerationRuleId::kInvestigateDisturbance: {
+      // The point still answers to a hearing: a record at the candidate's
+      // position (exact value match — the rule body copied that record's
+      // position) within the retention window.
+      const PointTarget *point =
+          std::get_if<PointTarget>(&candidate.target);
+      if (point == nullptr) {
+        return false;
+      }
+      const std::vector<Observation> hearings =
+          recentHearings(world, agent, world.now());
+      for (const Observation &obs : hearings) {
+        if (obs.position == point->point) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case GenerationRuleId::kSearchLastKnown: {
+      // The agent still holds a fresh belief about a live character whose
+      // last-known position matches the candidate's point.
+      const PointTarget *point =
+          std::get_if<PointTarget>(&candidate.target);
+      if (point == nullptr) {
+        return false;
+      }
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return false;
+      }
+      for (const auto &[token, entry] : kb->known) {
+        if (token == EntityId(agent)) {
+          continue; // Self: malformed, the same posture.
+        }
+        if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+          continue; // Not a character: the rule's gate.
+        }
+        if (factIsStale(entry, KnowledgeFact::kPosition, world.now())) {
+          continue; // Stale: no fresh handle.
+        }
+        if (entry.lastKnownPosition == point->point) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case GenerationRuleId::kGuardLocation: {
+      // The negative trigger still holds: no fresh belief about any live
+      // character exists. (When a belief appears, the guard proposal is
+      // excluded; a held guard survives — the held/generated asymmetry.)
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return true; // No knowledge: trivially no fresh belief.
+      }
+      for (const auto &[token, entry] : kb->known) {
+        if (token == EntityId(agent)) {
+          continue; // Self: not a character belief.
+        }
+        if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+          continue; // Not a character.
+        }
+        if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+          return false; // A fresh character belief: the trigger lapsed.
+        }
+      }
+      return true;
     }
     case GenerationRuleId::kCount:
     default:

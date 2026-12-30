@@ -31,7 +31,8 @@
 ///
 /// \par The creation contract (enforced, not documented)
 /// \c startObjective is the **only** way an instance comes into
-/// existence: it validates the owner (a live character), the id (not the
+/// existence: it validates the owner (a live agent — SIM-042 widened the
+/// owner domain from characters to agents), the id (not the
 /// invalid sentinel), the target kind (the definition's type's required
 /// payload — the runtime face of SIM-017's triangle) and the target's
 /// semantics against the live world, then populates the instance active
@@ -139,7 +140,8 @@ enum class ObjectiveTransitionResult {
 /// reports the same value.
 enum class ObjectiveStartResult {
   kStarted,            ///< Instance created, activated; event published.
-  kInvalidOwner,       ///< owner does not resolve to a live character.
+  kInvalidOwner,       ///< owner does not resolve to a live agent (SIM-042:
+                       ///< character or threat — \c findAgent).
   kInvalidId,          ///< id is the invalid sentinel.
   kTargetKindMismatch, ///< target's alternative is not the type's payload.
   kTargetInvalid,      ///< target fails its kind's validity rules.
@@ -191,7 +193,8 @@ enum class ObjectiveAbandonReason {
 /// suspension accounting, SIM-021's sweep, SIM-029's diagnostics).
 struct ObjectiveInstance {
   ObjectiveId id;                 ///< Identity, supplied by the holder.
-  CharacterId owner;              ///< Whose goal this is.
+  AgentId owner;                  ///< Whose goal this is — any live agent
+                                  ///< (SIM-042: characters and threats).
   ObjectiveDefinition definition; ///< The type, by value (SIM-017 D2).
   ObjectiveTarget target;         ///< The concrete target (the variant).
   ObjectiveStatus status;         ///< Lifecycle position.
@@ -217,9 +220,12 @@ static_assert(std::is_aggregate_v<ObjectiveInstance>,
 ///
 /// Validation order is fixed and documented (determinism; first failure
 /// wins, \c out is untouched, nothing is published):
-/// 1. **Owner** — \c findCharacter resolves a live character (the
-///    \c interpretOrder kInvalidCharacter precedent: a character
-///    operation never acts on an invalid, stale or non-character token).
+/// 1. **Owner** — \c findAgent resolves a live **agent** (SIM-042: the
+///    owner domain widened from characters to agents — the kind-agnostic
+///    resolver whose contract reserved exactly this, so characters and
+///    threats validate through one check and future agent kinds need no
+///    change; world-object tokens stay rejected — they carry no \c
+///    AgentState).
 /// 2. **Id** — not the invalid sentinel. The holder mints ids (SIM-019);
 ///    this function checks, it does not mint.
 /// 3. **Kind** — the target variant holds exactly the payload the
@@ -243,7 +249,7 @@ static_assert(std::is_aggregate_v<ObjectiveInstance>,
 /// compatibility (no consumer yet — the manager's insertion rules are
 /// type-blind, SIM-019).
 ObjectiveStartResult startObjective(WorldState &world, ObjectiveInstance &out,
-                                    CharacterId owner, ObjectiveId id,
+                                    AgentId owner, ObjectiveId id,
                                     const ObjectiveDefinition &definition,
                                     const ObjectiveTarget &target,
                                     ObjectiveSource source);

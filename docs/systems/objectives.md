@@ -154,7 +154,7 @@ status, progress and runtime context:
 ```cpp
 struct ObjectiveInstance {
   ObjectiveId id;                 // supplied by the holder (SIM-019 mints)
-  CharacterId owner;              // whose goal this is
+  AgentId owner;                  // whose goal this is (SIM-042: any agent)
   ObjectiveDefinition definition; // the type, by value
   ObjectiveTarget target;         // the concrete target (the variant)
   ObjectiveStatus status;         // lifecycle position
@@ -326,7 +326,9 @@ everywhere.
 
 Each agent's holding is an `ObjectiveSet`: **one primary slot plus two
 secondary slots** — a hard capacity of three *held* intentions — stored
-in a map keyed by `CharacterId`. Every entry is an `ObjectiveEntry`: the
+in a map keyed by `AgentId` (SIM-042 widened the owner domain from
+characters to agents; threats hold through the same manager). Every entry
+is an `ObjectiveEntry`: the
 instance **by value** (SIM-018's trivially-copyable guarantee is what
 makes this cheap and copy-safe), plus the two manager-side facts:
 
@@ -490,45 +492,30 @@ other producer uses: commit when there's room, never overwrite.
 
 ### The rule table
 
-`generatePersonalObjectives(WorldState&)` is a phase-4 simulation system
-(canonical order #6, after `resolveObservations` and the belief prune). Each turn it walks live
-characters in ascending token order and, for each, consults a
-constexpr table of **generation rules** — `kGenerationRules[]`, one row
-per `GenerationRuleId`. Each row is a complete decision: the definition
-to propose, the priority to commit with, and the rule id that produced
-it (provenance rides on every `ObjectiveCandidate`). The table is the
-seam the decision model will be tuned through: changing *what agents
-want* is a table edit plus a rule body, never a scheduler or manager
-change.
+`generatePersonalObjectives(WorldState&)` and `generateThreatObjectives(WorldState&)` are phase-4 simulation systems (canonical order **#8** and **#9** — the threat walk runs immediately after the character walk, before the decision loop). Each turn they walk live agents in ascending token order and, for each, consult a constexpr table of **generation rules** — `kGenerationRules[]`, one row per `GenerationRuleId`. Each row is a complete decision: the definition to propose, the priority to commit with, and the rule id that produced it (provenance rides on every `ObjectiveCandidate`). The table is the seam the decision model will be tuned through: changing *what agents want* is a table edit plus a rule body, never a scheduler or manager change.
 
-A **per-agent overload** — `generatePersonalObjectives(WorldState&,
-CharacterId)` — runs the same discipline for a single agent: the same
-rule-table consultation over that agent's own state and beliefs, with the
-run-start pool reset (D3) scoped to that agent's entry, so every other
-agent's holdings and pooled candidates are untouched. Invalid, dead or
-foreign owners are no-ops (the D12 liveness boundary). The scheduler
-registers the world-wide form; the per-agent form is the handle
-per-agent callers use — the blueprint editor's Generate button runs one
-agent's rules, not everyone's. Step turn's world-wide generation is
-unaffected.
+**SIM-042 widened the table to all agents.** It now holds **five** rules under one vocabulary, but dispatch is **kind-scoped**: the character walk (`generatePersonalObjectives`, the `CharacterState` view) fires only the character rule; the threat walk (`generateThreatObjectives`, the `ThreatState` view) fires only the threat rules. The owner domain is `AgentId` (SIM-042's widening), so threats hold objectives through the same manager and the same produce → dedup → commit-or-pool discipline — `commitGeneratedCandidates`, the shared commit step both walkers compose. The character rule — `kRemainWithGroup`: *if I freshly believe a live character is in my room, I want to remain with them* (the lowest-token such character, as the total order) — outputs a `kFollow` objective. The four threat rules are documented under Threat generation below.
 
-Exactly **one rule is live** today — `kRemainWithGroup`: *if I freshly
-believe a live character is in my room, I want to remain with them*
-(the lowest-token such character, as the total order). Its output is a
-`kFollow` objective at the row's explicit priority. The four further
-rules the design anticipates — safe location, avoid danger, investigate
-disturbance, personal needs — are **deliberately absent**: each waits on
-an input ticket (threat perception, disturbance events, need
-simulation), and the codebase carries no dormant enum values, stubs or
-flags for them. Appending one later is a six-step recipe — one
-`GenerationRuleId` value, one `kAllGenerationRules` entry, one
-`kGenerationRules` row, one rule body, **one `rulePremiseHolds` premise
-case** (SIM-021: a missed case silently excludes the rule's candidates —
-the fail-closed default makes the step load-bearing), and the count pin
-in the generation test — documented in the SIM-021 proposal (§5.1); the
-structural invariants (finite priorities, table covers every id,
-generative id order) are `static_assert`ed so the append cannot quietly
-break the framework.
+A **per-agent overload** — `generatePersonalObjectives(WorldState&, CharacterId)` — runs the same discipline for a single character: the same rule-table consultation over that agent's own state and beliefs, with the run-start pool reset (D3) scoped to that agent's entry, so every other agent's holdings and pooled candidates are untouched. Invalid, dead or foreign owners are no-ops (the D12 liveness boundary). The scheduler registers the world-wide form; the per-agent form is the handle per-agent callers use — the blueprint editor's Generate button runs one character's rules, not everyone's. Step turn's world-wide generation is unaffected. There is deliberately **no per-threat overload** (the first-consumer rule: no threat editor surface exists yet).
+
+Appending a rule is a six-step recipe — one `GenerationRuleId` value, one `kAllGenerationRules` entry, one `kGenerationRules` row, one rule body **in the matching kind's dispatcher** (the character walk's `generateCandidates` or the threat walk's), **one `rulePremiseHolds` premise case** (SIM-021: a missed case silently excludes the rule's candidates — the fail-closed default makes the step load-bearing), and the count pin in the generation test — documented in the SIM-021 proposal (§5.1); the structural invariants (finite priorities, table covers every id, generative id order) are `static_assert`ed so the append cannot quietly break the framework.
+
+### Threat generation (SIM-042)
+
+`generateThreatObjectives(WorldState&)` is the threat half of the producer. Each threat consults the same rule table over its **own** `ThreatDefinition` (the capability gates and preference scales — authored data, reached through `findThreatDefinition`), its own `AgentState` (its room) and its own `KnowledgeBase`:
+
+| Rule | Gate | Trigger (the threat's own knowledge) | Output | Priority |
+|---|---|---|---|---|
+| `kPursueTarget` | — | a fresh belief about a live character believed **here** | `kFollow` on the lowest-token qualifier | 0.7 |
+| `kInvestigateDisturbance` | — | a hearing within the retention window | `kInvestigate` at the most recent heard point | 0.6 |
+| `kSearchLastKnown` | `canSearch` | a fresh belief about a live character believed **elsewhere** | `kInvestigate` at the last-known position | 0.5 |
+| `kGuardLocation` | `canGuard` | **no** fresh belief about any live character | `kStay` — hold position | 0.3 |
+
+**The pursue-vs-search discriminator is the room** the belief places the character in, not the belief's age: `updateKnowledge` prunes fully-stale entries before generation runs in the same turn, so every surviving belief is fresh, and a belief in another room is what makes search fire while pursue stays silent. `factIsStale` remains the rules' freshness gate, load-bearing when per-fact windows diverge. Investigate is entity-agnostic (it reads the hearing log, so any heard disturbance fires it); pursue, search and guard read the belief index and gate on `findCharacter` — a threat will not pursue or search another threat. Guard is the **negative trigger**: what a threat wants when nothing fresher does (a threat's `kStay` is `kStay` — hold position, not flee; SIM-042 D4).
+
+**Capability gates degrade silently** ("permissions, never obligations" — SIM-040's posture): a rule whose flag the definition does not set produces nothing. **Preference scales** (`ThreatObjectivePreferences::priorityScale`, one per objective type, threat.hpp) multiply the row priority at production — multiplicative, so the table's relative ordering survives the scale; non-finite entries fail closed to the neutral `1.0` at the arithmetic site (SIM-042 D5). This is the knob SIM-063's archetypes tune.
+
+"Approach detected character" is absorbed by `kPursueTarget` (the same knowledge fact, the same output). Hide and retreat defer: `canHide`'s consumer is SIM-045, and retreat's trigger state does not exist yet (SIM-043/044) — the house refuses dormant stubs. Committed threat objectives are **inert** until SIM-043 wires the threat decision chain (collection, scoring, selection, sweep): the character chain's walk is the `CharacterState` view, so threats are structurally invisible to it, and no consumer reads a threat holding yet — the SIM-019 "stale entries cost memory only" posture.
 
 ### The commit/reject contract
 
@@ -561,14 +548,16 @@ free secondary sit side by side, distinguishable by `source`.
 
 A rule reads **only** the generating agent's own state: its `AgentState`
 (own room), its own freshness-gated `KnowledgeBase` (a belief counts
-only while its room fact is within the staleness window), and its own
-holdings (the dedup gate). It never reads another agent's beliefs, the
-authoritative truth about a target's current room, or anything the agent
-has not perceived. An entity that exists but was never observed
-generates nothing; a target that has since moved is still followed while
-the belief is fresh — belief beats truth, by design. This turn's
+only while its room fact is within the staleness window), its own
+holdings (the dedup gate), and — for a threat — its own
+`ThreatDefinition` (the authored capability gates and preference scales;
+that is the agent's own content, not world state). It never reads another
+agent's beliefs, the authoritative truth about a target's current room, or
+anything the agent has not perceived. An entity that exists but was never
+observed generates nothing; a target that has since moved is still followed
+while the belief is fresh — belief beats truth, by design. This turn's
 observations install as belief via `resolveObservations` (system 4), before
-generation (system 6) runs, so a turn acts on the turn's own resolution —
+generation (system 8) runs, so a turn acts on the turn's own resolution —
 the former one-turn belief lag is gone.
 
 ### Deliberately absent from generation
@@ -1093,7 +1082,7 @@ rejection — and `startObjective`'s validation order is fixed, so the same
 invalid input always reports the same result. SIM-019 answers the
 remaining questions: **issuance** is a per-world monotonic counter (gaps
 after failed starts are deterministic and never reused); **manager
-iteration** is ordered (`std::map` keyed by `CharacterId`); check orders
+iteration** is ordered (`std::map` keyed by `AgentId`); check orders
 are fixed, so the same invalid input always yields the same result value
 with the same (non-)effects; the promotion rule is a total order (finite
 priorities × unique ids), so the cascade's winner never depends on
@@ -1175,9 +1164,10 @@ sequence.
   question (planning, execution, recovery) belongs to SIM-025 onward.
 - **Generation vs manager**: generation proposes under the manager's
   contract (commit when there's room, never overwrite) and may read only
-  the generating agent's own knowledge and state; the manager decides
-  acceptance. The pool between them is a hand-off (cleared every run),
-  not shared storage.
+  the generating agent's own knowledge and state — the owner domain is
+  `AgentId`, so this boundary is agent-kind-neutral (a character rule and
+  a threat rule read the same way); the manager decides acceptance. The
+  pool between them is a hand-off (cleared every run), not shared storage.
 - **Candidates vs scoring**: the evaluation set is data — eligible
   holdings and live proposals, filters applied, no score field, no
   ranking; scoring (SIM-022) weighs candidates with factor breakdowns as
@@ -1207,7 +1197,8 @@ sequence.
 - Proposal (SIM-022): [sim-022-objective-utility-evaluation.md](../proposals/sim-022-objective-utility-evaluation.md)
 - Proposal (SIM-023): [sim-023-decision-selection.md](../proposals/sim-023-decision-selection.md)
 - Proposal (SIM-028 — integration): [sim-028-integration.md](../proposals/sim-028-integration.md)
+- Proposal (SIM-042 — threat objectives): [sim-042-threat-objectives.md](../proposals/sim-042-threat-objectives.md)
 - Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21), [SIM-022 — #22](https://github.com/ajare/barricade/issues/22), [SIM-023 — #23](https://github.com/ajare/barricade/issues/23)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
-- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`, `include/barricade/world/objective_selection.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`, `tests/test_objective_selection.cpp`
+- Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`, `include/barricade/world/objective_selection.hpp`, `include/barricade/world/threat_objectives.hpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`, `tests/test_objective_selection.cpp`, `tests/test_threat_objectives.cpp`

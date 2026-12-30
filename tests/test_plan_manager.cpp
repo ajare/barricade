@@ -229,7 +229,7 @@ struct PlanWorld {
 /// fields below are every scalar the lifecycle and the manager touch).
 struct ObjectiveSnapshot {
   ObjectiveId id{};
-  CharacterId owner{};
+  AgentId owner{}; // SIM-042: the owner domain widened to AgentId.
   ObjectiveStatus status = ObjectiveStatus::kActive;
   float progress = 0.0f;
   ObjectiveSource source = ObjectiveSource::kPlayer;

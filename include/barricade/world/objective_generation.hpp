@@ -63,6 +63,18 @@
 /// churn: the system entry point, the candidate struct, the commit path and
 /// the pool all stay.
 ///
+/// \par SIM-042: the rule vocabulary goes all-agent
+/// SIM-042 appends four threat rules (pursue, investigate disturbance,
+/// search last-known, guard) and widens the owner domain: the pool, the
+/// commit path and the premise query are keyed/typed by \c AgentId, so
+/// threats hold objectives through the same manager and the same
+/// produce → dedup → commit-or-pool discipline (\c
+/// commitGeneratedCandidates — the shared commit step both walkers
+/// compose). The table is the all-agent rule table; **dispatch is
+/// kind-scoped** — \c generatePersonalObjectives fires the character rule,
+/// \c generateThreatObjectives (threat_objectives.hpp) fires the threat
+/// rules. One vocabulary, one table, one premise dispatch; two rule sets.
+///
 /// \par Determinism (D3)
 /// Inherited discipline, applied — nothing new invented: the agent walk is
 /// a sorted token list (the SIM-012 rule), the belief scan iterates \c
@@ -115,21 +127,40 @@ class WorldState; ///< Free functions below take it by reference only.
 /// one output type — the goal vocabulary stays \c ObjectiveType, and the two
 /// meet in \c ObjectiveCandidate's \c definition field.
 ///
-/// Exactly one value is live today: \c kRemainWithGroup (D9). The ticket's
-/// other four examples are deferred by input dependency (file-level doc,
-/// "The input gap") and are registered nowhere — appending one is the
-/// documented four-step add pattern.
+/// Exactly one character rule is live today: \c kRemainWithGroup (D9).
+/// The character ticket's other four examples are deferred by input
+/// dependency (file-level doc, "The input gap") and are registered
+/// nowhere. SIM-042 appends the four **threat** rules below — the
+/// append pattern is the documented one (rule value, table row, dispatch
+/// line, premise case), and the completeness static_asserts fail the
+/// build at the add site if a step is missed.
 enum class GenerationRuleId {
   kRemainWithGroup, ///< Remain with the agents one currently believes are
                     ///< present — naively, \c kFollow on a freshly believed
                     ///< same-room agent (D9).
+  kPursueTarget,    ///< Threat: pursue a live character freshly believed to
+                    ///< be in the threat's own room — \c kFollow on the
+                    ///< lowest-token qualifier (SIM-042).
+  kInvestigateDisturbance, ///< Threat: investigate a point heard within
+                           ///< the retention window — \c kInvestigate at
+                           ///< the most recent hearing's position (SIM-042).
+  kSearchLastKnown, ///< Threat: search the last-known position of a live
+                    ///< character believed elsewhere — \c kInvestigate,
+                    ///< gated \c canSearch (SIM-042).
+  kGuardLocation,   ///< Threat: guard position — \c kStay when nothing
+                    ///< fresher wants the threat, gated \c canGuard
+                    ///< (SIM-042).
   kCount,           ///< Sentinel: never a real rule; keeps the completeness
                     ///< static_asserts below compile-checked.
 };
 
 /// \brief Every generation rule, in enum declaration order.
 inline constexpr GenerationRuleId kAllGenerationRules[] = {
-    GenerationRuleId::kRemainWithGroup};
+    GenerationRuleId::kRemainWithGroup,
+    GenerationRuleId::kPursueTarget,
+    GenerationRuleId::kInvestigateDisturbance,
+    GenerationRuleId::kSearchLastKnown,
+    GenerationRuleId::kGuardLocation};
 
 /// \brief The number of generation rules (\c kCount as \c std::size_t) —
 /// the bound of the generative checks below.
@@ -208,7 +239,30 @@ inline constexpr GenerationRule kGenerationRules[] = {
     {GenerationRuleId::kRemainWithGroup,
      ObjectiveDefinition{ObjectiveType::kFollow, 0.0f, 0.0f,
                          ObjectivePersistence::kPersistent},
-     0.5f}};
+     0.5f},
+    // The four threat rows (SIM-042). Priorities are M2-style
+    // placeholders, ordered by signal freshness: a fresh pursuit target
+    // outranks a fresh hearing, which outranks a fresh-but-unconfirmed
+    // belief, which outranks an idle posture. Within-run dedup makes
+    // investigate outrank search for the shared \c kInvestigate type
+    // (dispatch order = enum order, first-wins) — consistent with these
+    // priorities.
+    {GenerationRuleId::kPursueTarget,
+     ObjectiveDefinition{ObjectiveType::kFollow, 0.0f, 0.0f,
+                         ObjectivePersistence::kPersistent},
+     0.7f},
+    {GenerationRuleId::kInvestigateDisturbance,
+     ObjectiveDefinition{ObjectiveType::kInvestigate, 0.0f, 0.0f,
+                         ObjectivePersistence::kPersistent},
+     0.6f},
+    {GenerationRuleId::kSearchLastKnown,
+     ObjectiveDefinition{ObjectiveType::kInvestigate, 0.0f, 0.0f,
+                         ObjectivePersistence::kPersistent},
+     0.5f},
+    {GenerationRuleId::kGuardLocation,
+     ObjectiveDefinition{ObjectiveType::kStay, 0.0f, 0.0f,
+                         ObjectivePersistence::kPersistent},
+     0.3f}};
 
 static_assert(
     std::size(kGenerationRules) == kGenerationRuleCount,
@@ -327,7 +381,9 @@ static_assert(std::is_aggregate_v<ObjectiveCandidate>,
 /// owner's candidates are invisible, never actionable. There is no purge API
 /// beyond the per-run clear (proposal §1.6).
 ///
-/// Storage is a \c std::map keyed by \c CharacterId — owner order,
+/// Storage is a \c std::map keyed by \c AgentId (SIM-042 — the owner
+/// domain widened with the manager's; characters and threats pool
+/// alike) — owner order,
 /// deterministic iteration, the manager's shape. Non-copyable, the
 /// WorldState/OBJECTIVE-layer posture: one pool per world, held by value
 /// inside it (SIM-003's ownership contract). Copy is deleted; move is
@@ -359,14 +415,14 @@ public:
   /// one-owner form the per-agent entry point uses, so a per-agent run
   /// rebuilds its owner's hand-off and leaves every other owner's entry
   /// untouched. Erasing an absent owner is a no-op.
-  void remove(CharacterId owner) noexcept;
+  void remove(AgentId owner) noexcept;
 
   /// \brief Append one unaccepted candidate to \c owner's entry (creating
   /// the entry if absent).
   ///
   /// Order is production order (table order within a run, ascending owner
   /// order across runs) — the pool records, it never re-sorts.
-  void add(CharacterId owner, const ObjectiveCandidate &candidate);
+  void add(AgentId owner, const ObjectiveCandidate &candidate);
 
   /// \brief \c owner's unaccepted candidates, or \c nullptr.
   ///
@@ -375,13 +431,13 @@ public:
   /// the next run's clear erases it — the liveness layer is the public
   /// query's job (\c findGeneratedCandidates), not this raw lookup's.
   /// Never throws.
-  const std::vector<ObjectiveCandidate> *find(CharacterId owner) const noexcept;
+  const std::vector<ObjectiveCandidate> *find(AgentId owner) const noexcept;
 
   /// \brief True iff the pool holds no entries at all.
   bool empty() const noexcept;
 
 private:
-  std::map<CharacterId, std::vector<ObjectiveCandidate>>
+  std::map<AgentId, std::vector<ObjectiveCandidate>>
       pools_; ///< Owner-keyed entries, owner order (std::map).
 };
 
@@ -434,6 +490,27 @@ void generatePersonalObjectives(WorldState &world);
 /// runs one agent's rules, not everyone's.
 void generatePersonalObjectives(WorldState &world, CharacterId owner);
 
+/// \brief The shared commit step of the generation discipline (SIM-042).
+///
+/// Dedup then commit-or-pool, exactly as the walkers' inner loop: a
+/// candidate whose type was already produced this run (the \c produced
+/// array's within-run collapse, first-wins in the given order) or is
+/// already held (any slot, any status) is suppressed (D2); survivors
+/// commit through \c insertObjective with \c ObjectiveSource::kInternal
+/// and the candidate's priority — \c kSlotsFull lands the candidate in
+/// the pool, any other rejection is dropped (unreachable from live rules
+/// by construction). Both walkers compose it — the character walker via
+/// its \c processAgent, the threat walker (threat_objectives.hpp)
+/// directly — so the discipline is shared and the rule sets are not.
+///
+/// Not a per-turn entry point and not a system: it performs no walk, no
+/// reset and no owner-liveness check — the caller's contract supplies a
+/// live owner and the candidates its rules produced. The only events it
+/// causes are the instance layer's \c ObjectiveStarted (D6).
+void commitGeneratedCandidates(WorldState &world, AgentId owner,
+                               const std::vector<ObjectiveCandidate>
+                                   &candidates);
+
 /// \brief \c owner's generated-but-uncommitted candidates, or \c nullptr.
 ///
 /// The fail-safe query (the \c findKnowledge posture): null for invalid,
@@ -442,6 +519,14 @@ void generatePersonalObjectives(WorldState &world, CharacterId owner);
 /// candidates. Non-null answers are the run's production order. SIM-021's
 /// second input source (SIM-019 §5.1's pair: \c findSet for held, this for
 /// unaccepted).
+///
+/// SIM-042: the owner domain is \c AgentId — the liveness check is
+/// \c findAgent, the kind-agnostic resolver, so threat owners resolve
+/// too. The raw-value kind-confusion posture is the \c ids.hpp
+/// contract's: a \c CharacterId value naming a threat entity resolves as
+/// an agent (it is one) — the caller is responsible for the domain it
+/// passes, and every walk mints kind-typed tokens from kind-guaranteed
+/// views.
 ///
 /// \warning The answer is a pointer into the pool's storage, valid only
 /// until the next generation run: the world-wide run clears the whole pool
@@ -452,7 +537,7 @@ void generatePersonalObjectives(WorldState &world, CharacterId owner);
 /// re-query after each run. Never hold the pointer across a generation
 /// run.
 const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
-    const WorldState &world, CharacterId owner) noexcept;
+    const WorldState &world, AgentId owner) noexcept;
 
 /// \brief Whether the candidate's generating premise still holds — the
 /// knowledge/world support the rule's trigger rested on.
@@ -505,13 +590,34 @@ const std::vector<ObjectiveCandidate> *findGeneratedCandidates(
 /// function-pointers (rejected: it would change the rule row's shape for a
 /// one-rule table).
 ///
+/// SIM-042 appends the four threat premise cases (the agent parameter is
+/// \c AgentId — the premise reads the generating agent's own knowledge,
+/// whatever its kind):
+///
+/// - **\c kPursueTarget** — mirrors the rule body: an \c EntityTarget
+///   resolving as a **live character** (the rule's \c findCharacter gate —
+///   a threat belief will not silently become a pursuit target), and the
+///   agent still holds a **fresh** belief record for it.
+/// - **\c kInvestigateDisturbance** — the point still answers to a hearing:
+///   \c recentHearings holds a record at the candidate's position (exact
+///   value match — the candidate copied that record's position) within the
+///   retention window.
+/// - **\c kSearchLastKnown** — the agent still holds a fresh belief about a
+///   live character whose \c lastKnownPosition matches the candidate's
+///   point.
+/// - **\c kGuardLocation** — the negative trigger still holds: **no** fresh
+///   belief about any live character exists. (When a belief appears, the
+///   guard *proposal* is excluded; a held guard survives — the
+///   held/generated asymmetry.)
+///
 /// \param world the world state — read-only
 /// \param agent the agent whose knowledge the premise is checked against
-///   (the generating agent — the pool entry's owner)
+///   (the generating agent — the pool entry's owner; any agent kind,
+///   SIM-042)
 /// \param candidate the proposed candidate to check
 /// \return true iff the premise still holds; false excludes the candidate
 ///   from SIM-021's evaluation set
-bool rulePremiseHolds(const WorldState &world, CharacterId agent,
+bool rulePremiseHolds(const WorldState &world, AgentId agent,
                       const ObjectiveCandidate &candidate) noexcept;
 
 } // namespace barricade

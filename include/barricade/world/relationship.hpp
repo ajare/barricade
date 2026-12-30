@@ -70,7 +70,7 @@
 /// \c applyRelationshipDelta from a handler or a system the same way. No
 /// dynamics system exists: a per-turn drift or accumulation rule would
 /// need a rule no ticket specifies and a consumer that does not exist
-/// yet; when one lands it registers as the tenth canonical system with
+/// yet; when one lands it registers as a new canonical system with
 /// SIM-034's snapshot discipline (the change map: SIM-035 proposal §3.9).
 ///
 /// \par Boundaries

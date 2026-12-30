@@ -92,7 +92,9 @@
 #include "barricade/core/status.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/attribute.hpp"
+#include "barricade/world/objective.hpp"
 
+#include <array>
 #include <string>
 
 namespace barricade {
@@ -113,10 +115,14 @@ class WorldState; ///< Free functions below take it by reference only.
 ///
 /// - \c canAttack — SIM-044 (attack resolution and damage);
 /// - \c canHide — SIM-045 (concealment);
-/// - \c canRetreat — SIM-042/043 (retreat objectives and actions);
-/// - \c canSearch — SIM-042/043 (searching last-known locations; SIM-041
-///   ships the knowledge inputs the search reads, not the flag's reader);
-/// - \c canGuard — SIM-042 (guard-location objectives).
+/// - \c canRetreat — SIM-043/044 (the retreat action and its trigger
+///   state; SIM-042 declined the retreat rule — no knowledge input
+///   distinguishes retreat from pursuit, sim-042 proposal D3.4);
+/// - \c canSearch — SIM-042/043 (searching last-known locations — SIM-042
+///   ships the generation rule's reader; SIM-043 the action. SIM-041
+///   shipped the knowledge inputs the search reads);
+/// - \c canGuard — SIM-042 (guard-location objectives — the generation
+///   rule's reader shipped; the action side is SIM-043).
 ///
 /// A system that reads a flag the definition does not set must degrade, not
 /// fail (the capabilities are permissions, never obligations). The struct
@@ -125,7 +131,7 @@ class WorldState; ///< Free functions below take it by reference only.
 struct ThreatCapabilities {
   bool canAttack = false;   ///< The threat may attack (SIM-044).
   bool canHide = false;     ///< The threat may conceal itself (SIM-045).
-  bool canRetreat = false;  ///< The threat may retreat (SIM-042/043).
+  bool canRetreat = false;  ///< The threat may retreat (SIM-043/044).
   bool canSearch = false;   ///< The threat may search (SIM-042/043).
   bool canGuard = false;    ///< The threat may guard a location (SIM-042).
 };
@@ -150,6 +156,47 @@ struct ThreatSenses {
   float hearingRange = 0.0f;  ///< Hearing range in metres (SIM-040).
 };
 
+/// \brief The neutral scale factory: every entry 1.0 — constexpr, usable
+/// as the default member initializer (the \c AttributeSet::neutral()
+/// precedent inside \c ThreatProperties).
+constexpr std::array<float, kObjectiveTypeCount>
+makeNeutralPriorityScale() noexcept {
+  std::array<float, kObjectiveTypeCount> out{};
+  for (float &scale : out) {
+    scale = 1.0f;
+  }
+  return out;
+}
+
+/// \brief Threat objective preferences: the configurable behaviour
+/// configuration SIM-042's ticket named ("keep threat-specific preferences
+/// configurable"), and the \c ThreatProperties member the one-member-per-
+/// ticket doctrine reserved for it.
+///
+/// One \c float per \c ObjectiveType (SIM-017's policy key — the same
+/// indexing the scoring table uses): a **multiplicative scale** on the
+/// generation rule row's priority, applied at candidate production (the
+/// threat rule bodies, threat_objectives.cpp). Multiplicative, not
+/// additive: a scale preserves the table's relative ordering, where a bias
+/// could invert it. Neutral is 1.0 — the default member initializer
+/// guarantees a default-constructed definition carries it, and non-finite
+/// entries fail closed to 1.0 at the arithmetic site (the scoring
+/// normaliser's posture — a NaN scale must never poison a committed
+/// priority). The scale never touches the manager's committed-priority
+/// validation (the product of two finite values is finite by
+/// construction).
+///
+/// This is the knob SIM-063's archetypes tune ("slow persistent pursuer" =
+/// a high \c kFollow scale; "sound-investigating threat" = a high
+/// \c kInvestigate scale) — configurable without a code change per
+/// definition. Authored guard points, if the archetypes ever need them,
+/// extend this struct (sim-042 proposal D4's landing zone).
+struct ThreatObjectivePreferences {
+  std::array<float, kObjectiveTypeCount>
+      priorityScale = makeNeutralPriorityScale(); ///< Per-type priority
+                                                  ///< scale; neutral 1.0.
+};
+
 /// \brief Threat properties: the authored content of a threat definition.
 ///
 /// The threat analogue of \c CharacterProperties (character.hpp), and the
@@ -161,9 +208,10 @@ struct ThreatSenses {
 /// and every other attribute consumer treat both kinds alike. Capabilities
 /// and senses follow the CharacterProperties precedent: real fields where a
 /// ticket names them, inert until that ticket's system reads them. Behaviour
-/// configuration (SIM-042's "threat-specific preferences") has no member
-/// yet — the ticket's content list anticipates it, the one-member-per-ticket
-/// doctrine defers it to SIM-042, where the preference shape is known.
+/// configuration landed with SIM-042: \c objectives carries the
+/// \c ThreatObjectivePreferences the ticket named ("keep threat-specific
+/// preferences configurable") — the one-member-per-ticket doctrine's
+/// extension point, exercised for the first time.
 struct ThreatProperties {
   /// The validated attribute set; neutral until authored (SIM-030 reuse).
   AttributeSet attributes = AttributeSet::neutral();
@@ -171,6 +219,9 @@ struct ThreatProperties {
   ThreatCapabilities capabilities;
   /// The authored sensory configuration (default: none; SIM-040 reads it).
   ThreatSenses senses;
+  /// The objective preferences (default: neutral scales — SIM-042 reads
+  /// them at candidate production).
+  ThreatObjectivePreferences objectives;
 };
 
 /// \brief Immutable definition of a threat type: name, properties.
@@ -257,6 +308,26 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
 /// is gone and this answers null; no dangling. The threat's **location** is
 /// not here — \c findAgent resolves it (this file's "Location model").
 const ThreatState *findThreat(const WorldState &world, ThreatId id) noexcept;
+
+/// \brief The threat's authored definition, or \c nullptr.
+///
+/// The \c findPersonalityDefinition precedent (character.hpp): the
+/// definition behind the threat's \c ThreatState reference, resolved
+/// through the catalog. Null for invalid, stale, foreign or garbage tokens
+/// (same safety posture as \c findThreat — never throws, never UB), for
+/// live entities without a \c ThreatState (a character, a world object,
+/// anything else — the catalog's variant makes the kind mix-up
+/// structural), and for a dangling definition reference (unreachable from
+/// \c spawnThreat, which validates against the catalog — fail-closed
+/// anyway). The definition is immutable for life; the pointer is a view
+/// into the catalog, valid until the definition is replaced — definitions
+/// are never replaced today.
+///
+/// SIM-042's rules are the first consumers (the capability gates and the
+/// preference scales read it); SIM-043/044/045's action systems will want
+/// it too.
+const ThreatDefinition *findThreatDefinition(const WorldState &world,
+                                             ThreatId id) noexcept;
 
 /// \brief Move a threat to a new room/position.
 ///

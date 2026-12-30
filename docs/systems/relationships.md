@@ -242,10 +242,11 @@ idempotent.
 
 - **No producers ship.** Nothing in the simulation moves a relationship
   without an author call: no drift toward neutral, no automatic
-  accumulation, no tenth canonical system. The nine canonical systems stay
-  nine ([turn-resolution.md](turn-resolution.md)); the editor's system
-  panel is untouched. A dynamics rule invented here would have to be
-  un-invented or ratified by SIM-049/050 later.
+  accumulation, no producer canonical system of its own — the canonical
+  order is [turn-resolution.md](turn-resolution.md)'s to track (SIM-042
+  added `generateThreatObjectives`; relationships adds none), and the
+  editor's system panel is untouched. A dynamics rule invented here would
+  have to be un-invented or ratified by SIM-049/050 later.
 - **No personality or attribute reads.** `kSociability` and `kLeadership`
   are definition-side data with their own billing
   ([personality.md](personality.md), [attributes.md](attributes.md));

@@ -21,7 +21,9 @@
 /// \c WorldState::objectives(). It holds no world reference of its own:
 /// every method takes \c WorldState& (or \c const WorldState& for the
 /// read-only queries) as a parameter — the access contract, like
-/// everywhere. Storage is a \c std::map keyed by \c CharacterId; each
+/// everywhere. Storage is a \c std::map keyed by \c AgentId (SIM-042:
+/// the owner domain widened from characters to agents — threats hold
+/// objectives through the same manager); each
 /// agent's \c ObjectiveSet is one primary slot plus two secondary slots
 /// (hard capacity three), entries stored **by value** (SIM-018's
 /// trivially-copyable guarantee is what makes this cheap and copy-safe).
@@ -91,9 +93,9 @@
 /// carry no \c kInvalidOwner). \c purgeAgent is the one documented
 /// exception: reclaiming a *dead* owner's entries is its primary job.
 /// Correctness does not depend on cleanup timing: the registry's
-/// generational tokens make a destroyed character's id unresolvable, so
+/// generational tokens make a destroyed agent's id unresolvable, so
 /// a dead agent's stale entry can never be inherited by a live
-/// character; stale entries cost memory only, reclaimed by
+/// agent; stale entries cost memory only, reclaimed by
 /// \c purgeAgent or by the world being rebuilt.
 ///
 /// \par Scope boundaries
@@ -263,7 +265,8 @@ static_assert(std::is_aggregate_v<ObjectiveSet>,
 /// gap).
 enum class ObjectiveInsertResult {
   kInserted,            ///< Instance created and placed; event published.
-  kInvalidOwner,        ///< owner does not resolve to a live character.
+  kInvalidOwner,        ///< owner does not resolve to a live agent
+                        ///< (SIM-042: character or threat — findAgent).
   kSlotsFull,           ///< All three slots occupied (no implicit eviction).
   kInvalidPriority,     ///< priority is not finite (D3's total order).
   kIdExhausted,         ///< The issuance counter reached the sentinel.
@@ -352,9 +355,10 @@ public:
   ///
   /// Fixed check order (D5; first failure wins; nothing is issued,
   /// placed or published before the checks pass):
-  /// 1. **Owner** — \c findCharacter resolves a live character, else
-  ///    \c kInvalidOwner (a doomed insert consumes no id and touches no
-  ///    state; the \c interpretOrder precedent).
+  /// 1. **Owner** — \c findAgent resolves a live **agent** (SIM-042:
+  ///    the check widened from characters to agents — the kind-agnostic
+  ///    resolver), else \c kInvalidOwner (a doomed insert consumes no id
+  ///    and touches no state; the \c interpretOrder precedent).
   /// 2. **Capacity** — all three slots occupied → \c kSlotsFull, checked
   ///    before issuance (a full-set rejection consumes no id; the next
   ///    successful insert takes the id the rejected one *would* have).
@@ -385,7 +389,7 @@ public:
   ///   default; must be finite)
   /// \param out receives the issued \c ObjectiveId on \c kInserted;
   ///   untouched on every rejection
-  ObjectiveInsertResult insertObjective(WorldState &world, CharacterId owner,
+  ObjectiveInsertResult insertObjective(WorldState &world, AgentId owner,
                                         const ObjectiveDefinition &definition,
                                         const ObjectiveTarget &target,
                                         ObjectiveSource source, float priority,
@@ -575,8 +579,9 @@ public:
   ///
   /// \param world the world state (each ending is published through the
   ///   instance layer; the manager holds no world reference)
-  /// \param owner whose holdings to reclaim (live or dead)
-  void purgeAgent(WorldState &world, CharacterId owner);
+  /// \param owner whose holdings to reclaim (live or dead; any agent kind
+  ///   — SIM-042)
+  void purgeAgent(WorldState &world, AgentId owner);
 
   // -----------------------------------------------------------------------
   // Queries (D9): current = findSet/find; eligible = held ∧ kActive
@@ -602,7 +607,7 @@ public:
   /// (D12), nothing else.
   /// \param owner The agent whose holding to return.
   const ObjectiveSet *findSet(const WorldState &world,
-                              CharacterId owner) const noexcept;
+                              AgentId owner) const noexcept;
 
   /// \brief One held objective by id — const form.
   ///
@@ -648,7 +653,7 @@ private:
   struct HoldingRef {
     ObjectiveSet *set = nullptr;
     std::optional<ObjectiveEntry> *slot = nullptr;
-    CharacterId owner{};
+    AgentId owner{};
   };
 
   /// \brief Locate a held objective by id, skipping dead owners' sets
@@ -673,7 +678,7 @@ private:
   /// cascade postcondition.
   void eraseHolding(HoldingRef ref) noexcept;
 
-  std::map<CharacterId, ObjectiveSet>
+  std::map<AgentId, ObjectiveSet>
       sets_; ///< Per-agent holdings, keyed by owner token (ordered —
              ///< any future iteration is deterministic by token).
   std::uint64_t nextId_ = 1; ///< The issuance counter (D4): starts at 1,

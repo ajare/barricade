@@ -376,7 +376,7 @@ identity.
 are skipped with a message), compiles the environment into walls and runtime
 doors, and constructs a **fresh `WorldState`** with the full simulation
 recipe installed (knowledge subscriber, action executor, decision loop, the
-canonical nine systems). It is also the point where every authored change —
+canonical ten systems). It is also the point where every authored change —
 room edits, character definitions — lands in the world.
 
 **How.** Click **Apply & compile** (toolbar).
@@ -639,7 +639,7 @@ not mutation.
 
 **Purpose.** **Step turn** runs one **canonical turn**: the scheduler's full
 lifecycle — snapshot preparation, time advancement, scheduled work, the system
-update (all nine systems, in registration order), event resolution. There is
+update (all ten systems, in registration order), event resolution. There is
 no auto-play: the world advances only on a manual step.
 
 **How.** Click **Step turn** (toolbar; gated on a clean compile).
@@ -678,14 +678,15 @@ bit-identical to a stepped one.
 3. Expand phase 3 with **[+]**: due one-shot tasks (the shipped simulation
    never schedules any — it usually reads `none scheduled`; phase 3's Run
    executes the whole due batch as one substep).
-4. Expand phase 4 with **[+]**: the nine systems, each individually runnable
+4. Expand phase 4 with **[+]**: the ten systems, each individually runnable
    — **Movement** (positions, door crossings, arrivals finalize),
    **Actions** (start/progress/clear against final movement), **Perception**
    (read-only; enqueues observations), **Beliefs** (this turn's observations
    become beliefs now), **Knowledge** (time-driven belief prune), **Fear**
    (recovery toward calm), **Group fear** (influence and reassurance),
-   **Objectives** (per-agent self-generated objectives), **Decision loop**
-   (selection + reconciliation).
+   **Objectives** (per-agent self-generated objectives), **Threat objectives**
+   (per-threat self-generated objectives), **Decision loop** (selection +
+   reconciliation).
 5. Alternatively, just click **Step turn** mid-walk: it *completes an
    in-progress walk* rather than putting a second driver on the world — and
    the turn counter counts turns *started*, so nothing double-counts.

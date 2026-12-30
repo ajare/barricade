@@ -233,7 +233,7 @@ _Avoid_: layout, scheme, schedule, intention
 
 **Decision loop**:
 The per-turn composition that selects, plans, reconciles and completes —
-the ninth canonical system: over each live agent in ascending token
+the tenth canonical system: over each live agent in ascending token
 order, selection decides what is pursued, reconciliation reads the
 primary objective's plan state and acts per the reconciliation matrix
 (replan, wait on the record at hand, complete), and the discard handlers

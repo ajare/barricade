@@ -14,6 +14,7 @@
 #include "barricade/world/perception.hpp"
 #include "barricade/world/psychology.hpp"
 #include "barricade/world/scheduler.hpp"
+#include "barricade/world/threat_objectives.hpp"
 
 namespace barricade {
 
@@ -89,7 +90,17 @@ void installSimulationSystems(Scheduler &scheduler) {
   // two, so the registration names the world-wide form explicitly.
   scheduler.addSystem(
       [](WorldState &world) { generatePersonalObjectives(world); });
-  // 9. Decision loop ninth (SIM-028): the integration — the per-agent unit
+  // 9. Threat generation ninth (SIM-042): the threat half of the producer
+  //    — every live threat proposes, dedups and commits (or pools) its
+  //    self-generated objectives, ascending token order, after the
+  //    world-wide personal run. Reads each threat's own definition, own
+  //    state, own fresh beliefs and own holdings only; writes only to that
+  //    threat's set and its own pool entry (the scoped reset — never the
+  //    whole pool). The threat decision chain is not shipped yet (SIM-043),
+  //    so committed threat objectives are inert until then — an inert gap,
+  //    not a stub (sim-042 proposal D6).
+  scheduler.addSystem(generateThreatObjectives);
+  // 10. Decision loop tenth (SIM-028): the integration — the per-agent unit
   //    of work (selection + reconciliation) that connects the whole M2
   //    decision pipeline. It runs last in phase 4 so it reads the turn's
   //    finalized facts (positions, door states and movement outcomes after

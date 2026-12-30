@@ -160,14 +160,15 @@ detection stops → the slot ages → `factIsStale` answers true past the
 window → `updateKnowledge` prunes it → `findKnownEntity` answers null. A
 threat "tracks" a character exactly while its belief slot is fresh;
 SIM-042's pursue-vs-search discriminator composes `findKnownEntity` +
-`factIsStale` (SIM-041 D4 — the first-consumer rule refuses a convenience
-query before its consumer).
+`factIsStale` — the first-consumer rule's wait is over (SIM-041 D4: a
+convenience query is refused before its consumer; SIM-042 is it).
 
 **Investigation is knowledge-layer** (SIM-041 D5, owner ruling): after a
 loss, the remembered position stays queryable within the window and the
 heard points stay queryable — the inputs `ObjectiveType::kInvestigate`'s
-`PointTarget` consumes. The *behaviour* (threats moving to search) is
-SIM-042/043; threats remain non-acting until then.
+`PointTarget` consumes. SIM-042 generates those `kInvestigate` objectives
+(the investigate and search rules); the *behaviour* — threats moving to
+search — is SIM-043. Threats remain non-acting until then.
 
 **Uncertainty = staleness + absence** (SIM-041 D6, owner ruling): a
 belief is uncertain exactly when it is old or absent. Confidence stays
@@ -213,7 +214,9 @@ M1 knowledge is deliberately small:
 - The threat-AI consumer contract (SIM-041 D6): decision surfaces read
   belief queries only — `findKnownEntity`, `factIsStale`,
   `recentHearings`; authoritative locations (`findAgent`) are never
-  threat-AI input (SIM-042/043's landing zone).
+  threat-AI input. **SIM-042 is now the consumer** — the threat generation
+  rules read exactly these belief queries and never `findAgent` (the
+  contract, now exercised; SIM-043's action systems inherit it).
 - The update ordering beside perception, movement and decisions — and the
   snapshot-fairness guarantees around it — is SIM-016's, not this ticket's
   (resolved: [turn-resolution.md](turn-resolution.md)).
@@ -226,8 +229,9 @@ M1 knowledge is deliberately small:
 - Tests: `tests/test_knowledge.cpp`
 - Related: `docs/systems/perception.md` (the observation channel this
   subscribes to), `docs/systems/characters.md` (the authoritative location
-  state belief is kept against), `docs/systems/event-system.md` (the
-  delivery model)
+  state belief is kept against), `docs/systems/objectives.md` (SIM-042 —
+  the threat generation rules that consume this component's belief queries),
+  `docs/systems/event-system.md` (the delivery model)
 - Verification surface: the blueprint editor's observation view shows the
   selected agent's knowledge base — the session installs this subscriber at
   apply time (`docs/systems/blueprint-editor.md`)

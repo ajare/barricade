@@ -68,7 +68,20 @@
 ///    no agent's generation can observe or influence another's. It runs
 ///    after the belief prune and after \c resolveObservations, so it acts
 ///    on **this turn's** resolution (the one-turn belief lag is gone).
-/// 9. \c runDecisionLoop (SIM-028) — the integration: every live
+/// 9. \c generateThreatObjectives (SIM-042) — the threat half of the
+///    producer: every live threat proposes, dedups and commits (or pools)
+///    its self-generated objectives through the shared commit step.
+///    Fairness follows the same rules — each threat's generation reads its
+///    own definition, own state, own fresh beliefs and own holdings only,
+///    writes only to that threat's set and its own pool entry, and threats
+///    are processed in ascending token order; no agent's generation can
+///    observe or influence another's. It runs after \c
+///    generatePersonalObjectives (the world-wide run's whole-pool clear
+///    belongs to it; the threat run uses only the scoped reset) and after
+///    the belief prune and \c resolveObservations, so it acts on **this
+///    turn's** resolution. The threat decision chain is not shipped yet
+///    (SIM-043): committed threat objectives are inert until then.
+/// 10. \c runDecisionLoop (SIM-028) — the integration: every live
 ///    character's unit of work (selection + reconciliation), ascending
 ///    token order. It runs last in phase 4 so it reads the turn's
 ///    **finalized** facts (positions, door states and movement outcomes
@@ -142,7 +155,7 @@
 /// \endcode
 ///
 /// \par Determinism
-/// Nothing new is introduced: the canonical order is fixed, all nine
+/// Nothing new is introduced: the canonical order is fixed, all ten
 /// systems are already deterministic (ascending token order, fixed-order
 /// float arithmetic, no randomness), and the phase semantics are
 /// SIM-004's. The same setup and the same input sequence yield

@@ -28,9 +28,11 @@ ObjectiveManager::HoldingRef ObjectiveManager::locateHolding(
     // D12: dead-owner holdings are invisible — the owner-liveness
     // filter is the boundary check every id-addressed operation
     // inherits (there is no separate dead-owner rejection). A generational
-    // token makes a destroyed character's id unresolvable, so a stale
-    // entry can never name a live character.
-    if (findCharacter(world, owner) == nullptr) {
+    // token makes a destroyed agent's id unresolvable, so a stale
+    // entry can never name a live agent. SIM-042: the filter is
+    // findAgent — the kind-agnostic check covering characters and
+    // threats alike.
+    if (findAgent(world, owner) == nullptr) {
       continue;
     }
     if (set.primary.has_value() && set.primary->instance.id == id) {
@@ -110,13 +112,14 @@ void ObjectiveManager::eraseHolding(HoldingRef ref) noexcept {
 // ---------------------------------------------------------------------------
 
 ObjectiveInsertResult ObjectiveManager::insertObjective(
-    WorldState &world, CharacterId owner, const ObjectiveDefinition &definition,
+    WorldState &world, AgentId owner, const ObjectiveDefinition &definition,
     const ObjectiveTarget &target, ObjectiveSource source, float priority,
     ObjectiveId &out) {
-  // 1. Owner — a character operation never acts on an invalid, stale or
-  // non-character token (the interpretOrder precedent). Checked first so
-  // a doomed insert consumes no id and touches no state.
-  if (findCharacter(world, owner) == nullptr) {
+  // 1. Owner — a live **agent** (SIM-042: the check widened from
+  // characters to agents; findAgent is the kind-agnostic liveness
+  // resolver). Checked first so a doomed insert consumes no id and
+  // touches no state.
+  if (findAgent(world, owner) == nullptr) {
     return ObjectiveInsertResult::kInvalidOwner;
   }
   // 2. Capacity — looked up, not created (§3.4: the entry exists only
@@ -453,7 +456,7 @@ ObjectiveHoldResult ObjectiveManager::promoteObjective(WorldState &world,
 // Removal (D8c) — agent reclaim
 // ---------------------------------------------------------------------------
 
-void ObjectiveManager::purgeAgent(WorldState &world, CharacterId owner) {
+void ObjectiveManager::purgeAgent(WorldState &world, AgentId owner) {
   const auto it = sets_.find(owner);
   if (it == sets_.end()) {
     return; // Unknown owner → no-op (zero events).
@@ -467,7 +470,7 @@ void ObjectiveManager::purgeAgent(WorldState &world, CharacterId owner) {
   // slot order), and for a dead owner the wrappers could not find the
   // holdings at all (D12's filtering). No owner-liveness check —
   // reclaiming a dead agent's set is the primary job (D12, D8c);
-  // findCharacter on a dead owner would reject the very entries the
+  // findAgent on a dead owner would reject the very entries the
   // purge exists to reclaim. Each ending publishes one
   // ObjectiveAbandoned{objective, owner, kExplicit} — the record
   // channel stays total (SIM-068's "every terminal instance was
@@ -494,12 +497,12 @@ void ObjectiveManager::purgeAgent(WorldState &world, CharacterId owner) {
 // ---------------------------------------------------------------------------
 
 const ObjectiveSet *ObjectiveManager::findSet(const WorldState &world,
-                                              CharacterId owner) const
+                                              AgentId owner) const
     noexcept {
   // D12: dead = invisible. The owner-liveness filter is the one world
-  // read a query makes — a boundary check (the findCharacter safety
-  // posture), not a validity sweep (§3.11).
-  if (findCharacter(world, owner) == nullptr) {
+  // read a query makes — a boundary check (the findAgent safety
+  // posture, SIM-042: any agent kind), not a validity sweep (§3.11).
+  if (findAgent(world, owner) == nullptr) {
     return nullptr;
   }
   const auto it = sets_.find(owner);
@@ -516,7 +519,7 @@ const ObjectiveEntry *ObjectiveManager::find(const WorldState &world,
   // A scan over the sets (O(agents × 3)): no id→owner index — an index
   // would be a second source of truth to keep consistent (§3.2).
   for (const auto &[owner, set] : sets_) {
-    if (findCharacter(world, owner) == nullptr) {
+    if (findAgent(world, owner) == nullptr) {
       continue; // dead-owner holdings are invisible (D12)
     }
     if (set.primary.has_value() && set.primary->instance.id == id) {
@@ -536,7 +539,7 @@ ObjectiveEntry *ObjectiveManager::find(const WorldState &world,
   // The mutable form: same scan, same filtering — storage handed out
   // for consumer-owned writes only (§3.11's trust boundary).
   for (auto &[owner, set] : sets_) {
-    if (findCharacter(world, owner) == nullptr) {
+    if (findAgent(world, owner) == nullptr) {
       continue; // dead-owner holdings are invisible (D12)
     }
     if (set.primary.has_value() && set.primary->instance.id == id) {

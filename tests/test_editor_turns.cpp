@@ -304,7 +304,7 @@ TEST_CASE("editor turn walk: the system update steps per system", "[editor]") {
   session.apply(makeBuffer());
   placeWalkerAndWatcher(session);
   const std::size_t systems = session.walkSystemCount();
-  REQUIRE(systems == 9); // installSimulationSystems' canonical recipe.
+  REQUIRE(systems == 10); // installSimulationSystems' canonical recipe.
 
   // Up to the first system: phases 1-3 then system 0.
   REQUIRE(session.runSystemThrough(0) == Status::kOk);

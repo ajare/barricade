@@ -9,7 +9,7 @@
 
 #include "barricade/world/objective_instance.hpp"
 
-#include "barricade/world/character.hpp"   // findCharacter, findAgent
+#include "barricade/world/character.hpp"   // findAgent (the owner check)
 #include "barricade/world/events.hpp"      // the five objective payloads
 #include "barricade/world/world_state.hpp" // events(), now(), blueprint()
 
@@ -85,14 +85,15 @@ ObjectiveValidity validityOfTarget(const WorldState &world,
 } // namespace
 
 ObjectiveStartResult startObjective(WorldState &world, ObjectiveInstance &out,
-                                    CharacterId owner, ObjectiveId id,
+                                    AgentId owner, ObjectiveId id,
                                     const ObjectiveDefinition &definition,
                                     const ObjectiveTarget &target,
                                     ObjectiveSource source) {
-  // 1. Owner: a character operation never acts on an invalid, stale or
-  //    non-character token (the interpretOrder kInvalidCharacter
-  //    precedent).
-  if (findCharacter(world, owner) == nullptr) {
+  // 1. Owner: a live **agent** (SIM-042 — the owner domain widened from
+  //    characters to agents). findAgent is the kind-agnostic liveness
+  //    check: characters and threats resolve through it, world objects
+  //    and invalid/stale/foreign tokens do not (no AgentState).
+  if (findAgent(world, owner) == nullptr) {
     return ObjectiveStartResult::kInvalidOwner;
   }
   // 2. Id: the holder mints, this function checks (fail-safe against

@@ -81,6 +81,7 @@ add_library(barricade_core STATIC
   src/world/room.cpp
   src/world/simulation.cpp
   src/world/threat.cpp
+  src/world/threat_objectives.cpp
   src/world/world_state.cpp
   src/world/scheduler.cpp
   src/world/event_bus.cpp
