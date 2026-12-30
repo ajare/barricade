@@ -1782,6 +1782,12 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
             return AreaTarget{Vec2(form.x, form.y), form.radius};
           case ObjectiveType::kHide:
             return HideTarget{}; // SIM-108: no target, like stay.
+          // kAttack/kRetreat/kSearchArea are deliberately absent: this
+          // surface authors the runtime six only (kDecisionObjectiveTypes).
+          case ObjectiveType::kAttack:
+          case ObjectiveType::kRetreat:
+          case ObjectiveType::kSearchArea:
+            break;
           case ObjectiveType::kCount:
             break; // Sentinel: never a real type.
           }
@@ -1921,6 +1927,12 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
           ImGui::DragFloat("Radius", &form.radius, 0.1f, 0.1f, 100.0f,
                            "%.1f m");
           break;
+        // kAttack/kRetreat/kSearchArea are deliberately absent: this
+        // surface authors the runtime six only (kDecisionObjectiveTypes).
+        case ObjectiveType::kAttack:
+        case ObjectiveType::kRetreat:
+        case ObjectiveType::kSearchArea:
+          break; // No controls — not in the authored subset.
         case ObjectiveType::kCount:
           break; // Sentinel: no controls (the type index is out of range).
         }
@@ -6242,6 +6254,12 @@ void drawDecisionPanel(AppState &state) {
         return AreaTarget{state.decisionPoint, state.decisionRadius};
       case ObjectiveType::kHide:
         return HideTarget{}; // SIM-108: no target, like stay.
+      // kAttack/kRetreat/kSearchArea are deliberately absent: this
+      // surface authors the runtime six only (kDecisionObjectiveTypes).
+      case ObjectiveType::kAttack:
+      case ObjectiveType::kRetreat:
+      case ObjectiveType::kSearchArea:
+        break;
       case ObjectiveType::kCount:
         break; // Sentinel: never a real type.
     }
@@ -6440,6 +6458,12 @@ void drawDecisionPanel(AppState &state) {
         ImGui::DragFloat("Radius##decision", &state.decisionRadius, 0.1f,
                          0.1f, 100.0f, "%.1f m");
         break;
+      // kAttack/kRetreat/kSearchArea are deliberately absent: this
+      // surface authors the runtime six only (kDecisionObjectiveTypes).
+      case ObjectiveType::kAttack:
+      case ObjectiveType::kRetreat:
+      case ObjectiveType::kSearchArea:
+        break; // No controls — not in the authored subset.
       case ObjectiveType::kCount:
         break; // Sentinel: never a real type; no controls.
     }

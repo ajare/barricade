@@ -5983,20 +5983,24 @@ TEST_CASE("session: the objective mutators validate against the loader's "
   const scenario::Objective hideRoom{"hide-room",
                                      scenario::ObjectiveKind::kHide,
                                      scenario::Target{.kind = scenario::TargetKind::kRoom,
-                                                      .room = "east"}};
+                                                      .room = "east",
+                                                      .instance = ""}};
   REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hideRoom) ==
           Status::kFailure);
   const scenario::Objective hidePoint{"hide-point",
                                       scenario::ObjectiveKind::kHide,
                                       scenario::Target{.kind = scenario::TargetKind::kPoint,
+                                                       .room = "",
                                                        .x = 1.0,
-                                                       .y = 2.0}};
+                                                       .y = 2.0,
+                                                       .instance = ""}};
   REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hidePoint) ==
           Status::kFailure);
   const scenario::Objective hideInstance{"hide-instance",
                                          scenario::ObjectiveKind::kHide,
                                          scenario::Target{
                                              .kind = scenario::TargetKind::kInstance,
+                                             .room = "",
                                              .instance = "scout-1"}};
   REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hideInstance) ==
           Status::kFailure);
@@ -6103,7 +6107,8 @@ TEST_CASE("scenario: an authored objective mirrors the spawned world, and "
   // slot.
   const scenario::Objective headEast{
       "head-east", scenario::ObjectiveKind::kMoveToLocation,
-      scenario::Target{.kind = scenario::TargetKind::kRoom, .room = "west"}};
+      scenario::Target{.kind = scenario::TargetKind::kRoom, .room = "west",
+                       .instance = ""}};
   REQUIRE(session.addPlacementObjective(buffer, 0, headEast) == Status::kOk);
   REQUIRE(session.placements()[0].objectives.size() == 2);
   REQUIRE(session.placements()[0].objectiveIds.size() == 2);
@@ -6115,7 +6120,8 @@ TEST_CASE("scenario: an authored objective mirrors the spawned world, and "
   // names it, the id slot stays invalid, and the rest of the set stands.
   const scenario::Objective ghost{
       "ghost-room", scenario::ObjectiveKind::kMoveToLocation,
-      scenario::Target{.kind = scenario::TargetKind::kRoom, .room = "nowhere"}};
+      scenario::Target{.kind = scenario::TargetKind::kRoom, .room = "nowhere",
+                       .instance = ""}};
   REQUIRE(session.addPlacementObjective(buffer, 0, ghost) == Status::kOk);
   REQUIRE(session.placements()[0].objectives.size() == 3);
   REQUIRE_FALSE(session.placements()[0].objectiveIds[2].valid());
@@ -6127,8 +6133,8 @@ TEST_CASE("scenario: an authored objective mirrors the spawned world, and "
   // wins — the flag keeps naming the unknown-room objective).
   const scenario::Objective overlook{
       "overlook", scenario::ObjectiveKind::kInvestigate,
-      scenario::Target{.kind = scenario::TargetKind::kPoint, .x = 12.0,
-                       .y = 3.0}};
+      scenario::Target{.kind = scenario::TargetKind::kPoint, .room = "",
+                       .x = 12.0, .y = 3.0, .instance = ""}};
   REQUIRE(session.addPlacementObjective(buffer, 0, overlook) == Status::kOk);
   REQUIRE(session.placements()[0].objectiveIds[3].valid());
   REQUIRE(session.holdings(0)->heldCount() == 3);
@@ -6172,8 +6178,8 @@ TEST_CASE("scenario: an unspawned authoring lands at the next compile",
   REQUIRE_FALSE(session.placements()[0].spawned);
   const scenario::Objective look{
       "look", scenario::ObjectiveKind::kInvestigate,
-      scenario::Target{.kind = scenario::TargetKind::kPoint, .x = 15.0,
-                       .y = 5.0}};
+      scenario::Target{.kind = scenario::TargetKind::kPoint, .room = "",
+                       .x = 15.0, .y = 5.0, .instance = ""}};
   REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, look) ==
           Status::kOk);
   REQUIRE(session.placements()[0].objectives.size() == 2);
@@ -6846,4 +6852,91 @@ TEST_CASE("scenario: from-scratch threat authoring round-trips end to end",
 
   std::filesystem::remove(savePath);
   std::filesystem::remove(blueprintPath);
+}
+
+// ---------------------------------------------------------------------------
+// SIM-107 (SIM-046 Q5-A): the session-side parity pin. The scenario runner
+// installs the same producer function (structural parity — its install
+// site sits after installDecisionLoop, like the session's apply path);
+// this test proves the session side end to end: a world applied through
+// SimSession carries the installFearProducers subscription, so a natural
+// perception detection raises the spotted character's fear through the
+// channel. The recipe is the SIM-106 threat batteries' own: author the
+// character and the threat, place both in one room, compile/apply, step
+// one canonical turn.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: a natural threat detection raises the spotted "
+          "character's fear — the SIM-107 producer rides the apply path",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+
+  // The character definition (neutral attributes — bravery 50 rides the
+  // 0.5 accumulation fraction) and the threat definition whose vision
+  // covers the room.
+  const std::array<AttributeValue, kAttributeCount> neutral{
+      {50, 50, 50, 50, 50, 50, 50}};
+  const std::array<PersonalityTendency, kPersonalityTraitCount>
+      neutralTraits{{0, 0, 0, 0}};
+  const std::optional<std::size_t> scout =
+      session.addCharacterDefinition("scout", neutral, neutralTraits);
+  REQUIRE(scout.has_value());
+  ThreatCapabilities caps{};
+  ThreatSenses senses{};
+  senses.vision = true;
+  senses.visionRange = 8.0f; // the 10×10 room's sightlines all fall inside
+  std::array<float, kObjectiveTypeCount> scales{};
+  scales.fill(1.0f);
+  ThreatAttackProperties attack{};
+  const std::optional<std::size_t> stalker =
+      session.addThreatDefinition("stalker", neutral, caps, senses, scales,
+                                  attack);
+  REQUIRE(stalker.has_value());
+  session.apply(buffer); // the apply path installs the fear producers
+
+  // Both agents in the SAME room, two metres apart — inside the vision
+  // range and inside each other's sightline (a convex room sees point to
+  // point). The default "stay" objectives keep both in place, so the
+  // detection holds turn after turn.
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "scout-1", *scout)));
+  REQUIRE(ok(session.placeAgent(0, {3, 5}, "stalker-1", *stalker, true)));
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[1].spawned);
+
+  // The baseline: calm.
+  const std::optional<AgentPsychologyReadout> before =
+      session.agentPsychology(0);
+  REQUIRE(before.has_value());
+  REQUIRE(before->fear == 0);
+
+  // One canonical turn: perception (system 3) detects → ThreatDetected
+  // publishes; recovery (system 6) runs on the calm state (a silent
+  // no-op); phase 5 delivers ThreatDetected to the installed producer →
+  // accumulateFear lands the modulated delta on the spotted character.
+  session.stepTurn();
+
+  // The acceptance pin: the detection means something to the character —
+  // fear is above zero the turn it is spotted.
+  const std::optional<AgentPsychologyReadout> after =
+      session.agentPsychology(0);
+  REQUIRE(after.has_value());
+  REQUIRE(after->fear > 0);
+  // The exact mechanism: round(30 × (1 − 0.5×0.75) × (1 − 0×0.5)) = 19 —
+  // the ruled signal at the neutral character's fractions, not a flat
+  // write (the session's run agrees with the world-level battery's pin).
+  REQUIRE(after->fear == 19);
+
+  // The threat stays calm — no PsychologyState for the kind (the honest
+  // nullopt), and the detection is on the turn log's record too (the M4
+  // family the collector carries).
+  REQUIRE_FALSE(session.agentPsychology(1).has_value());
+  bool sawDetection = false;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const ThreatDetected *e = std::get_if<ThreatDetected>(&entry.event)) {
+      sawDetection = e->observer == session.placements()[0].character;
+    }
+  }
+  REQUIRE(sawDetection);
 }

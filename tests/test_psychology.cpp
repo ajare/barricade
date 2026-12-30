@@ -16,6 +16,13 @@
 // battery (T4/T8/T12), the canonical system's ordering and own-state-only
 // writes (T11), and the neutral-compatibility guarantee (T16: a fear-silent
 // world scores and decides bit-identically to the pre-SIM-033 behaviour).
+//
+// Plus SIM-107's detection producer battery (the [fear-producers] section
+// at the foot of the file): installFearProducers routes ThreatDetected
+// through accumulateFear on the spotted character — the ruled magnitude
+// end to end, the modulation differential, the cap's silence, the
+// validate-first drop, the accumulation-vs-recovery balance, the re-emit
+// cadence and the determinism pin.
 // See docs/proposals/sim-033-individual-fear.md and
 // docs/systems/psychology.md.
 
@@ -43,6 +50,7 @@
 
 #include <catch.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -1080,6 +1088,298 @@ TEST_CASE("fear-scenario: updateFear runs within the full step lifecycle — "
   REQUIRE(findPsychologyState(world, hero)
               ->get(PsychologyDimension::kFear) == 0);
   REQUIRE(harness.recorder().ofType<PsychologyChanged>().size() == 20u);
+}
+
+// ---------------------------------------------------------------------------
+// SIM-107 (SIM-046 Q5-A) — the detection producer: installFearProducers
+// subscribes ThreatDetected on the world's bus and routes each event
+// through accumulateFear on the event's observer — the SPOTTED character —
+// at kThreatDetectedFearSignal (the flagged placeholder). The handler
+// never reads the threat payload (accumulateFear validates the observer,
+// not the threat), so a minimal world with just the spotted character
+// suffices and a raw ThreatId token rides the event. The session-side
+// parity pin (the editor's apply path carrying the same install) lives in
+// tests/test_sim_session.cpp.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("fear-producers: ThreatDetected raises the spotted character's "
+          "fear through the channel — the producer rides the existing rule, "
+          "not a flat write",
+          "[fear-producers]") {
+  Fixture fx;
+  WorldState &world = fx.world();
+  installFearProducers(world); // once per world, before the first resolve
+
+  // The raw threat token: the handler routes on the observer alone (the
+  // threat payload is data the producer never reads), so no threat needs
+  // spawning for these pins.
+  const ThreatId threat{7};
+
+  // The neutral character (bravery 50 → the 0.5 fraction, stability 0):
+  //   delta = round(30 × (1 − 0.5×0.75) × (1 − 0×0.5)) = round(18.75) = 19.
+  const AgentDefinitionId neutralDef =
+      addDefinitionWith(world, "Neutral", 50, 0);
+  const CharacterId neutralId =
+      spawnGuard(world, neutralDef, fx.roomA, {3.0f, 5.0f});
+  fx.settle();
+  fx.harness.recorder().clear(); // clean baseline: the spawn's events dropped
+
+  // The detection: publish enqueues, resolve delivers — the producer fires
+  // at resolve (the phase-5 semantics; the subscribers run at delivery,
+  // not at publication), and the fear lands on the observer.
+  world.events().publish(ThreatDetected{threat, neutralId});
+  fx.settle();
+  // The handler's PsychologyChanged rides the NEXT resolve (the bus
+  // snapshots the queue at drain start — a handler's publication affects
+  // the next resolution, never the drain in hand), so settle again to
+  // deliver the announcement into the recorder.
+  fx.settle();
+
+  REQUIRE(findPsychologyState(world, neutralId)
+              ->get(PsychologyDimension::kFear) == 19);
+  const std::vector<PsychologyChanged> events =
+      fx.harness.recorder().ofType<PsychologyChanged>();
+  REQUIRE(events.size() == 1u);
+  REQUIRE(events[0].agent == EntityId(neutralId));
+  REQUIRE(events[0].dimension == PsychologyDimension::kFear);
+  REQUIRE(events[0].before == 0);
+  REQUIRE(events[0].after == 19);
+
+  // The modulation differentiates — the same signal, two more characters
+  // (the producer rides the channel's rule, never a flat write):
+  // brave+composed (bravery 100, stability +100):
+  //   round(30 × 0.25 × 0.5) = round(3.75) = 4 — damped, never zero (the
+  //   channel's no-immunity pin rides the producer). Timid+reactive
+  //   (bravery 0, stability −100): round(30 × 1 × 1.5) = 45.
+  const AgentDefinitionId composedDef =
+      addDefinitionWith(world, "BraveComposed", 100, 100);
+  const AgentDefinitionId reactiveDef =
+      addDefinitionWith(world, "TimidReactive", 0, -100);
+  const CharacterId composedId =
+      spawnGuard(world, composedDef, fx.roomA, {5.0f, 3.0f});
+  const CharacterId reactiveId =
+      spawnGuard(world, reactiveDef, fx.roomA, {7.0f, 5.0f});
+  fx.settle();
+  fx.harness.recorder().clear();
+
+  world.events().publish(ThreatDetected{threat, composedId});
+  world.events().publish(ThreatDetected{threat, reactiveId});
+  fx.settle();
+
+  REQUIRE(findPsychologyState(world, composedId)
+              ->get(PsychologyDimension::kFear) == 4);
+  REQUIRE(findPsychologyState(world, reactiveId)
+              ->get(PsychologyDimension::kFear) == 45);
+}
+
+TEST_CASE("fear-producers: a detection at the cap is a silent no-op; a "
+          "destroyed or unissued observer drops silently",
+          "[fear-producers]") {
+  Fixture fx;
+  WorldState &world = fx.world();
+  installFearProducers(world);
+
+  // The cap: fear 100 on the hero (one event), delivered and dropped for
+  // a clean baseline; one detection lands at the cap — the write path's
+  // event-only-on-change keeps it silent (the producer adds no event rule
+  // of its own; the channel routes through applyPsychologyDelta).
+  REQUIRE(applyPsychologyDelta(world, fx.heroId, PsychologyDimension::kFear,
+                               100) == Status::kOk);
+  fx.settle();
+  fx.harness.recorder().clear();
+
+  world.events().publish(ThreatDetected{ThreatId{7}, fx.heroId});
+  fx.settle();
+  REQUIRE(findPsychologyState(world, fx.heroId)
+              ->get(PsychologyDimension::kFear) == 100);
+  REQUIRE(countPsychEvents(fx.harness.recorder()) == 0u);
+
+  // The silent drop (the validate-first posture): a destroyed observer and
+  // an unissued raw token both answer accumulateFear's kFailure — no
+  // write anywhere, no event, no fault. A third publication names the
+  // invalid sentinel observer (the default-constructed token).
+  const CharacterId doomed =
+      spawnGuard(world, fx.hero, fx.roomA, {3.0f, 5.0f});
+  fx.settle();
+  REQUIRE(fx.harness.destroy(doomed) == Status::kOk);
+  fx.harness.recorder().clear();
+
+  world.events().publish(ThreatDetected{ThreatId{7}, doomed});
+  world.events().publish(ThreatDetected{ThreatId{7}, CharacterId(9999)});
+  world.events().publish(ThreatDetected{});
+  fx.settle();
+  REQUIRE(countPsychEvents(fx.harness.recorder()) == 0u);
+  // The hero is untouched by the drops — no write landed anywhere.
+  REQUIRE(findPsychologyState(world, fx.heroId)
+              ->get(PsychologyDimension::kFear) == 100);
+}
+
+TEST_CASE("fear-producers: a detection then the recovery tick — the "
+          "accumulation-vs-recovery dynamics",
+          "[fear-producers]") {
+  Fixture fx;
+  WorldState &world = fx.world();
+  installFearProducers(world);
+
+  // The neutral character: one detection lands 19 (round(30 × 0.625));
+  // its recovery is round(5 × 1 × 1.25) = 6 — the detection turn nets
+  // +13, the balance the equilibrium model names (a producer holding
+  // every turn wins over recovery; silence decays).
+  const AgentDefinitionId neutralDef =
+      addDefinitionWith(world, "Neutral", 50, 0);
+  const CharacterId neutralId =
+      spawnGuard(world, neutralDef, fx.roomA, {3.0f, 5.0f});
+  fx.settle();
+  fx.harness.recorder().clear();
+
+  world.events().publish(ThreatDetected{ThreatId{7}, neutralId});
+  fx.settle();
+  REQUIRE(findPsychologyState(world, neutralId)
+              ->get(PsychologyDimension::kFear) == 19);
+
+  // The recovery tick (phase 4 of the turn; called directly here — the
+  // file's system tests do the same): 19 → 13, one announced move.
+  updateFear(world);
+  REQUIRE(findPsychologyState(world, neutralId)
+              ->get(PsychologyDimension::kFear) == 13);
+  fx.settle();
+  const std::vector<PsychologyChanged> events =
+      fx.harness.recorder().ofType<PsychologyChanged>();
+  REQUIRE(events.size() == 2u); // the detection's 0→19 and the recovery's
+  REQUIRE(events[0].before == 0);
+  REQUIRE(events[0].after == 19);
+  REQUIRE(events[1].before == 19);
+  REQUIRE(events[1].after == 13);
+}
+
+TEST_CASE("fear-producers: two detections in one resolve accumulate twice — "
+          "the re-emit cadence below the cap",
+          "[fear-producers]") {
+  Fixture fx;
+  WorldState &world = fx.world();
+  installFearProducers(world);
+
+  const AgentDefinitionId neutralDef =
+      addDefinitionWith(world, "Neutral", 50, 0);
+  const CharacterId neutralId =
+      spawnGuard(world, neutralDef, fx.roomA, {3.0f, 5.0f});
+  fx.settle();
+  fx.harness.recorder().clear();
+
+  // The emitter's cadence (SIM-033 Q3's "producers falling silent"
+  // semantics): perception re-emits every detection, every step — two
+  // publications, one resolve: the handler runs per delivery, in
+  // publication order, and the fear accumulates twice (19 + 19 = 38,
+  // below the cap — both moves announced).
+  world.events().publish(ThreatDetected{ThreatId{7}, neutralId});
+  world.events().publish(ThreatDetected{ThreatId{7}, neutralId});
+  fx.settle();
+  // The handlers' PsychologyChanged ride the next resolve (the bus's
+  // snapshot rule) — settle again to deliver both announcements.
+  fx.settle();
+  REQUIRE(findPsychologyState(world, neutralId)
+              ->get(PsychologyDimension::kFear) == 38);
+  const std::vector<PsychologyChanged> events =
+      fx.harness.recorder().ofType<PsychologyChanged>();
+  REQUIRE(events.size() == 2u);
+  REQUIRE(events[0].before == 0);
+  REQUIRE(events[0].after == 19);
+  REQUIRE(events[1].before == 19);
+  REQUIRE(events[1].after == 38);
+}
+
+TEST_CASE("fear-producers: same setup + same publish sequence ⇒ identical "
+          "fear values and event streams",
+          "[fear-producers]") {
+  // The journal: two characters and a fixed detection/recovery sequence,
+  // run on a given harness (the T13 shape — the fixture is non-movable,
+  // so the journal takes the harness by reference rather than returning
+  // one).
+  auto runJournal = [](SimHarness &harness) {
+    WorldState &world = harness.world();
+    const RoomId room = addRoom(world, roomARing(), "A");
+    installFearProducers(world);
+    const AgentDefinitionId neutralDef =
+        addDefinitionWith(world, "Neutral", 50, 0);
+    const AgentDefinitionId reactiveDef =
+        addDefinitionWith(world, "Reactive", 0, -100);
+    CharacterId neutralId;
+    CharacterId reactiveId;
+    REQUIRE(spawnCharacter(world, neutralDef, room, {3.0f, 5.0f},
+                           neutralId) == Status::kOk);
+    REQUIRE(spawnCharacter(world, reactiveDef, room, {7.0f, 5.0f},
+                           reactiveId) == Status::kOk);
+    world.events().resolve(world);
+    harness.recorder().clear();
+
+    // The journal: both spotted (the detections deliver, the fear lands:
+    // 19 and 45), a recovery turn (19 → 13 and 45 → 42), the neutral
+    // re-spotted (13 → 32). The handlers' PsychologyChanged ride the next
+    // resolve (the bus's snapshot rule), so the final settle delivers
+    // them into the compared stream.
+    world.events().publish(ThreatDetected{ThreatId{7}, neutralId});
+    world.events().publish(ThreatDetected{ThreatId{7}, reactiveId});
+    world.events().resolve(world);
+    updateFear(world);
+    world.events().publish(ThreatDetected{ThreatId{7}, neutralId});
+    world.events().resolve(world);
+    world.events().resolve(world);
+  };
+
+  SimHarness first(kPsychologySeed);
+  SimHarness second(kPsychologySeed);
+  runJournal(first);
+  runJournal(second);
+
+  // The final states agree (the T13 comparison: read the live characters'
+  // fear by walking the view — the systems' own enumeration).
+  auto liveFear = [](const WorldState &world) {
+    const auto &registry = world.entities().enttRegistry();
+    auto view = registry.view<CharacterState>();
+    std::vector<PsychologyValue> fears;
+    for (const entt::entity entity : view) {
+      const PsychologyState *state = registry.try_get<PsychologyState>(entity);
+      fears.push_back(state == nullptr
+                          ? -1
+                          : state->get(PsychologyDimension::kFear));
+    }
+    return fears;
+  };
+  const std::vector<PsychologyValue> fearsFirst = liveFear(first.world());
+  const std::vector<PsychologyValue> fearsSecond = liveFear(second.world());
+  REQUIRE(fearsFirst == fearsSecond);
+  REQUIRE(fearsFirst.size() == 2u);
+  // The exact arithmetic, order-independent (the view's order is entt's):
+  // the neutral 19 − 6 + 19 = 32; the reactive 45 − 3 = 42.
+  std::vector<PsychologyValue> sorted = fearsFirst;
+  std::sort(sorted.begin(), sorted.end());
+  REQUIRE(sorted[0] == 32);
+  REQUIRE(sorted[1] == 42);
+
+  // The event streams agree, entry for entry (variant index; and for the
+  // two payload types under test, the full payload).
+  const auto &logFirst = first.recorder().entries();
+  const auto &logSecond = second.recorder().entries();
+  REQUIRE(logFirst.size() == logSecond.size());
+  REQUIRE_FALSE(logFirst.empty());
+  for (std::size_t i = 0; i < logFirst.size(); ++i) {
+    const EventRecorder::Entry &a = logFirst.at(i);
+    const EventRecorder::Entry &b = logSecond.at(i);
+    REQUIRE(a.event.index() == b.event.index());
+    if (const auto *ea = std::get_if<PsychologyChanged>(&a.event)) {
+      const auto *eb = std::get_if<PsychologyChanged>(&b.event);
+      REQUIRE(eb != nullptr);
+      REQUIRE(ea->agent == eb->agent);
+      REQUIRE(ea->dimension == eb->dimension);
+      REQUIRE(ea->before == eb->before);
+      REQUIRE(ea->after == eb->after);
+    } else if (const auto *ea = std::get_if<ThreatDetected>(&a.event)) {
+      const auto *eb = std::get_if<ThreatDetected>(&b.event);
+      REQUIRE(eb != nullptr);
+      REQUIRE(ea->threat == eb->threat);
+      REQUIRE(ea->observer == eb->observer);
+    }
+  }
 }
 
 } // namespace

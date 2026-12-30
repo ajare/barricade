@@ -170,9 +170,13 @@ character". The kind checks are the payload's proof for the `EntityId`
 downcasts; they gate the extra event, never a detection. Cadence: every
 detection, every step (repeated sightings re-emit — the fear model's
 "producers falling silent" semantics, SIM-033 Q3). The fear accumulation
-channel (SIM-033, [psychology.md](psychology.md)) still does not consume
-it: the signal-magnitude policy is ruled nowhere, and the wiring lands
-with the ticket that rules it (SIM-040 proposal D9 — SIM-042 named).
+channel (SIM-033, [psychology.md](psychology.md)) now consumes it: SIM-107
+(split off SIM-046) installed `installFearProducers` — one world-level
+subscriber routing `ThreatDetected` through `accumulateFear` on the
+**spotted** character (the event's `observer`; being detected is
+terrifying even before the character has perceived the threat itself —
+SIM-046 Q5-A) at the flagged magnitude `kThreatDetectedFearSignal` (SIM-040
+proposal D9's deferral, closed).
 
 ## Determinism
 

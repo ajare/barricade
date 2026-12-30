@@ -256,11 +256,12 @@ session state (never serialised — the file format is untouched), there is
 **no auto-play**, and the world advances only on a manual **Step turn** —
 each Step turn runs the full canonical pipeline, the decision loop
 included: `SimSession`'s apply installs the full world-level recipe
-(`installKnowledge`, `installActionExecutor`, `installDecisionLoop`) and
-`installSimulationSystems`, so SIM-028's loop — systems *and* discard
-handlers — is fully adopted (SIM-028 D12; the handler install was added
-during SIM-028's bug hunt — without it the loop's terminated objectives
-would orphan their plans for the applied world's lifetime).
+(`installKnowledge`, `installActionExecutor`, `installDecisionLoop`,
+`installFearProducers`) and `installSimulationSystems`, so SIM-028's loop —
+systems *and* discard handlers — is fully adopted (SIM-028 D12; the handler
+install was added during SIM-028's bug hunt — without it the loop's
+terminated objectives would orphan their plans for the applied world's
+lifetime).
 
 ### The simulation session
 
@@ -277,8 +278,11 @@ the world-
 level recipe — the **knowledge subscriber** (`installKnowledge`, SIM-014 —
 so each turn's observations also become the observing agents' durable
 beliefs), the **action executor's stamps** (`installActionExecutor`,
-SIM-027) and the **decision loop's discard handlers** (`installDecisionLoop`,
-SIM-028) — builds a fresh **`Scheduler`** with the canonical systems installed
+SIM-027), the **decision loop's discard handlers** (`installDecisionLoop`,
+SIM-028) and the **fear producer** (`installFearProducers`, SIM-107 — the
+detection→fear feed, so editor runs and scenario runs agree by
+construction) — builds a fresh **`Scheduler`** with the canonical systems
+installed
 (`installSimulationSystems`, SIM-016 — the session adopts the documented
 setup recipe), and re-applies transient placements. A re-compile is a fresh
 run: every agent is back at its spec position, idle, with the counters

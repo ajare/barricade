@@ -96,9 +96,11 @@ non-negative signal stays non-negative:
 
 The rule is a pure function of the fractions (`accumulateFearDelta`); the
 channel is the only `WorldState`-touching part, and it validates before it
-resolves. SIM-044 landed the channel's first **production producer** (the
-attack resolution's fear feed, below — Q2-A); until then, and for every
-non-attack source, scenario authors and tests drive the channel directly.
+resolves. The automatic producers are SIM-044's attacks (the damage feed at
+the resolution site, below — Q2-A) and SIM-107's detection feed
+(`installFearProducers` — `ThreatDetected` → this channel on the spotted
+character, below); scenario authors and tests still drive the channel
+directly.
 
 ## The recovery rule and `updateFear`
 
@@ -223,9 +225,9 @@ a clamped no-op at the cap or floor publishes nothing, so
 `PsychologyChanged{agent, dimension, before, after}` is emitted exactly
 once per real change, straddling it (`before`/`after` are the in-range
 values). Every rise and fall in the module — accumulation, recovery, a
-scenario author's adjustment, threat proximity (SIM-039+) and an
-attack (SIM-044 — shipped) — routes through this one path; there is no
-second write surface.
+scenario author's adjustment, threat proximity (SIM-039+), an
+attack (SIM-044 — shipped) and a detection (SIM-107 — shipped) — routes
+through this one path; there is no second write surface.
 
 ## The queries: `findPsychologyState` and `fearFraction`
 
@@ -301,14 +303,43 @@ at `× 1.0f` exactly.
 
 ## The producer posture — what this is not
 
-SIM-033 ships the **channel**, not the producers — and SIM-044 ships the
-first one. No perception→fear wiring
-exists yet: SIM-040 gave `ThreatDetected` its production emitter (the
-recognition channel — every threat→character detection emits it, every
-step), but the `accumulateFear` wiring stays deferred: the signal-magnitude
-policy is ruled nowhere (SIM-040 proposal D9), and the first-consumer rule
-says the channel lands with the ruling, not before. Status since:
+SIM-033 ships the **channel**, not the producers — and the automatic
+producers have since landed: SIM-044's attacks (the damage feed at the
+resolution site) and SIM-107's detection feed (`installFearProducers` —
+`ThreatDetected` → `accumulateFear`). The perception→fear wiring **ships**:
+SIM-107 (split off SIM-046, issue #108) closed SIM-040 D9's deferral with
+the ruling the first-consumer rule waited for — the magnitude is ruled
+(`kThreatDetectedFearSignal`, a flagged placeholder) and the channel landed
+with the ruling, not before. Status since:
 
+- **SIM-107 (detection) ships the second production producer** (owner
+  ruling Q5-A, 2026-12-30): one world-level event-bus subscriber —
+  `installFearProducers(WorldState&)`, the `installKnowledge` pattern
+  (installed once per world, before the first resolve; declared in
+  psychology.hpp) — routes every `ThreatDetected` through
+  `accumulateFear`. **The semantics**: the fear lands on the **spotted**
+  character — the event's `observer`. Being detected by a threat is
+  terrifying even before the character has perceived the threat itself
+  ("detection must mean something to the character" — SIM-040 D9's
+  deferral, closed). The mirror direction (character spots threat → fear)
+  would need a new character-side recognition event — out of scope.
+  **The magnitude**: `kThreatDetectedFearSignal = 30`, a flat flagged
+  gameplay placeholder (the SIM-032 Q3 / SIM-044 `kAttackHostilityDelta`
+  precedent — one number, isolated, editable in one place), flagged for
+  SIM-063's tuning pass; no new authored data, no cross-layer derivation.
+  The channel's existing modulation differentiates characters for free: at
+  signal 30 a neutral character takes ~19 fear per detection turn, a
+  timid/reactive one ~45, a brave/composed one ~4. **Cadence**: the
+  emitter re-fires on every detection, every step (SIM-033 Q3's "producers
+  falling silent" semantics) — continuous detection holds fear at the
+  accumulation-vs-recovery balance (recovery runs phase-4, before the
+  phase-5 resolve); silence decays it. **Determinism**: the bus delivers in
+  publication order (perception's observers-ascending sort) and the write
+  targets the event's own observer — own-state-only. **Install sites**:
+  the scenario runner (after `installDecisionLoop`) and the editor
+  session's apply path (after `installDecisionLoop`) — editor runs and
+  scenario runs agree by construction. The decision record:
+  [sim-107-detection-fear-wiring.md](../proposals/sim-107-detection-fear-wiring.md).
 - **SIM-044 (attacks) ships the first production producer** (owner ruling
   Q2-A): the attack resolution calls `accumulateFear` on the attacked
   **character** with a **damage-derived signal** (the psychology scale's
@@ -317,18 +348,22 @@ says the channel lands with the ruling, not before. Status since:
   bravery/emotional-stability modulation is this module's shipped one; a
   miss → signal 0 → the channel's silent no-op. The producers fire at the
   resolution, hit or miss (the attack occurred; the danger is perceived).
-  The **detection-side** magnitude ruling stays pending (SIM-040 D9) — the
-  two may be revisited together (SIM-046's follow-up index). Downstream
+  The detection-side ruling landed with SIM-107 (above). Downstream
   consumers ship: risk damping (SIM-037), group propagation (SIM-034).
 - **Scenario authors and tests still drive `accumulateFear` directly** —
   the channel is the documented producer surface.
 - SIM-040 (threats) **shipped the producer side**: danger is classified
   (`ThreatState` × `CharacterState` at detection) and the event fires; the
-  magnitude ruling and the `accumulateFear` feed land with the ticket that
-  owns them (SIM-042 named, SIM-033 §3.8's cluster).
+  magnitude ruling and the `accumulateFear` feed it deferred landed with
+  SIM-107 (SIM-040 D9 had named SIM-042 as the natural landing; the owner's
+  2026-12-30 ruling split the wiring off SIM-046 into SIM-107/#108 instead
+  — the decision record carries the story).
 - SIM-034 (group fear) **ships**: `updateGroupFear` propagates and reassures
   nearby characters' fear through the shipped rules and write path — it does
-  not open a second write surface.
+  not open a second write surface. It remains the **social layer**: a
+  distinct rule (fear of *people near you*), not a third feed — the
+  automatic producers of fear are the two feeds above, with scenario
+  authors and tests still driving the channel directly.
 - SIM-036 (attribute wiring) **shipped without double-wiring**: the
   bravery→fear modulation stays this module's alone; SIM-036 owned the
   *remaining* attribute→system mappings
@@ -371,8 +406,13 @@ journal → identical state and event stream. No RNG, no clock.
 - **SIM-039/040 (threats)**: **shipped** — the first production danger
   classification: SIM-040 gave `ThreatDetected` its emitter (every
   threat-to-character detection fires it, every step) and owns threat
-  perception; the `accumulateFear` feed with the classified magnitude
-  lands with the magnitude ruling (SIM-042 named — SIM-040 proposal D9).
+  perception; the `accumulateFear` feed it deferred landed with SIM-107
+  (below — SIM-040 D9 closed).
+- **SIM-107 (detection→fear wiring)**: **shipped** — `installFearProducers`
+  routes `ThreatDetected` through `accumulateFear` on the spotted character
+  at `kThreatDetectedFearSignal` (Q5-A; SIM-063 tunes the magnitude). The
+  mirror direction (character spots threat → fear) stays out of scope — it
+  would need a new character-side recognition event.
 - **SIM-044 (attacks)**: **shipped** — attacks raise fear through the same
   channel (the damage-derived signal, bravery-modulated; a miss is silent)
   and damage through condition's; the attack's hostility/trust deltas fire
@@ -396,11 +436,18 @@ journal → identical state and event stream. No RNG, no clock.
   [sim-034-group-fear-influence.md](../proposals/sim-034-group-fear-influence.md);
   the first production producer:
   [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md)
-  (D5/Q2-A — the damage-derived signal at the attack resolution)
+  (D5/Q2-A — the damage-derived signal at the attack resolution); the
+  detection feed:
+  [sim-107-detection-fear-wiring.md](../proposals/sim-107-detection-fear-wiring.md)
+  (Q5-A — `ThreatDetected` → `accumulateFear` on the spotted character)
 - Ticket: [#33 — SIM-033](https://github.com/ajare/barricade/issues/33);
-  [#34 — SIM-034](https://github.com/ajare/barricade/issues/34)
-- Code: `include/barricade/world/psychology.hpp`,
-  `src/world/psychology.cpp`, `src/world/character.cpp` (spawn attach),
+  [#34 — SIM-034](https://github.com/ajare/barricade/issues/34);
+  [#108 — SIM-107](https://github.com/ajare/barricade/issues/108)
+- Code: `include/barricade/world/psychology.hpp` (`kThreatDetectedFearSignal`,
+  `installFearProducers`), `src/world/psychology.cpp`,
+  `src/world/character.cpp` (spawn attach),
+  the install sites (`tools/scenario_runner/scenario_runner.cpp`,
+  `tools/blueprint_editor/src/sim_session.cpp` — SIM-107),
   `include/barricade/world/objective_scoring.hpp` +
   `src/world/objective_scoring.cpp` (`EvaluationContext`, the damping
   site), `src/world/objective_selection.cpp` (the traced chain's context
