@@ -170,6 +170,37 @@ TEST_CASE("the loader parses the minimal document and resolves blueprint paths",
   REQUIRE(resolved.document.blueprintPath == "dir/bp.json");
 }
 
+TEST_CASE("the loader parses the hide objective (SIM-108)", "[scenario]") {
+  // hide mirrors stay exactly: the target field is optional, and a present
+  // empty object is the kNone pairing. Both authoring shapes land at
+  // kHide / kNone — the engine's HideTarget{} payload rides from there.
+  {
+    nlohmann::json document = nlohmann::json::parse(kBaseScenario);
+    document["instances"][0]["objectives"][0]["type"] = "hide";
+    document["instances"][0]["objectives"][0]["target"] =
+        nlohmann::json::object();
+    const LoadResult load = parseScenarioText(document.dump(), "");
+    REQUIRE(load.ok());
+    REQUIRE(load.document.instances[0].objectives.size() == 1);
+    REQUIRE(load.document.instances[0].objectives[0].type ==
+            ObjectiveKind::kHide);
+    REQUIRE(load.document.instances[0].objectives[0].target.kind ==
+            TargetKind::kNone);
+  }
+  {
+    nlohmann::json document = nlohmann::json::parse(kBaseScenario);
+    document["instances"][0]["objectives"][0]["type"] = "hide";
+    document["instances"][0]["objectives"][0].erase("target");
+    const LoadResult load = parseScenarioText(document.dump(), "");
+    REQUIRE(load.ok());
+    REQUIRE(load.document.instances[0].objectives.size() == 1);
+    REQUIRE(load.document.instances[0].objectives[0].type ==
+            ObjectiveKind::kHide);
+    REQUIRE(load.document.instances[0].objectives[0].target.kind ==
+            TargetKind::kNone);
+  }
+}
+
 TEST_CASE("the loader fails closed on every rejection branch", "[scenario]") {
   // Malformed text and a non-object root.
   {
@@ -253,8 +284,9 @@ TEST_CASE("the loader fails closed on every rejection branch", "[scenario]") {
     j["instances"][0]["objectives"] = nlohmann::json::array();
   }, "must hold at least one objective");
 
-  // The objective vocabulary: the executable subset only, targets paired
-  // exactly (the engine's ObjectiveTargetOf table, mirrored).
+  // The objective vocabulary: the executable subset only (five kinds —
+  // SIM-108 widened it with hide), targets paired exactly (the engine's
+  // ObjectiveTargetOf table, mirrored).
   checkRejected([](nlohmann::json &j) {
     j["instances"][0]["objectives"][0]["type"] = 5;
   }, "must be a string");
@@ -264,6 +296,13 @@ TEST_CASE("the loader fails closed on every rejection branch", "[scenario]") {
   checkRejected([](nlohmann::json &j) {
     j["instances"][0]["objectives"][0]["type"] = "teleport";
   }, "unknown objective type \"teleport\"");
+  // SIM-108: the same refusal now lists the widened vocabulary — the five
+  // executable names, hide included (avoidArea stays refused by its own
+  // name below, never joining this list).
+  checkRejected([](nlohmann::json &j) {
+    j["instances"][0]["objectives"][0]["type"] = "teleport";
+  }, "unknown objective type \"teleport\"; supported: moveToLocation, "
+     "follow, stay, investigate, hide");
   checkRejected([](nlohmann::json &j) {
     j["instances"][0]["objectives"][0]["type"] = "avoidArea";
   }, "objective type \"avoidArea\" is deferred");
@@ -284,6 +323,20 @@ TEST_CASE("the loader fails closed on every rejection branch", "[scenario]") {
     j["instances"][0]["objectives"][0]["type"] = "stay";
     j["instances"][0]["objectives"][0]["target"] = {{"room", "east"}};
   }, "stay takes no target");
+  // SIM-108: hide takes no target either — the refusal names hide (the
+  // stay message is unchanged), and every target shape is refused.
+  checkRejected([](nlohmann::json &j) {
+    j["instances"][0]["objectives"][0]["type"] = "hide";
+    j["instances"][0]["objectives"][0]["target"] = {{"room", "east"}};
+  }, "hide takes no target");
+  checkRejected([](nlohmann::json &j) {
+    j["instances"][0]["objectives"][0]["type"] = "hide";
+    j["instances"][0]["objectives"][0]["target"] = {{"point", {1.0, 2.0}}};
+  }, "hide takes no target");
+  checkRejected([](nlohmann::json &j) {
+    j["instances"][0]["objectives"][0]["type"] = "hide";
+    j["instances"][0]["objectives"][0]["target"] = {{"instance", "scout-1"}};
+  }, "hide takes no target");
 
   // The assertion vocabulary: one check, four outcomes.
   checkRejected([](nlohmann::json &j) {

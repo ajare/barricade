@@ -642,10 +642,13 @@ until that walk reaches Objectives in turn.
   slot, type, id, priority, status, source and target, queried per frame
   through the session's `holdings` (the pointer is valid only until holdings
   change — never cached).
-- **Objective config** — the type combo (all five objective types) with
-  per-type target controls (room picker, agent picker, point, area + radius)
-  and the priority; one configuration shared by the Issue button, so the
-  controls cannot diverge from what it acts on. **Plan** lives here too — it
+- **Objective config** — the type combo (all six objective types — the five
+  executable scenario kinds, `hide` having joined with SIM-108, plus *avoid
+  area*) with per-type target controls (room picker, agent picker, point,
+  area + radius; *stay* and *hide* carry none — a hide objective's target
+  renders as "conceal" in the target-summary readout) and the priority; one
+  configuration shared by the Issue button, so the controls cannot diverge
+  from what it acts on. **Plan** lives here too — it
   runs `GOAPPlanner` for *this* configured objective (a pure query, writes
   nothing, fires nothing) under the agent's own search bounds (SIM-085,
   below) — and the plan result reads out right beneath it: the applied
@@ -1251,17 +1254,18 @@ places the slot: empty primary first, then first-free secondary). The
 issued objective competes with autonomously generated candidates through
 the existing scoring loop — generation stays on.
 
-- **Type** — the five runtime kinds, from the one vocabulary
+- **Type** — the six runtime kinds, from the one vocabulary
   (`kDecisionObjectiveTypes`, shared with the Decision pipeline's config —
-  the list exists exactly once).
+  the list exists exactly once; `hide` joined with SIM-108).
 - **Target** — no click-to-target; the form carries the load: a room combo
   for MoveToLocation (buffer rooms resolved via the play session's
   `report().roomIds`; the Decision panel's `[INVALID]` marker rides along —
   issuing to a skipped room is refused by the manager and named in the
   bar), an agent combo for Follow (the **other spawned placements** —
   never self, never unspawned; with none to offer the hint says so),
-  nothing for Stay, point fields for Investigate, centre + radius for
-  AvoidArea. The built target summarises read-only through the shared
+  nothing for Stay, nothing for Hide (SIM-108 — its target reads as
+  "conceal" in the summary), point fields for Investigate, centre + radius
+  for AvoidArea. The built target summarises read-only through the shared
   target→text mapping — the same text the holdings rows will carry once it
   lands.
 - **Priority** — an explicit field, never a silent default (the API
@@ -1469,9 +1473,11 @@ inspection only, never gated),
 separator — threat definitions, SIM-106: the cast the Place agent tool
 places from, by its kind picker; tabbed with the simulation views),
 **Objectives** (the selected agent's objective holdings and the authoring
-form — add and remove, driven by the selection; tabbed with the simulation
-views; not gated on compiling — the specs land at the next compile, and
-authoring happens before any run, like Characters), **Status** (counts,
+form — add and remove, driven by the selection; the type list is the
+format's five executable objective types, `hide` having joined with
+SIM-108; tabbed with the simulation views; not gated on compiling — the
+specs land at the next compile, and authoring happens before any run, like
+Characters), **Status** (counts,
 dirty flags, last message).
 
 ### Menu bar

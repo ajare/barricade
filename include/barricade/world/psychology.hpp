@@ -55,12 +55,14 @@
 /// layer (group propagation and reassurance, below). SIM-040 gave
 /// \c ThreatDetected its emitter — the recognition event fires on every
 /// threat-to-character detection — and shipped the first production danger
-/// classification, but the \c accumulateFear feed stays deferred: no
-/// signal-magnitude policy is ruled yet (SIM-040 proposal D9; the ruling
-/// lands with the objective ticket, SIM-042 named). The remaining automatic
-/// producer is SIM-044's attacks (the change map: SIM-033 proposal §3.8).
-/// This is the first-consumer rule applied exactly as SIM-032 applied it to
-/// authored starting condition.
+/// classification. SIM-044 wired the second automatic producer (attacks:
+/// the damage feed at the resolution site). SIM-107 (split off SIM-046)
+/// closed the detection feed SIM-040 D9 deferred: \c installFearProducers
+/// subscribes \c ThreatDetected and routes it through \c accumulateFear
+/// on the spotted character, at the ruled magnitude
+/// (\c kThreatDetectedFearSignal — a flagged placeholder, SIM-063's to
+/// tune). This is the first-consumer rule applied exactly as SIM-032
+/// applied it to authored starting condition.
 ///
 /// \par The decision seam
 /// \c fearFraction resolves the component's value to a [0, 1] fraction
@@ -74,10 +76,11 @@
 /// difference), which is why the modulation rides risk alone.
 ///
 /// \par Boundaries
-/// No perception→fear wiring yet (Q1/D14 — the classification now exists:
-/// SIM-040's \c ThreatDetected emitter fires per detection, but the fear
-/// feed waits for the magnitude ruling, SIM-040 proposal D9). Group effects
-/// ship as
+/// The perception→fear wiring landed with SIM-107 (SIM-046 Q5-A's ruling,
+/// closing SIM-040 D9): \c installFearProducers feeds \c accumulateFear
+/// from \c ThreatDetected at the flagged magnitude
+/// (\c kThreatDetectedFearSignal) — the fear rises on the SPOTTED
+/// character, the event's \c observer. Group effects ship as
 /// SIM-034's \c updateGroupFear (below); the system stays distinct from
 /// leadership (\c kLeadership, SIM-035/050) and relationships (SIM-035) — it
 /// reads neither. No fear in generation rules, planning or execution (SIM-037
@@ -328,6 +331,23 @@ inline constexpr float kStabilityRecoveryWeight = 0.5f;
 inline constexpr float kBraveryRecoveryWeight = 0.5f;
 
 // ---------------------------------------------------------------------------
+// The producer magnitude — the signal the detection channel feeds
+// ---------------------------------------------------------------------------
+
+/// \brief The fear signal threat detection carries (SIM-107).
+///
+/// **Gameplay placeholder** (flagged, the SIM-032 Q3 / SIM-044
+/// \c kAttackHostilityDelta precedent): one number, isolated here,
+/// editable in one place — the signal-magnitude policy SIM-040 D9
+/// deferred ("no signal-magnitude policy is ruled yet"). SIM-107 (split
+/// off SIM-046) rules it: a flat placeholder, flagged for SIM-063's
+/// tuning pass like its siblings. No new authored data, no cross-layer
+/// derivation. The channel's existing modulation differentiates
+/// characters for free — at signal 30 a neutral character takes ~19 fear
+/// per detection turn, a timid/reactive one ~45, a brave/composed one ~4.
+inline constexpr PsychologyValue kThreatDetectedFearSignal = 30;
+
+// ---------------------------------------------------------------------------
 // The rules — pure, deterministic
 // ---------------------------------------------------------------------------
 
@@ -471,10 +491,11 @@ Status applyPsychologyDelta(WorldState &world, CharacterId id,
 /// rejected on the same posture (validate-first, all-or-nothing — the
 /// \c tryCreate discipline applied to the input).
 ///
-/// **Producers at M3**: none automatic — see the file header's producer
-/// question. Scenario authors and tests drive this channel today; SIM-034
-/// (group propagation), SIM-040/042 (threat detection) and SIM-044
-/// (attacks) wire the automatic ones (proposal §3.8's change map).
+/// **Producers**: scenario authors and tests drive the channel directly;
+/// the automatic ones are SIM-044's attacks (the damage feed at the
+/// resolution site) and SIM-107's detection feed (\c installFearProducers
+/// — \c ThreatDetected → this channel on the spotted character). See the
+/// file header's producer question for the full map.
 ///
 /// \return \c Status::kOk on success (including a zero effective delta —
 ///   the write path's event-only-on-change rule makes a landed-at-boundary
@@ -482,6 +503,35 @@ Status applyPsychologyDelta(WorldState &world, CharacterId id,
 ///   agent, with no state change and no event.
 Status accumulateFear(WorldState &world, CharacterId id,
                       PsychologyValue signal);
+
+// ---------------------------------------------------------------------------
+// The producers' wiring — the automatic producers (SIM-107)
+// ---------------------------------------------------------------------------
+
+/// \brief Install the world's automatic fear producers (SIM-107).
+///
+/// One world-level subscriber per event-driven channel (the
+/// \c installKnowledge pattern — installed once per world, before the
+/// first resolve): \c ThreatDetected → \c accumulateFear on the event's
+/// \c observer, the SPOTTED character. The semantics are SIM-046 Q5-A's
+/// ruling: being detected by a threat is terrifying even before the
+/// character has perceived the threat itself — detection must mean
+/// something to the character. The magnitude is
+/// \c kThreatDetectedFearSignal (the flagged placeholder above).
+///
+/// Cadence: the emitter re-fires on every detection, every step (SIM-033
+/// Q3's "producers falling silent" semantics) — continuous detection
+/// holds fear at the accumulation-vs-recovery balance (recovery runs
+/// phase-4, before the phase-5 resolve); silence decays it. Determinism:
+/// the bus delivers in publication order (perception's observers-
+/// ascending sort) and the write targets the event's own observer —
+/// own-state-only, token order cannot leak an advantage.
+///
+/// The handler is a silent drop: \c accumulateFear's validate-first
+/// answers a destroyed or component-less character with
+/// \c Status::kFailure — no write, no event (the knowledge subscriber's
+/// drop posture).
+void installFearProducers(WorldState &world);
 
 // ---------------------------------------------------------------------------
 // The system

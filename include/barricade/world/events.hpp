@@ -136,9 +136,10 @@ struct ActionFailed {
 /// kind checks are the payload's proof for the \c EntityId downcasts (only
 /// upcasts exist). Cadence: every detection, every step (repeated sightings
 /// re-emit; the fear model's "producers falling silent" semantics, SIM-033
-/// Q3). The fear wiring (\c accumulateFear) is deferred with a recorded
-/// rationale (SIM-040 D9) — the channel ends at the event until the
-/// magnitude ruling lands.
+/// Q3). The fear wiring landed with SIM-107 (SIM-046 Q5-A's ruling, closing
+/// SIM-040 D9's deferral): \c installFearProducers routes this event
+/// through \c accumulateFear on the spotted character — the \c observer —
+/// at the ruled magnitude (\c kThreatDetectedFearSignal).
 struct ThreatDetected {
   ThreatId threat;   ///< The threat doing the detecting.
   CharacterId observer; ///< The character that was spotted.

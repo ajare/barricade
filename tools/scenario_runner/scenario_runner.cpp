@@ -141,6 +141,11 @@ RunResult runScenario(const ScenarioDocument &document) {
   installKnowledge(world);
   installActionExecutor(world);
   installDecisionLoop(world);
+  // The detection→fear producer (SIM-107): the same one-world-level-
+  // subscriber design as the installs above, before the first resolve —
+  // a scenario world's ThreatDetected events then feed the spotted
+  // character's fear through accumulateFear at the ruled magnitude.
+  installFearProducers(world);
   installSimulationSystems(harness.scheduler());
 
   // -- 5. Register one character definition per authored type. -------------

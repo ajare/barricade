@@ -211,6 +211,26 @@ Status accumulateFear(WorldState &world, CharacterId id,
   return applyPsychologyDelta(world, id, PsychologyDimension::kFear, delta);
 }
 
+void installFearProducers(WorldState &world) {
+  // The ThreatDetected handler (SIM-107): the recognition channel's fear
+  // feed — SIM-040 D9's deferral closed with the magnitude ruling
+  // (kThreatDetectedFearSignal). The event's observer is the SPOTTED
+  // character (events.hpp: the threat does the detecting, the character
+  // is what gets spotted); the fear lands on them — SIM-046 Q5-A's
+  // ruling: detection must mean something to the character.
+  //
+  // Cadence and determinism are the emitter's and the bus's (the docs on
+  // the declaration); the handler adds one rule-modulated write through
+  // the channel's single write path. Validate-first makes the drop case
+  // (destroyed or component-less observer) silent — the same posture as
+  // the knowledge subscriber.
+  world.events().subscribe<ThreatDetected>(
+      [](const ThreatDetected &event, WorldState &world) {
+        static_cast<void>(
+            accumulateFear(world, event.observer, kThreatDetectedFearSignal));
+      });
+}
+
 // ---------------------------------------------------------------------------
 // The system
 // ---------------------------------------------------------------------------

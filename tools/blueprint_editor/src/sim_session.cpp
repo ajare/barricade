@@ -542,6 +542,16 @@ void SimSession::apply(const EditBuffer &buffer) {
   // the lifetime of the applied world.
   installDecisionLoop(*world_);
 
+  // Install the fear producers (SIM-107) on the fresh bus, before the
+  // first resolve — the same one-world-level-subscriber design and
+  // precondition as the knowledge subscriber. The detection→fear feed:
+  // ThreatDetected events raise the spotted character's fear through
+  // accumulateFear at the ruled magnitude (kThreatDetectedFearSignal).
+  // Without the install the recognition channel ends at the event again
+  // (SIM-040 D9's old posture) — the editor's runs would silently
+  // diverge from the scenario runner's, which installs the same producer.
+  installFearProducers(*world_);
+
   // The navigation graph of the fresh world (SIM-011): the planner's
   // route/cost source. Built from the compiled environment, exactly like
   // every other world-derived view; rebuilt per apply, never stale.

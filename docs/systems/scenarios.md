@@ -122,20 +122,33 @@ so it does not vary outcomes.
 | `follow` | `{ "instance": <name> }` |
 | `stay` | *(omit `target`)* |
 | `investigate` | `{ "point": [x, y] }` |
+| `hide` *(SIM-108)* | *(omit `target`)* |
 
 A target carries exactly one kind — `room`, `point`, or `instance` — and the
 pairing is the engine's `ObjectiveTargetOf` table mirrored at load time: each
 type takes one kind and only one (`moveToLocation` a room, `investigate` a
-point, `follow` an instance, `stay` none). A target that does not pair, or a
-target mixing kinds, is a load error — never a run-time refusal. A `follow` may
-not target its own instance.
+point, `follow` an instance, `stay` and `hide` none). A target that does not
+pair, or a target mixing kinds, is a load error — never a run-time refusal. A
+`follow` may not target its own instance.
+
+`hide` mirrors `stay` exactly (SIM-108): it takes **no target** — written with
+`"target": {}` or with the `target` field omitted entirely — and the engine
+maps it to `ObjectiveType::kHide` with the empty `HideTarget{}` payload (one
+payload type per objective type, like `StayTarget{}` for stay). A room, point
+or instance target on hide is a load error: `hide takes no target; remove the
+"target" field`. The addition is additive within format v1 — no version bump;
+existing scenario files are unaffected.
 
 `avoidArea` is **deferred**: the planner has no semantics for it
 (`kGoalUnsupported` — the objective could never complete or fail
 observably), so the loader refuses the type by name rather than offering a
-construct that can never reach an assertable outcome. The area target shape
-(`center` + `radius`) is retired with it and re-enters only if the planner
-gains the semantics.
+construct that can never reach an assertable outcome. `hide` sits on the
+other side of exactly that line — the inclusion logic the exclusion is written
+around: it has full planner semantics (the GOAP `HiddenPredicate` and the
+`+kHidden` effect, shipped with SIM-045 hiding), so a scenario ordering a
+character to hide reaches an assertable outcome like any other type. The area
+target shape (`center` + `radius`) is retired with `avoidArea` and re-enters
+only if the planner gains the semantics.
 
 ## Threat types and instances (SIM-105)
 

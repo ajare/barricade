@@ -763,10 +763,11 @@ below, generate, or run the chain)`.
 **Purpose.** The **Objective (issue / plan config)** section is one shared
 configuration for both the **Issue** button (inserts it as a player objective)
 and the **Plan** button (a pure GOAP query for *this* configured objective —
-writes nothing, fires nothing). Five objective types, each with its own target
+writes nothing, fires nothing). Six objective types, each with its own target
 controls: **move to location** (room picker), **follow** (agent picker),
 **stay** (no target), **investigate** (point), **avoid area** (centre +
-radius) — plus an explicit **Priority** (0–1).
+radius), **hide** (no target — SIM-108; the summary reads "conceal") — plus
+an explicit **Priority** (0–1).
 
 **How.**
 
@@ -1185,7 +1186,9 @@ the agent's motivational diet, not a monopoly.
    panel's `[INVALID]` marker). The other types carry their own inputs:
    *follow* offers a **Follow** combo of the other spawned placements,
    *stay* needs no target, *investigate* takes **Point x** / **Point y**,
-   *avoid area* takes **Center x** / **Center y** + **Radius**.
+   *avoid area* takes **Center x** / **Center y** + **Radius**, and
+   *hide* (SIM-108) needs no target — its read-only summary reads
+   `conceal`.
 3. The read-only summary confirms the pick (`target: east`).
 4. **Priority** is pre-filled `1.00` — the house player-issuance value
    (`kPlayerOrderPriority`), editable within 0–1. It is *not* the
@@ -1458,7 +1461,7 @@ grid` / `Grid size` / `Runtime view`
 Turn · Scenario · State · Characters + Threats · Objectives · Status
 
 **Objective types (Decision config):** move to location · follow · stay ·
-investigate · avoid area
+investigate · avoid area · hide
 
 **Attributes:** Bravery · Intelligence · Awareness · Strength · Agility ·
 Stealth · Leadership (0–100)

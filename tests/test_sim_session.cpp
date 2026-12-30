@@ -4121,6 +4121,8 @@ ObjectiveType expectedEngineType(scenario::ObjectiveKind kind) {
     return ObjectiveType::kStay;
   case scenario::ObjectiveKind::kInvestigate:
     return ObjectiveType::kInvestigate;
+  case scenario::ObjectiveKind::kHide:
+    return ObjectiveType::kHide;
   }
   return ObjectiveType::kMoveToLocation;
 }
@@ -5948,7 +5950,8 @@ TEST_CASE("session: the objective mutators validate against the loader's "
           Status::kFailure);
   REQUIRE(session.placements()[0].objectives.size() == 1); // Nothing appended.
 
-  // The type: the closed four-kind vocabulary (a cast garbage cannot ride).
+  // The type: the closed five-kind vocabulary (a cast garbage cannot
+  // ride).
   const scenario::Objective garbage{"garbage",
                                     static_cast<scenario::ObjectiveKind>(9),
                                     scenario::Target{}};
@@ -5974,10 +5977,110 @@ TEST_CASE("session: the objective mutators validate against the loader's "
   REQUIRE(session.placements()[0].objectives[1].label == "hold");
   REQUIRE(session.placements()[0].objectiveIds.empty());
 
+  // SIM-108: hide joins the pairing table exactly like stay — the range
+  // check widens to kMoveToLocation..kHide (five kinds), and kHide pairs
+  // with kNone only: every other target shape refuses, nothing appended.
+  const scenario::Objective hideRoom{"hide-room",
+                                     scenario::ObjectiveKind::kHide,
+                                     scenario::Target{.kind = scenario::TargetKind::kRoom,
+                                                      .room = "east"}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hideRoom) ==
+          Status::kFailure);
+  const scenario::Objective hidePoint{"hide-point",
+                                      scenario::ObjectiveKind::kHide,
+                                      scenario::Target{.kind = scenario::TargetKind::kPoint,
+                                                       .x = 1.0,
+                                                       .y = 2.0}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hidePoint) ==
+          Status::kFailure);
+  const scenario::Objective hideInstance{"hide-instance",
+                                         scenario::ObjectiveKind::kHide,
+                                         scenario::Target{
+                                             .kind = scenario::TargetKind::kInstance,
+                                             .instance = "scout-1"}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, hideInstance) ==
+          Status::kFailure);
+  REQUIRE(session.placements()[0].objectives.size() == 2);
+
+  // The valid hide authoring joins the spec like stay's does: kHide with
+  // the default (kNone) target.
+  const scenario::Objective lurk{"lurk", scenario::ObjectiveKind::kHide,
+                                 scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, lurk) ==
+          Status::kOk);
+  REQUIRE(session.placements()[0].objectives.size() == 3);
+  REQUIRE(session.placements()[0].objectives[2].label == "lurk");
+  REQUIRE(session.placements()[0].objectives[2].type ==
+          scenario::ObjectiveKind::kHide);
+  REQUIRE(session.placements()[0].objectives[2].target.kind ==
+          scenario::TargetKind::kNone);
+  REQUIRE(session.placements()[0].objectiveIds.empty());
+
   // Out-of-range objective indexes refuse on removal, nothing removed.
   REQUIRE(session.removePlacementObjective(99, 0) == Status::kFailure);
   REQUIRE(session.removePlacementObjective(0, 99) == Status::kFailure);
-  REQUIRE(session.placements()[0].objectives.size() == 2);
+  REQUIRE(session.placements()[0].objectives.size() == 3);
+}
+
+TEST_CASE("scenario: a hide objective round-trips through the export",
+          "[editor]") {
+  // SIM-108: the writer mirrors the loader for the fifth kind — "hide" as
+  // the type name, the "target" key omitted for the kNone target (stay's
+  // rule, one switch), and the reload reflects kHide / kNone. The shipped
+  // scenarios are the ground truth for the round-trip (SIM-091); none
+  // authors a hide yet, so this pins the writer's hide branch directly.
+  const std::string completedMove =
+      (std::filesystem::path(BARRICADE_SCENARIO_DIR) / "completed-move.json")
+          .string();
+
+  SimSession session;
+  REQUIRE(session.loadScenario(completedMove).ok());
+
+  // Author the hide objective (unspawned: spec-only, the mutator's path).
+  const scenario::Objective lurk{"lurk", scenario::ObjectiveKind::kHide,
+                                 scenario::Target{}};
+  REQUIRE(session.addPlacementObjective(EditBuffer{}, 0, lurk) ==
+          Status::kOk);
+
+  // Export → save → the raw text: the type name is "hide" and the target
+  // key is absent — the file the fail-closed loader would refuse on a
+  // stray target, written the way the schema asks.
+  const std::filesystem::path temp = scenarioTempPath("hide-roundtrip");
+  const ScenarioExportResult exported =
+      session.exportScenario(temp.string(),
+                             session.scenario()->blueprintPath);
+  REQUIRE(exported.ok());
+  std::string message;
+  REQUIRE(saveScenarioFile(temp.string(), exported.document, message));
+
+  std::ifstream raw(temp);
+  REQUIRE(raw.good());
+  nlohmann::json rawText;
+  REQUIRE_NOTHROW(raw >> rawText);
+  const nlohmann::json &authored =
+      rawText["instances"][0]["objectives"][1];
+  REQUIRE(authored["label"].get<std::string>() == "lurk");
+  REQUIRE(authored["type"].get<std::string>() == "hide");
+  REQUIRE_FALSE(authored.contains("target"));
+
+  // The reload: kHide with a kNone target — the loader's optional-target
+  // path for hide, the mirror of the writer's omission.
+  const scenario::LoadResult reloaded =
+      scenario::loadScenarioFile(temp.string());
+  REQUIRE(reloaded.ok());
+  REQUIRE(reloaded.document.instances[0].objectives.size() == 2);
+  REQUIRE(reloaded.document.instances[0].objectives[1].label == "lurk");
+  REQUIRE(reloaded.document.instances[0].objectives[1].type ==
+          scenario::ObjectiveKind::kHide);
+  REQUIRE(reloaded.document.instances[0].objectives[1].target.kind ==
+          scenario::TargetKind::kNone);
+
+  // The reloaded session reflects the same cast as the authoring one.
+  SimSession again;
+  REQUIRE(again.loadScenario(temp.string()).ok());
+  requireSameSessionCast(session, again);
+
+  std::filesystem::remove(temp);
 }
 
 TEST_CASE("scenario: an authored objective mirrors the spawned world, and "
