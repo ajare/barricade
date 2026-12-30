@@ -8,10 +8,14 @@
 // docs/systems/action-execution.md for the high-level concept doc.
 //
 // Determinism: ascending token order; fixed check orders (first failure
-// wins); ordered std::map storage; no RNG; no clock reads beyond the world's
+// wins); ordered std::map storage; no clock reads beyond the world's
 // simulation time; handler stamps are order-independent; the one-turn
-// visibility lag (D8) is uniform. The same setup plus the same operation
-// journal yields identical state and an identical event stream.
+// visibility lag (D8) is uniform. SIM-044's kAttack resolution adds the
+// codebase's first production RNG draw — the seeded hit check from the
+// executor's own stream (kAttackStreamKey; the SIM-006
+// stream-independence property). The same setup plus the same operation
+// journal (and the same master seed) yields identical state and an
+// identical event stream.
 //
 // Include discipline (plan_manager.cpp's): the catalog (events.hpp) and the
 // evaluation surface (predicate_eval.hpp) live here, not in the header;
@@ -29,12 +33,16 @@
 #include "barricade/world/movement.hpp"
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/predicate_eval.hpp"
+#include "barricade/world/psychology.hpp"     // accumulateFear (SIM-044)
+#include "barricade/world/random_service.hpp" // RandomStream::chance (SIM-044)
+#include "barricade/world/relationship.hpp"   // applyRelationshipDelta
 #include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstddef>
 #include <optional>
 #include <vector>
@@ -42,6 +50,29 @@
 namespace barricade {
 
 namespace {
+
+// ---------------------------------------------------------------------------
+// SIM-044: the attack resolution's isolated constants (flagged, the
+// kMinHealthForAction posture — SIM-063's archetypes tune them)
+// ---------------------------------------------------------------------------
+
+/// The attack stream's key (SIM-044 — the codebase's FIRST production
+/// RNG consumer). The SIM-006 convention: an \c inline constexpr key
+/// adjacent to the system that draws, so the stream's provenance is
+/// visible at the call site and the stream-independence property holds
+/// (the attack's draws never affect any other stream).
+inline constexpr std::uint64_t kAttackStreamKey = 0x0444A77C5ULL;
+
+/// The hostility placeholder delta (SIM-044 D5 / Q2-A — isolated
+/// placeholder, flagged for SIM-063's archetype tuning): the attacked
+/// character's hostility toward its attacker rises by this much per
+/// attack resolution, hit or miss.
+inline constexpr RelationshipValue kAttackHostilityDelta = 5;
+
+/// The trust placeholder loss (SIM-044 D5 / Q2-A — isolated placeholder,
+/// flagged for SIM-063): an attack lowers the attacked character's trust
+/// in its attacker by this much, hit or miss.
+inline constexpr RelationshipValue kAttackTrustLoss = 5;
 
 // ---------------------------------------------------------------------------
 // Enumeration (the objective_generation / movement precedent)
@@ -205,10 +236,140 @@ bool isSatisfied(const WorldState &world, AgentId agent,
     const MovementState *movement = findMovement(world, agent);
     return movement != nullptr && movement->status == MovementStatus::kIdle;
   }
+  case ActionKind::kAttack:
+    // SIM-044: never satisfied — the goal is achieved by RESOLUTION
+    // (the completion's damage), not by a state predicate already
+    // holding; a repeated swing is a fresh attack, not a skip.
+    return false;
   case ActionKind::kCount:
     break; // Sentinel: never a real kind.
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// SIM-044: the attack resolution (the completion point's kind-aware block,
+// proposal D2 — the executor's ONLY kind-aware site)
+// ---------------------------------------------------------------------------
+
+/// The resolution's verdict: \c kResolved (the writes landed and
+/// \c AttackResolved published) or the executor-precise failure reason
+/// (\c kTargetUnavailable — the world moved under the swing;
+/// \c kPreconditionFailed — the unresolvable config, a non-threat
+/// attacker, fail-closed).
+enum class AttackResolutionOutcome {
+  kResolved,
+  kTargetUnavailable,
+  kPreconditionFailed,
+};
+
+/// \brief Apply one attack's resolution, in D2's fixed order: the
+/// authoritative re-check, the config, the seeded hit check, the damage,
+/// the producers (Q2-A), the pending-withdrawal record (Q1-A), and the
+/// \c AttackResolved publication. The caller completes or fails the
+/// record on the verdict — the resolution's writes precede
+/// \c ActionCompleted (the door precedent).
+///
+/// The re-check is authoritative (SIM-027 D6's split): the target
+/// resolves as a live agent **with a \c PhysicalCondition** and shares
+/// the attacker's room; any divergence fails closed with \c
+/// kTargetUnavailable (the component arm is belt-and-braces — every
+/// spawned kind carries one since SIM-043 Q1-A). The config reads the
+/// threat definition's \c ThreatAttackProperties; an unresolvable
+/// definition (a non-threat attacker — hand-built only, unreachable via
+/// generation) fails closed with \c kPreconditionFailed. The hit check is
+/// the codebase's first production draw (\c kAttackStreamKey); \c chance
+/// degrades per its contract — NaN and negatives miss, accuracy ≥ 1
+/// always hits — so authors own the [0, 1] range (the fail-closed default
+/// 0.0 misses; D6 ships no validation factory).
+AttackResolutionOutcome resolveAttack(WorldState &world, AgentId attacker,
+                                      AgentId target) {
+  // (a) Re-check (authoritative): both agents resolve, the target carries
+  //     a PhysicalCondition, and the rooms are equal.
+  const AgentState *attackerState = findAgent(world, attacker);
+  const AgentState *targetState = findAgent(world, target);
+  if (attackerState == nullptr || targetState == nullptr ||
+      findPhysicalCondition(world, target) == nullptr ||
+      targetState->room != attackerState->room) {
+    return AttackResolutionOutcome::kTargetUnavailable;
+  }
+  // (b) Config: the threat definition's attack properties (the one-member-
+  //     per-ticket doctrine's second exercise). Unresolvable — a non-threat
+  //     attacker — fails closed.
+  const ThreatDefinition *def =
+      findThreatDefinition(world, ThreatId(attacker.raw()));
+  if (def == nullptr) {
+    return AttackResolutionOutcome::kPreconditionFailed;
+  }
+  const ThreatAttackProperties &attack = def->properties.attack;
+  // (c) Hit check — the seeded draw (SIM-006's stream-independence: this
+  //     stream's draws never affect any other stream).
+  const bool hit =
+      world.random().stream(kAttackStreamKey).chance(attack.accuracy);
+  // (d) Damage (hit only): clamped ≥ 0 at the arithmetic site — an attack
+  //     never heals (the signed channel stays SIM-051's reserved recovery
+  //     channel). The write path clamps to [0, 100] and publishes
+  //     event-only-on-change (a hit on an incapacitated target at health
+  //     0 lands at the floor: silent — no death, the clamp is the
+  //     semantics, SIM-032's boundary).
+  const ConditionValue damage =
+      hit ? (attack.damage > 0 ? attack.damage : 0) : 0;
+  if (hit) {
+    static_cast<void>(applyConditionDelta(
+        world, target, PhysicalDimension::kHealth, -damage));
+  }
+  // (e) Producers (Q2-A) — the character target ONLY (the producers are
+  //     character-side components; a non-character target takes damage
+  //     and skips them — fail-closed degradation, the resolvers answer
+  //     null; unreachable via generation — the rule's findCharacter
+  //     gate). Fires at the resolution, hit or miss: the danger is
+  //     perceived; fear scales with damage (a miss → signal 0 → the
+  //     channel's silent no-op), hostility/trust are fixed placeholders.
+  const CharacterId targetCharacter(target.raw());
+  if (findCharacter(world, targetCharacter) != nullptr) {
+    PsychologyValue signal = 0;
+    if (hit && damage > 0) {
+      // Clamped to the channel's [0, 100] contract at the arithmetic
+      // site (the clamp protects the resolution, not the channel —
+      // out-of-range signals are rejected by accumulateFear anyway).
+      signal = static_cast<PsychologyValue>(
+          damage > kMaxPsychologyValue ? kMaxPsychologyValue : damage);
+    }
+    static_cast<void>(accumulateFear(world, targetCharacter, signal));
+    // Hostility up + trust down (the placeholders). SIM-103 widened the
+    // write path's target guard to accept any live agent (findAgent),
+    // so a threat attacker now lands: hostility rises, trust falls
+    // (clamped — a no-op at the 0 floor on a neutral victim). SIM-039
+    // recorded this widening as its extension point.
+    static_cast<void>(applyRelationshipDelta(
+        world, EntityId(targetCharacter), EntityId(attacker),
+        RelationshipDimension::kHostility, kAttackHostilityDelta));
+    static_cast<void>(applyRelationshipDelta(
+        world, EntityId(targetCharacter), EntityId(attacker),
+        RelationshipDimension::kTrust, -kAttackTrustLoss));
+  }
+  // (f) Retreat record (Q1-A): the pending-withdrawal record — the
+  //     threat owes a withdrawal for its most recent attack (overwritten
+  //     per resolution; consumed when the kRetreat objective commits —
+  //     decision_loop.cpp's ObjectiveStarted subscription). The registry
+  //     write is the ThreatState component's only mutation site outside
+  //     spawn (the drawer's landing); try_get answers "is a threat"
+  //     fail-closed (unreachable for a resolved config — a threat
+  //     definition resolved in (b) — but the guard costs nothing).
+  entt::entity attackerEntity{};
+  if (EntityRegistry::tokenToEntt(EntityId(attacker), attackerEntity)) {
+    if (ThreatState *state =
+            world.entities().enttRegistry().try_get<ThreatState>(
+                attackerEntity)) {
+      state->retreatFrom = target;
+    }
+  }
+  // (g) Publish (D10): the outcome record — after the resolution's
+  //     writes, before the caller's finishComplete (the door precedent:
+  //     the world change precedes ActionCompleted). Misses publish too
+  //     (hit = false, damage 0 — the attack resolved).
+  world.events().publish(AttackResolved{attacker, target, hit, damage});
+  return AttackResolutionOutcome::kResolved;
 }
 
 // ---------------------------------------------------------------------------
@@ -449,9 +610,39 @@ void ActionExecutor::tryCompleteTimed(WorldState &world,
   }
   // The completion instant: a door kind applies its validated transition;
   // a rejection is the executor-precise failure (the broken-door edge —
-  // SIM-024 §3.3). kWait has no transition and completes directly.
-  if (record.kind == ActionKind::kOpenDoor ||
-      record.kind == ActionKind::kCloseDoor) {
+  // SIM-024 §3.3). SIM-044's kAttack applies its resolution block (D2 —
+  // the kind-aware site the ticket adds, the only reader of threat
+  // content); a rejection is the same
+  // executor-precise failure shape, with kTargetUnavailable separating
+  // "the world moved under the swing" from body refusal (D8). kWait has
+  // no transition and completes directly.
+  if (record.kind == ActionKind::kAttack) {
+    const EntityParameter *param =
+        std::get_if<EntityParameter>(&record.parameter);
+    if (param == nullptr) {
+      // Malformed (out of contract): the attack kind's parameter is not
+      // an EntityParameter. Fail closed.
+      finishFailed(world, agent, record,
+                   ActionFailureReason::kPreconditionFailed, bridgeToPlan);
+      return;
+    }
+    // The raw() domain exit: the grounded EntityParameter's entity is an
+    // EntityId; the resolution's writes and the AttackResolved payload are
+    // AgentId-scoped (the executor's domain — the upcast doctrine).
+    switch (resolveAttack(world, agent, AgentId(param->entity.raw()))) {
+    case AttackResolutionOutcome::kTargetUnavailable:
+      finishFailed(world, agent, record,
+                   ActionFailureReason::kTargetUnavailable, bridgeToPlan);
+      return;
+    case AttackResolutionOutcome::kPreconditionFailed:
+      finishFailed(world, agent, record,
+                   ActionFailureReason::kPreconditionFailed, bridgeToPlan);
+      return;
+    case AttackResolutionOutcome::kResolved:
+      break; // The resolution's writes precede ActionCompleted (D2 step 8).
+    }
+  } else if (record.kind == ActionKind::kOpenDoor ||
+             record.kind == ActionKind::kCloseDoor) {
     const DoorParameter *param = std::get_if<DoorParameter>(&record.parameter);
     if (param == nullptr) {
       // Malformed (out of contract): the door kind's parameter is not a
@@ -563,7 +754,8 @@ void ActionExecutor::consumeRecord(WorldState &world, AgentId agent) {
     return;
   }
 
-  // Timed kind (wait, openDoor, closeDoor): the duration consumption.
+  // Timed kind (wait, openDoor, closeDoor, attack): the duration
+  // consumption.
   tryCompleteTimed(world, agent, record, /*bridgeToPlan=*/true);
 }
 

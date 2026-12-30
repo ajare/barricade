@@ -22,8 +22,9 @@ Two free functions, no components, no state of their own:
   `AgentId` list (SIM-043), in ascending token order (the SIM-012 rule,
   explicit sort), running each agent's unit of work.
 - **`installDecisionLoop(WorldState&)`** — the loop's thin bus
-  handlers: the orphan reclamation pair (SIM-026) and, since SIM-029,
-  the three diagnostics subscriptions (below) — once per world, before
+  handlers: the orphan reclamation pair (SIM-026), the three diagnostics
+  subscriptions (SIM-029, below) and, since SIM-044, the retreat-consumption
+  handler (below) — once per world, before
   the first resolve — the `installActionExecutor` precondition verbatim.
 
 ## The unit of work
@@ -177,6 +178,37 @@ either — the store records what the event stream recorded, no more
 (`tests/test_decision_diagnostics.cpp` T7). The full store contract:
 [decision-diagnostics.md](decision-diagnostics.md).
 
+## Retreat consumption (SIM-044)
+
+`installDecisionLoop` subscribes one further handler — SIM-044 D7's
+pending-withdrawal consumption, beside the diagnostics subscriptions:
+
+| Event | Handler clears |
+|---|---|
+| `ObjectiveStarted` (owner a threat, objective `kRetreat`) | `ThreatState.retreatFrom` — the pending-withdrawal record, when it still matches the committed objective's target |
+
+The `ObjectiveStarted` subscription is the one hook every commit path
+shares: generation-direct commit (a free slot), selection commit and
+replacement all route through `startObjective`, which publishes it — the
+completion/abandonment subscriptions above fire too late (the debt is
+consumed at **commit**, per D7: the record is present at generation and
+collection, consumed only at commit). Kind-guarded at every step: the
+owner must resolve as a threat (the registry's `try_get<ThreatState>`),
+the objective must carry the `kRetreat` type, the target payload must
+resolve, and the record clears only when it still matches the committed
+objective's target (a record overwritten by a newer attack in between
+keeps its debt). Lifetime: **set** at the attack resolution
+(`action_executor.cpp`'s resolution block), **cleared** here at the
+retreat objective's start — bounded by the commit, or by the threat's
+death (the record dies with the entity), or by the next attack
+overwriting it; there is **no TTL** (recorded). The record's generation-side
+reader is the `kRetreatTarget` rule's premise
+([objectives.md](objectives.md), *Threat generation*); the mechanism's
+status — SIM-104 retuned the scoring so the retreat commits while the
+victim is attackable and the hit-and-run composes (SIM-044's Finding 2,
+resolved) — lives in [threats.md](threats.md) *(Attacks)* and
+[objectives.md](objectives.md).
+
 ## Placement and the turn
 
 The phase is **seventh in phase 4**, after generation
@@ -248,18 +280,25 @@ state and event streams — pinned by `tests/test_decision_loop.cpp`.
   API, no follow order kind** (deferred — the fail-closed visit in
   [orders.md](orders.md) is the extensibility guard).
 - **No new events, types or constants** — the catalog is complete for
-  every moment the loop creates.
+  every moment the loop creates (SIM-044's retreat-consumption handler
+  consumes the existing `ObjectiveStarted`; it adds no event). Its one
+  registry write is kind-guarded (`try_get<ThreatState>`) and sanctioned
+  by SIM-044 D7 — the same drawer-landing shape the diagnostics guards
+  use.
 - **The loop is policy over shipped surfaces**, never a system above the
   managers: every surface it calls is tested on its own.
 
 ## References
 
-- Ticket: SIM-028 (the integration); SIM-043 (the agent-scope walk)
+- Ticket: SIM-028 (the integration); SIM-043 (the agent-scope walk);
+  SIM-044 (the retreat-consumption hook)
 - Proposal and decisions: `docs/proposals/sim-028-integration.md`,
-  `docs/proposals/sim-043-threat-planning-and-movement.md`
+  `docs/proposals/sim-043-threat-planning-and-movement.md`,
+  `docs/proposals/sim-044-threat-attacks.md`
 - Tests: `tests/test_decision_loop.cpp` (tag `[decision-loop]`),
   `tests/test_threat_planning.cpp` (tag `[threat-planning]` — the threat
-  side of the walk)
+  side of the walk), `tests/test_threat_attacks.cpp` (tag
+  `[threat-attacks]` — the retreat-consumption pins)
 - Related: [orders.md](orders.md) (the intentions the loop executes),
   [objectives.md](objectives.md) (the holdings the loop reconciles),
   [planning.md](planning.md) (the plans the loop replans and completes),

@@ -76,8 +76,10 @@ range and frequency.
 Keys are arbitrary `uint64` values chosen by the caller:
 
 - **Per-system:** an `inline constexpr` key constant declared next to the
-  system that draws (proposed convention). One key per independent source
-  of variation.
+  system that draws (proposed convention — SIM-044 landed its first
+  production instance: the executor's `kAttackStreamKey`, the codebase's
+  first production draw, the attack's seeded hit check). One key per
+  independent source of variation.
 - **Per-agent, within one scripted run:** an entity's `Id::raw()` is
   stable while the script is stable (creation order is deterministic), so
   `characterId.raw()` works as a key.
@@ -113,7 +115,9 @@ Keys are arbitrary `uint64` values chosen by the caller:
   code review rather than by a source-scan test (proposal §4.6).
 - **Drawing emits nothing.** The RNG touches no phase and publishes no
   events; a system that wants to announce a random *outcome* publishes an
-  event (SIM-005) — the two mechanisms stay orthogonal.
+  event (SIM-005) — the two mechanisms stay orthogonal (SIM-044's
+  `AttackResolved` is the worked example: the hit check draws, the
+  resolution announces).
 - **Single-threaded**, like everything else: no synchronisation, and no
   thread-safety claim.
 

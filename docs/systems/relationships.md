@@ -135,12 +135,15 @@ The **only** mutation path — the `applyPsychologyDelta` sibling:
 
 1. **Validate first** (all reads, nothing mutates until every check
    passes): `from` and `to` resolve to live entities; `from != to` (a
-   self-relationship is a programming error); both carry `CharacterState`
-   (the ticket's scope: relationships are *between individual characters*;
-   the `EntityId` parameters mean widening to any agent kind — SIM-039's
-   threats — is a validation change, never a signature change); the holder
-   carries the component. Any failure returns `Status::kFailure` with no
-   state change and no event.
+   self-relationship is a programming error); the holder carries
+   `CharacterState` and the component (only characters own a
+   `RelationshipMap`); the target resolves as **any live agent** through
+   `findAgent` — SIM-103 widened the target guard from characters to
+   agents (SIM-039's recorded extension point: authored relationships
+   involving threats; the `EntityId` parameters mean the widening is a
+   validation change, never a signature change); non-agent entities
+   (rooms, bare entities) still fail closed. Any failure returns
+   `Status::kFailure` with no state change and no event.
 2. **Clamp once**: the current value (neutral when the entry is absent)
    moves through `Relationship::withDelta` — a delta over the cap lands at
    the cap, under the floor at the floor. Clamping is the semantics, never
@@ -169,7 +172,10 @@ something moved, so a clamped no-op publishes nothing (the
 **cause-agnostic**: a scenario author's adjustment, (SIM-044) attack-driven
 hostility and (SIM-049) cooperation-driven trust are indistinguishable on
 the bus — the producer knows, and diagnostics read the stream. `before`/
-`after` are the in-range values straddling the change.
+`after` are the in-range values straddling the change. (SIM-044's
+attack-driven deltas **fire** — SIM-103 widened the write path's target
+guard to accept any live agent, so a threat attacker lands; see *The
+producer posture* below.)
 
 This is the ticket's "relationships can change through simulation events",
 shipped as the mechanism reading: the sole write path announces every real
@@ -240,13 +246,29 @@ idempotent.
 
 ## The producer posture — what this is not
 
-- **No producers ship.** Nothing in the simulation moves a relationship
-  without an author call: no drift toward neutral, no automatic
-  accumulation, no producer canonical system of its own — the canonical
-  order is [turn-resolution.md](turn-resolution.md)'s to track (SIM-042
-  added `generateThreatObjectives`; relationships adds none), and the
-  editor's system panel is untouched. A dynamics rule invented here would
-  have to be un-invented or ratified by SIM-049/050 later.
+- **The first producer fires (SIM-044 wired it; SIM-103 resolved
+  Finding 1).** Q2-A ruled "ship the fear + hostility/trust producers" at
+  the attack resolution, and the code ships all three call sites: the
+  executor's `resolveAttack` calls `accumulateFear` (fear — ships and
+  fires; see [psychology.md](psychology.md)) plus `applyRelationshipDelta`
+  for hostility (+`kAttackHostilityDelta`) and trust (−`kAttackTrustLoss`
+  — isolated placeholder constants, flagged for SIM-063), on a
+  **character** target, hit or miss. The hostility/trust deltas shipped
+  inert under SIM-039's character-only kind guard (Finding 1 — a threat
+  attacker has no `CharacterState`, so the write path rejected them);
+  **SIM-103 resolved this** by widening the target guard to any live agent
+  (`findAgent`), so a threat attacker now lands: the victim gains
+  hostility toward the threat (+5) and loses trust (−5, clamped — a no-op
+  at the 0 floor on a neutral victim). The consequence: an attacked
+  character becomes AFRAID (risk-damped scoring, group propagation)
+  **and** hostile/distrustful toward the threat.
+- **No producers ship beyond that.** Nothing else in the simulation moves
+  a relationship without an author call: no drift toward neutral, no
+  automatic accumulation, no producer canonical system of its own — the
+  canonical order is [turn-resolution.md](turn-resolution.md)'s to track
+  (SIM-042 added `generateThreatObjectives`; relationships adds none), and
+  the editor's system panel is untouched. A dynamics rule invented here
+  would have to be un-invented or ratified by SIM-049/050 later.
 - **No personality or attribute reads.** `kSociability` and `kLeadership`
   are definition-side data with their own billing
   ([personality.md](personality.md), [attributes.md](attributes.md));
@@ -279,10 +301,15 @@ map.
 
 - No relationship *changes* without `applyRelationshipDelta` — no direct
   map writes from outside the module.
-- No relationship between a character and a non-character entity yet —
-  the write path's kind guards are characters only (SIM-039 widens the
-  target if authored relationships involving threats are wanted; the
-  `EntityId` parameters mean no signature change).
+- No relationship with a non-agent entity (rooms, bare entities) — the
+  write path's guards are holder-character + target-any-live-agent.
+  SIM-103 resolved SIM-044's Finding 1 from the producer side: the target
+  guard widened to any live agent (`findAgent` — SIM-039's recorded
+  extension point: authored relationships involving threats; the
+  `EntityId` parameters meant no signature change), so the attack's
+  hostility/trust deltas fire for a threat attacker (*The producer
+  posture* above). Threats still hold no `RelationshipMap` — the holder
+  guard stays `CharacterState`-only.
 - No authored relationships: a blueprint cannot pre-seed a map. Initial
   social state, if a scenario ever wants one, is a spawn-time write
   through the same path.
@@ -296,7 +323,10 @@ map.
 - Proposal:
   [sim-035-relationships-and-trust.md](../proposals/sim-035-relationships-and-trust.md),
   [sim-036-attribute-modifiers.md](../proposals/sim-036-attribute-modifiers.md)
-  (the decision seam's plumbing, D5/ruling 13)
+  (the decision seam's plumbing, D5/ruling 13),
+  [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md)
+  (the producers at the attack resolution, D5/Q2-A — Finding 1, resolved
+  by SIM-103)
 - Ticket: [#35 — SIM-035](https://github.com/ajare/barricade/issues/35)
 - Tests: `tests/test_relationships.cpp` (tag `[relationships]`; the
   scenario cases carry `[relationship-scenario]`)

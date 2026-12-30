@@ -250,6 +250,105 @@ void guardLocation(const WorldState &world, ThreatId threat,
       GenerationRuleId::kGuardLocation});
 }
 
+/// Attack: a fresh belief about a live character believed to be in the
+/// threat's OWN room — \c kAttack on the lowest-token qualifier. Gated
+/// \c canAttack (the capability's reader — SIM-044 D3): unset degrades
+/// silently ("permissions, never obligations").
+///
+/// Mirrors \c pursueTarget's body — the same gates (self-skip, the
+/// \c findCharacter target gate, the fresh \c kRoom belief, the
+/// same-room check, the lowest-token qualifier, zero or one candidate,
+/// own knowledge only) — with two differences: the output is the \c
+/// kAttack definition (priority 0.9 — above pursuit's 0.7: a fresh
+/// attack target beats following) and the target payload is an \c
+/// AttackTarget (the distinct type; \c std::get stays unambiguous).
+/// The same-room check is the attack's range: belief at generation,
+/// truth re-checked at the executor's start (D2).
+void attackTarget(const WorldState &world, ThreatId threat,
+                  std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return; // Fail-closed: no definition, no rules.
+  }
+  if (!def->properties.capabilities.canAttack) {
+    return; // Capability gate: the threat does not attack.
+  }
+  const KnowledgeBase *kb = findKnowledge(world, threat);
+  if (kb == nullptr) {
+    return; // No knowledge: no beliefs, nothing to attack.
+  }
+  const AgentState *self = findAgent(world, threat);
+  if (self == nullptr) {
+    return; // Defensive: a walked threat always carries AgentState.
+  }
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kAttackTarget);
+  for (const auto &[token, entry] : kb->known) {
+    if (token == EntityId(threat)) {
+      continue; // Self: the rule's own semantics exclude it.
+    }
+    // The CharacterId construction is the raw() domain exit the ids.hpp
+    // contract documents: the token came from the threat's own belief
+    // index, and the gate asks "is it a live character" — a threat
+    // attacking another threat is not authored (SIM-042's liveness-gate
+    // posture extends).
+    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+      continue; // Not a live character: not an attack target.
+    }
+    if (factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+      continue; // Freshness gate: act on fresh belief only.
+    }
+    if (entry.lastKnownRoom != self->room) {
+      continue; // Believed elsewhere: not in range (the attack's room).
+    }
+    out.push_back(ObjectiveCandidate{
+        rule.definition, AttackTarget{token},
+        rule.priority * objectiveScale(*def, rule.definition.type),
+        GenerationRuleId::kAttackTarget});
+    return; // Zero or one: the lowest-token qualifying character.
+  }
+}
+
+/// Retreat (SIM-044 D7, Q1-A): the pending-withdrawal record present —
+/// \c kRetreat on the record's target (flee the one it attacked). Gated
+/// \c canRetreat; priority 1.0 (above attack's 0.9). SIM-104 retuned the
+/// scoring so the post-swing selection commits this retreat — the
+/// hit-and-run composes (the threat attacks, then withdraws). The record's
+/// gating (below) is what keeps retreat from winning before any attack.
+/// SIM-063 owns the final tuning pass.
+///
+/// The record is ThreatState's (the reserved drawer — set at each attack
+/// resolution, overwritten per resolution); the rule reads it through
+/// \c findThreat (its own state — the D5 boundary extends: a threat's
+/// own runtime state, never another agent's). The target liveness gate
+/// mirrors the attack rule's \c findCharacter gate. Consumption is
+/// commit-side (the kRetreat objective's commit clears the record —
+/// decision_loop.cpp's ObjectiveStarted subscription), so the premise
+/// stays consistent across generation and collection.
+void retreatTarget(const WorldState &world, ThreatId threat,
+                   std::vector<ObjectiveCandidate> &out) {
+  const ThreatDefinition *def = findThreatDefinition(world, threat);
+  if (def == nullptr) {
+    return; // Fail-closed: no definition, no rules.
+  }
+  if (!def->properties.capabilities.canRetreat) {
+    return; // Capability gate: the threat does not retreat.
+  }
+  const ThreatState *state = findThreat(world, threat);
+  if (state == nullptr || !state->retreatFrom.valid()) {
+    return; // No pending withdrawal: nothing owed.
+  }
+  if (findCharacter(world, CharacterId(state->retreatFrom.raw())) == nullptr) {
+    return; // The record's target is not a live character.
+  }
+  const GenerationRule &rule =
+      generationRuleFor(GenerationRuleId::kRetreatTarget);
+  out.push_back(ObjectiveCandidate{
+      rule.definition, RetreatTarget{state->retreatFrom},
+      rule.priority * objectiveScale(*def, rule.definition.type),
+      GenerationRuleId::kRetreatTarget});
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch: fixed table order (the character dispatcher's shape)
 // ---------------------------------------------------------------------------
@@ -257,18 +356,22 @@ void guardLocation(const WorldState &world, ThreatId threat,
 /// Consult the threat rules over one threat's state and beliefs; append
 /// every produced candidate.
 ///
-/// Fixed order — pursue, investigate, search, guard. Dispatch order is
-/// enum order, and the within-run dedup is first-wins per type: when a
-/// disturbance candidate and a search candidate coexist (both \c
-/// kInvestigate), the disturbance wins the shared slot — consistent with
-/// their priorities (0.6 > 0.5) and with the reading that a heard
-/// disturbance is the more immediate signal (sim-042 proposal D3.1).
+/// Fixed order — pursue, investigate, search, guard, attack, retreat
+/// (SIM-044 appends the last two, keeping the deterministic order: the
+/// enum's order). Dispatch order is enum order, and the within-run dedup
+/// is first-wins per type: when a disturbance candidate and a search
+/// candidate coexist (both \c kInvestigate), the disturbance wins the
+/// shared slot — consistent with their priorities (0.6 > 0.5) and with
+/// the reading that a heard disturbance is the more immediate signal
+/// (sim-042 proposal D3.1).
 void generateThreatCandidates(const WorldState &world, ThreatId threat,
                               std::vector<ObjectiveCandidate> &out) {
   pursueTarget(world, threat, out);
   investigateDisturbance(world, threat, out);
   searchLastKnown(world, threat, out);
   guardLocation(world, threat, out);
+  attackTarget(world, threat, out);
+  retreatTarget(world, threat, out);
 }
 
 } // namespace

@@ -57,6 +57,14 @@ ObjectiveValidity validityOfTarget(const WorldState &world,
           if (findAgent(world, payload.entity) == nullptr) {
             validity = ObjectiveValidity::kEntityDestroyed;
           }
+        } else if constexpr (std::is_same_v<T, AttackTarget> ||
+                             std::is_same_v<T, RetreatTarget>) {
+          // SIM-044: the attacked / withdrawn-from target must resolve
+          // as a live *agent* — the EntityTarget arm's rule mirrored
+          // exactly (the payload types are distinct, the rule is one).
+          if (findAgent(world, payload.entity) == nullptr) {
+            validity = ObjectiveValidity::kEntityDestroyed;
+          }
         } else if constexpr (std::is_same_v<T, StayTarget>) {
           // Always valid: there is nothing to invalidate.
         } else if constexpr (std::is_same_v<T, PointTarget>) {

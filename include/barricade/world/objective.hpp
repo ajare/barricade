@@ -33,9 +33,11 @@
 ///
 /// \par The type↔kind↔payload triangle
 /// Every objective type requires exactly one kind of target, and every
-/// kind has exactly one payload: \c kMoveToLocation needs a room,
-/// \c kFollow an entity, \c kStay nothing, \c kInvestigate a point, \c
-/// kAvoidArea an area. The correspondence is **structural, not
+/// payload carries exactly one kind: \c kMoveToLocation needs a room, \c
+/// kFollow an entity, \c kStay nothing, \c kInvestigate a point, \c
+/// kAvoidArea an area — and SIM-044's \c kAttack / \c kRetreat need an
+/// entity too (the \c kEntity *kind* is shared by three types; each still
+/// has its own distinct payload). The correspondence is **structural, not
 /// conventional** (proposal D3), checked three ways that fail the build:
 /// - \c kObjectiveTargetKinds is indexed by \c ObjectiveType (the
 ///   \c kFactStaleDurations precedent — the enum is a policy key, side
@@ -52,7 +54,10 @@
 ///   kind, a kind without a table entry, a missing or mis-registered \c
 ///   ObjectiveTargetOf specialisation — fails the build *at the add
 ///   site*;
-/// - the kind↔payload relation is checked to be a bijection.
+/// - the kind↔payload relation is checked to cover both directions — no
+///   orphan kind, no orphan payload (a kind may be shared by several
+///   types; SIM-044 relaxed the earlier strict one-payload-per-kind
+///   bijection).
 ///
 /// \par Extensibility
 /// Adding an objective kind is: one \c ObjectiveType enum value (append
@@ -110,16 +115,21 @@ namespace barricade {
 /// a storage key: concrete target data lives in the \c ObjectiveTarget
 /// payloads, so the key→type link is structural, not a convention.
 ///
-/// The five kinds are the plan's M2 list. The two M1 order kinds map 1:1
-/// (\c MoveToRoom → \c kMoveToLocation, \c StayPut → \c kStay — orders.hpp);
-/// \c kFollow re-enters the codebase here, as SIM-015's scoping decision R2
-/// deferred it ("it re-enters as an objective type and an action").
+/// The first five kinds are the plan's M2 list. The two M1 order kinds map
+/// 1:1 (\c MoveToRoom → \c kMoveToLocation, \c StayPut → \c kStay —
+/// orders.hpp); \c kFollow re-enters the codebase here, as SIM-015's
+/// scoping decision R2 deferred it ("it re-enters as an objective type and
+/// an action"). SIM-044 appended \c kAttack and \c kRetreat (the threat's
+/// strike and its withdrawal) — the first additions since the enum's
+/// founding.
 enum class ObjectiveType {
   kMoveToLocation, ///< Reach a room (M1: the \c MoveToRoom order).
   kFollow,         ///< Track and stay with an entity.
   kStay,           ///< Hold position (M1: the \c StayPut order).
   kInvestigate,    ///< Go to a known disturbance and look around.
   kAvoidArea,      ///< Keep out of a known or feared region.
+  kAttack,         ///< Strike a known entity in the same room (SIM-044).
+  kRetreat,        ///< Withdraw from a just-attacked entity (SIM-044).
   kCount,          ///< Sentinel: never a real type; keeps the completeness
                    ///< static_asserts below compile-checked.
 };
@@ -128,7 +138,8 @@ enum class ObjectiveType {
 inline constexpr ObjectiveType kAllObjectiveTypes[] = {
     ObjectiveType::kMoveToLocation, ObjectiveType::kFollow,
     ObjectiveType::kStay, ObjectiveType::kInvestigate,
-    ObjectiveType::kAvoidArea};
+    ObjectiveType::kAvoidArea, ObjectiveType::kAttack,
+    ObjectiveType::kRetreat};
 
 /// \brief The number of objective types (\c kCount as \c std::size_t) —
 /// the bound of the generative checks below.
@@ -169,7 +180,8 @@ static_assert(kObjectiveTypesInOrder(std::make_index_sequence<kObjectiveTypeCoun
 /// there does a \c WorldState exist to validate against.
 enum class ObjectiveTargetKind {
   kRoom,   ///< A room to reach or hold (kMoveToLocation).
-  kEntity, ///< An agent to follow (kFollow).
+  kEntity, ///< An agent — to follow (kFollow), attack (kAttack) or
+           ///< retreat from (kRetreat).
   kNone,   ///< No target (kStay).
   kPoint,  ///< A world-space point (kInvestigate).
   kArea,   ///< A region to keep out of (kAvoidArea).
@@ -179,19 +191,22 @@ enum class ObjectiveTargetKind {
 /// value.
 ///
 /// One entry per type — the \c kFactStaleDurations precedent — with the
-/// same completeness assert, plus the guarantee (checked below) that the
-/// relation type→kind is a bijection onto the payload kinds: no two types
-/// require the same kind, and every kind some type requires is carried by
-/// exactly one payload. (A future \c ObjectiveTargetKind enumerator no type
-/// requires is deliberately *not* a compile error — the enum has no \c
-/// kCount sentinel because no table is indexed by it; such an enumerator
-/// would simply be unused until a kind adopts it.)
+/// same completeness assert, plus the guarantee (checked below) that every
+/// required kind is carried by a payload and every payload kind is required
+/// by a type (no orphan in either direction). SIM-044 relaxed the earlier
+/// *strict* bijection ("no two types share a kind"): \c kAttack and
+/// \c kRetreat are entity-targeted like \c kFollow, so \c kEntity is now
+/// required by three types — the shape is shared, the payloads are distinct
+/// (the \c ObjectiveTarget variant keeps one alternative per type, so every
+/// \c std::get stays unambiguous).
 inline constexpr ObjectiveTargetKind kObjectiveTargetKinds[] = {
     ObjectiveTargetKind::kRoom,   // kMoveToLocation
     ObjectiveTargetKind::kEntity, // kFollow
     ObjectiveTargetKind::kNone,   // kStay
     ObjectiveTargetKind::kPoint,  // kInvestigate
-    ObjectiveTargetKind::kArea};  // kAvoidArea
+    ObjectiveTargetKind::kArea,   // kAvoidArea
+    ObjectiveTargetKind::kEntity, // kAttack  (SIM-044)
+    ObjectiveTargetKind::kEntity}; // kRetreat (SIM-044)
 
 static_assert(
     std::size(kObjectiveTargetKinds) == kObjectiveTypeCount,
@@ -247,16 +262,39 @@ struct AreaTarget {
   float radius; ///< The region's radius (metres).
 };
 
+/// \brief Target payload for \c kAttack: the entity to strike (SIM-044).
+///
+/// Structurally an \c EntityTarget (an agent, \c EntityId — the SIM-017 D4
+/// ruling), kept a **distinct type** so the \c ObjectiveTarget variant holds
+/// one alternative per type and every \c std::get stays unambiguous. The
+/// instance-creation validation (SIM-018) is the agent-liveness rule, as for
+/// \c kFollow.
+struct AttackTarget {
+  EntityId entity; ///< The attacked agent.
+};
+
+/// \brief Target payload for \c kRetreat: the entity to withdraw from
+/// (SIM-044).
+///
+/// As \c AttackTarget — an \c EntityTarget's shape, a distinct type for the
+/// variant's one-alternative-per-type rule. The goal mapping flees the
+/// target's *believed* room (knowledge lens), never its authoritative one.
+struct RetreatTarget {
+  EntityId entity; ///< The entity being retreated from.
+};
+
 /// \brief The closed sum of target payloads (the \c PlayerOrder pattern).
 ///
 /// A type-safe variant: pure value data, fail-closed visits (a consumer
 /// that does not handle an alternative does not compile), one alternative
-/// per \c ObjectiveTargetKind. The alternative **order is deliberately
-/// aligned with \c ObjectiveType declaration order** — asserted below — so
-/// index \c i of the variant is the payload of type \c i.
+/// per \c ObjectiveType (SIM-044: \c kAttack and \c kRetreat share the
+/// \c kEntity *kind* with \c kFollow but carry distinct payloads, so the
+/// alternatives stay distinct types). The alternative **order is
+/// deliberately aligned with \c ObjectiveType declaration order** — asserted
+/// below — so index \c i of the variant is the payload of type \c i.
 using ObjectiveTarget =
     std::variant<RoomTarget, EntityTarget, StayTarget, PointTarget,
-                 AreaTarget>;
+                 AreaTarget, AttackTarget, RetreatTarget>;
 
 // ---------------------------------------------------------------------------
 // The type↔kind↔payload triangle (structural, proposal D3)
@@ -289,6 +327,14 @@ template <>
 struct ObjectiveTargetTraits<AreaTarget> {
   static constexpr ObjectiveTargetKind kKind = ObjectiveTargetKind::kArea;
 };
+template <>
+struct ObjectiveTargetTraits<AttackTarget> {
+  static constexpr ObjectiveTargetKind kKind = ObjectiveTargetKind::kEntity;
+};
+template <>
+struct ObjectiveTargetTraits<RetreatTarget> {
+  static constexpr ObjectiveTargetKind kKind = ObjectiveTargetKind::kEntity;
+};
 
 /// \brief The payload type an objective type's target must carry.
 ///
@@ -317,6 +363,14 @@ template <>
 struct ObjectiveTargetOf<ObjectiveType::kAvoidArea> {
   using Type = AreaTarget;
 };
+template <>
+struct ObjectiveTargetOf<ObjectiveType::kAttack> {
+  using Type = AttackTarget;
+};
+template <>
+struct ObjectiveTargetOf<ObjectiveType::kRetreat> {
+  using Type = RetreatTarget;
+};
 
 /// \brief The kind carried by each \c ObjectiveTarget alternative, in
 /// variant order.
@@ -331,7 +385,9 @@ inline constexpr ObjectiveTargetKind kObjectivePayloadKinds[] = {
     ObjectiveTargetTraits<EntityTarget>::kKind,
     ObjectiveTargetTraits<StayTarget>::kKind,
     ObjectiveTargetTraits<PointTarget>::kKind,
-    ObjectiveTargetTraits<AreaTarget>::kKind};
+    ObjectiveTargetTraits<AreaTarget>::kKind,
+    ObjectiveTargetTraits<AttackTarget>::kKind,
+    ObjectiveTargetTraits<RetreatTarget>::kKind};
 
 static_assert(
     std::variant_size_v<ObjectiveTarget> == kObjectiveTypeCount,
@@ -403,27 +459,46 @@ static_assert(
     "kObjectivePayloadKinds[i] must be the kind of ObjectiveTarget's "
     "i-th alternative");
 
-/// Bijection check: every required kind is carried by exactly one payload
-/// (and vice versa) — no two objective types share a target kind, no kind
-/// is orphaned.
-constexpr bool kObjectiveKindsBijective = [] {
+/// Coverage check (SIM-044 relaxed the earlier strict bijection): every
+/// required kind is carried by at least one payload (no orphan
+/// requirement), and every payload kind is required by at least one type
+/// (no orphan payload). A *kind* may now be required by several types
+/// (\c kEntity: kFollow, kAttack, kRetreat) — the shape is shared, the
+/// payloads stay distinct, and the type→kind→payload triangle (above) still
+/// pins each type's payload to its required kind. What the old check
+/// additionally forbade — two types sharing a kind — is no longer a defect.
+constexpr bool kObjectiveKindsCovered = [] {
   for (ObjectiveTargetKind kind : kObjectiveTargetKinds) {
-    std::size_t carriers = 0;
+    bool carried = false;
     for (ObjectiveTargetKind payloadKind : kObjectivePayloadKinds) {
       if (payloadKind == kind) {
-        ++carriers;
+        carried = true;
+        break;
       }
     }
-    if (carriers != 1) {
-      return false;
+    if (!carried) {
+      return false; // a required kind with no payload
+    }
+  }
+  for (ObjectiveTargetKind payloadKind : kObjectivePayloadKinds) {
+    bool required = false;
+    for (ObjectiveTargetKind kind : kObjectiveTargetKinds) {
+      if (payloadKind == kind) {
+        required = true;
+        break;
+      }
+    }
+    if (!required) {
+      return false; // a payload kind no type requires
     }
   }
   return true;
 }();
 
-static_assert(kObjectiveKindsBijective,
-              "the type→kind→payload relation must be a bijection: every "
-              "required kind carried by exactly one payload");
+static_assert(kObjectiveKindsCovered,
+              "the type→kind→payload relation must cover both directions: "
+              "every required kind carried by a payload, every payload kind "
+              "required by a type");
 
 // ---------------------------------------------------------------------------
 // Source and persistence

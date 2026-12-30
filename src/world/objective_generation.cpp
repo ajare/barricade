@@ -10,6 +10,7 @@
 #include "barricade/world/character.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/objective_manager.hpp"
+#include "barricade/world/threat.hpp" // findThreatDefinition, findThreat
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
@@ -425,6 +426,80 @@ bool rulePremiseHolds(const WorldState &world, AgentId agent,
         if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
           return false; // A fresh character belief: the trigger lapsed.
         }
+      }
+      return true;
+    }
+    case GenerationRuleId::kAttackTarget: {
+      // SIM-044: mirrors kPursueTarget's premise — an AttackTarget
+      // resolving as a live character with a fresh belief record — PLUS
+      // the capability re-check (canAttack is part of the trigger) and
+      // the recorded asymmetry: the SAME-ROOM condition (the attack's
+      // validity is position-dependent — a candidate whose believed room
+      // has drifted from the agent's room is excluded at collection, no
+      // churn; pursue's premise omits it deliberately).
+      const AttackTarget *attack =
+          std::get_if<AttackTarget>(&candidate.target);
+      if (attack == nullptr) {
+        return false;
+      }
+      if (attack->entity == EntityId(agent)) {
+        return false; // Self-target: malformed, the same posture.
+      }
+      if (findCharacter(world, CharacterId(attack->entity.raw())) == nullptr) {
+        return false; // Not a live character: the rule's gate.
+      }
+      // The capability is part of the trigger: no canAttack, no premise.
+      const ThreatDefinition *def =
+          findThreatDefinition(world, ThreatId(agent.raw()));
+      if (def == nullptr || !def->properties.capabilities.canAttack) {
+        return false;
+      }
+      const AgentState *self = findAgent(world, agent);
+      if (self == nullptr) {
+        return false;
+      }
+      const KnowledgeBase *kb = findKnowledge(world, agent);
+      if (kb == nullptr) {
+        return false;
+      }
+      const auto belief = kb->known.find(attack->entity);
+      if (belief == kb->known.end()) {
+        return false; // No record: no handle on the target.
+      }
+      if (factIsStale(belief->second, KnowledgeFact::kRoom, world.now())) {
+        return false; // Stale: the trigger lapsed.
+      }
+      // The same-room condition (D3's asymmetry): the believed room
+      // still equals the agent's own room.
+      return belief->second.lastKnownRoom == self->room;
+    }
+    case GenerationRuleId::kRetreatTarget: {
+      // SIM-044 (Q1-A): canRetreat && the pending-withdrawal record
+      // still present (and matching the candidate's target) && the
+      // record's target is a live character. The record's consumption
+      // is commit-side (the kRetreat objective's commit clears it —
+      // decision_loop.cpp's ObjectiveStarted subscription), so the
+      // premise stays consistent: the record is present at generation
+      // and collection, consumed only at commit.
+      const RetreatTarget *retreat =
+          std::get_if<RetreatTarget>(&candidate.target);
+      if (retreat == nullptr) {
+        return false;
+      }
+      const ThreatDefinition *def =
+          findThreatDefinition(world, ThreatId(agent.raw()));
+      if (def == nullptr || !def->properties.capabilities.canRetreat) {
+        return false;
+      }
+      const ThreatState *state = findThreat(world, ThreatId(agent.raw()));
+      if (state == nullptr || !state->retreatFrom.valid()) {
+        return false; // No pending withdrawal: the trigger lapsed.
+      }
+      if (state->retreatFrom != retreat->entity) {
+        return false; // The record moved (a newer attack overwrote it).
+      }
+      if (findCharacter(world, CharacterId(retreat->entity.raw())) == nullptr) {
+        return false; // The record's target is not a live character.
       }
       return true;
     }

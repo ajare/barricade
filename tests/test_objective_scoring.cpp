@@ -160,6 +160,10 @@ ObjectiveTarget targetFor(ObjectiveType type) {
     return PointTarget{Vec2{1.0f, 2.0f}};
   case ObjectiveType::kAvoidArea:
     return AreaTarget{Vec2{3.0f, 4.0f}, 2.0f};
+  case ObjectiveType::kAttack:
+    return AttackTarget{EntityId{7}};
+  case ObjectiveType::kRetreat:
+    return RetreatTarget{EntityId{7}};
   case ObjectiveType::kCount:
     break;
   }
@@ -395,7 +399,13 @@ TEST_CASE("scoring: the default terms carry the authored values and pass "
   // effort} per the proposal §3.2's table.
   const PerTypeTerms kExpected[kObjectiveTypeCount] = {
       {0.5f, 0.3f, 0.5f}, {0.7f, 0.4f, 0.4f}, {0.3f, 0.1f, 0.1f},
-      {0.6f, 0.6f, 0.7f}, {0.4f, 0.2f, 0.2f}};
+      {0.6f, 0.6f, 0.7f}, {0.4f, 0.2f, 0.2f},
+      // SIM-044 added the attack rows (kAttack, kRetreat); SIM-104
+      // retunes kRetreat so the hit-and-run composes — under attack,
+      // withdrawal is the top-stakes, top-value goal (every factor adds
+      // positively, so a safe-and-cheap row would score below the attack
+      // it must displace). Pinned from the test side; SIM-063 tunes.
+      {0.8f, 0.6f, 0.5f}, {1.0f, 0.9f, 0.7f}};
   for (std::size_t type = 0; type < kObjectiveTypeCount; ++type) {
     const PerTypeTerms &row = kDefaultEvaluationTerms.byType[type];
     REQUIRE(bitsEqual(row.benefit, kExpected[type].benefit));

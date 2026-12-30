@@ -79,10 +79,15 @@ never per call site (SIM-024 §3.3's "the planner's decision"):
 | `kAtDoor` | self | adjacency rule (below) | adjacency vs the simulated room |
 | `kMoving` | self | `findMovement(planner)->status == kMoving` | simulated flag |
 | `kKnowsAgent` | knowledge | `findKnownEntity(planner, agent) != nullptr` | unchanged |
+| `kSameRoomAs` (SIM-044) | knowledge | `findKnownEntity(planner, e)->lastKnownRoom` | believed room equals the simulated room; unknown or roomless belief → false (fail-closed — the information boundary is structural: the planner never reads another agent's authoritative position) |
+| `kAttacked` (SIM-044) | simulated (struck set) | — | the sequence's struck-entity set (the `SimState` member below); `kAttack`'s planner-facing effect |
 
 Three structural notes. **(1)** The only `findAgent` call in the planner is
 `findAgent(context.planner)` — other entities are known *or unknown*, never
-observed authoritatively. "Planning respects known constraints and does not
+observed authoritatively (SIM-044's `kSameRoomAs` obeys: its planner lens
+reads the *believed* room, never the authoritative one; the authoritative
+lens is the executor's, `holdsPredicate` —
+[action-execution.md](action-execution.md)). "Planning respects known constraints and does not
 use omniscient information" is therefore a property of the code path, not
 of discipline. **(2)** Door state is physical, not informational: reading
 live door status is using the building, not omniscience — the same category
@@ -104,7 +109,9 @@ change is not the place.
 SIM-024's rule, applied: *the kind's parameter fills the payload field of
 matching type* — move's `RoomId` fills `kInRoom`'s room and
 `RoomParameter`'s room; the door parameter's `DoorRef` fills every
-`DoorRef` field; follow's `EntityId` fills `KnowsAgentPredicate`'s agent.
+`DoorRef` field; follow's `EntityId` fills `KnowsAgentPredicate`'s agent
+(and SIM-044's attack `EntityId` fills `kSameRoomAs`'s and `kAttacked`'s —
+the type-matching rule, shared grounders).
 A predicate whose payload the parameter cannot fill does not ground — the
 candidate is silently ineligible (not a failure: its absence from a
 successful plan is the finding).
@@ -116,7 +123,7 @@ contract):
 |---|---|---|
 | `kMove` | every graph vertex but the simulated current room | `RoomId` ascending |
 | `kOpenDoor` / `kCloseDoor` | doors the agent is *at* — all of them; the kind's preconditions do the filtering | `doorsRuntime()` authoring order |
-| `kFollow` | the goal's `EntityTarget.entity` — one candidate; `kKnowsAgent` gates it | — |
+| `kFollow` / `kAttack` | the goal-bound entity — one candidate (SIM-044: the goal-driven binding's provisional semantics are shared by follow and attack; the entity slot is the search's one `kEntity` binding); `kKnowsAgent` gates it | — |
 | `kWait` / `kStop` | `NoParameter` — one candidate; `kStop`'s `{kMoving}` precondition filters | — |
 
 Every vertex is a move candidate, not just adjacent ones: the route query
@@ -138,6 +145,8 @@ compile.
 | `kFollow` | `{kInRoom{lastKnownRoom(entity)}}` | provisional: knowledge-gated — an unobserved target is `kNoPlan`/`kGoalUnsatisfiable`, the entity named; full tracking semantics are SIM-027/028's |
 | `kStay` | `{kInRoom{planner's room}}` | already true at entry → `kSuccess` with an **empty plan**, cost 0 |
 | `kAvoidArea` | — | `kNoPlan`/`kGoalUnsupported`: no predicate expresses "outside the area"; the deferral is *named in the result*, not silent, and a real predicate is the extension when a consumer lands |
+| `kAttack` (SIM-044) | `{kAttacked{entity}}` | knowledge-gated like `kFollow`: the target must be known with a valid believed room — unknown is a plan-level truth (`kNoPlan`/`kGoalUnsatisfiable`, the entity named), not malformed input. The goal is `kAttack`'s own effect: the search grounds `kAttack(entity)` (its preconditions read the knowledge lens: the belief holds, the believed room equals the simulated room) and the `+kAttacked` effect satisfies it. The assumption records the belief the mapping consulted, exactly as `kFollow` does (the stale-assumption replan guards the attack's position premise) |
+| `kRetreat` (SIM-044) | `{kInRoom{destination}}` | the destination policy (D7): the **lowest-`RoomId` navigation-adjacent room** of the agent's current room that is **not the target's believed room** (deterministic — the `RoomId` ordering; belief-vs-truth holds: the threat flees from where it *believes* the target is; a null/invalid belief forbids no room). No destination (the leaf-room edge — the agent's only neighbour is the target's room) → `kNoPlan`/`kGoalUnsatisfiable` (fail-closed, honest; the `kTransient` abandonment resolves the hold). Execution is `kMove` — shipped, no new action kind |
 
 Type/target disagreement (a hand-built context — `ObjectiveInstance`
 creation already validates the pairing) is `kInvalidContext`, fail-closed.
@@ -147,14 +156,18 @@ creation already validates the pairing) is `kInvalidContext`, fail-closed.
 The search's state is a small, totally-ordered value — the canonical
 encoding the visited set keys on: the agent's room (`kInRoom` is
 **functional**: one room, replacement is the only removal), the moving
-flag, and door passability **overrides only** (a `std::map` keyed by
+flag, door passability **overrides only** (a `std::map` keyed by
 `DoorRef`; a door absent from the map evaluates against live state, so the
-state stays small regardless of blueprint size).
+state stays small regardless of blueprint size), and — SIM-044 — the
+**struck-entity set** (`kAttack`'s `+kAttacked` effect's resolution
+point; the doors map's pattern: ordered (`std::set<EntityId>`),
+deterministic, and compared after the doors in the state's total order).
 
 Applying a grounded action's declared effects: `+kInRoom{R}` replaces the
 room; `±kMoving` sets/clears the flag; the door pair collapses to one
 boolean per door (open's `{+kDoorPassable, −kDoorBlocked}` agree, close's
-mirror agrees — SIM-024's exclusivity ruling made concrete); `kWait` changes
+mirror agrees — SIM-024's exclusivity ruling made concrete); `+kAttacked`
+inserts the entity into the struck set (SIM-044); `kWait` changes
 nothing (its planner-visible content is its duration estimate — uniform-cost
 correctly never *needs* a wait step).
 

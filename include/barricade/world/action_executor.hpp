@@ -59,7 +59,8 @@
 /// — the world changed under the plan and the sequence broke; there are no
 /// silent retries.
 ///
-/// \par The per-kind contract (D7, wired from SIM-024 §3.7)
+/// \par The per-kind contract (D7, wired from SIM-024 §3.7; SIM-044
+/// appends the \c kAttack row)
 /// \code
 /// kind        satisfaction (skip if)     start op            completion
 /// kMove       already in destination     findPath+startMove  arrival stamp
@@ -68,11 +69,21 @@
 /// kWait       never                      record, wait        elapsed ≥ dur
 /// kFollow     in target's known room     findPath+startMove  arrival stamp
 /// kStop       not moving                 cancelMovement      immediate (duration 0)
+/// kAttack     never (achieved by         record, wait        elapsed ≥ dur →
+///              resolution, not a held     (SIM-044 D2)        resolve (D2)
+///              state predicate)
 /// \endcode
 /// Effects are applied **through the mapped operations, never through a
 /// predicate store** (there is no predicate store — predicates are
 /// vocabulary, not truth): \c startMovement, the door transitions,
-/// \c cancelMovement, and the movement system's own room flip.
+/// \c cancelMovement, and the movement system's own room flip. SIM-044's
+/// \c kAttack resolution is the only kind-aware site **the ticket adds** —
+/// and the only one reading kind-specific **threat content** (the config
+/// read \c findThreatDefinition, the record write
+/// \c ThreatState.retreatFrom). The executor's pre-existing kind-aware
+/// sites (satisfaction, door completion, delegated routing) are untouched
+/// and read no threat content (SIM-043's purity, preserved outside the
+/// resolution).
 ///
 /// \par Movement-outcome detection (D8)
 /// Delegated kinds (move, follow) hand their duration to the movement
@@ -87,10 +98,14 @@
 ///
 /// \par Determinism
 /// Ascending token order; fixed check orders (first failure wins); ordered
-/// \c std::map storage keyed by \c AgentId; no RNG; no clock reads
+/// \c std::map storage keyed by \c AgentId; no clock reads
 /// beyond the world's simulation time; handler stamps are order-independent;
-/// the one-turn lag is uniform. The same setup plus the same operation
-/// journal yields identical state and an identical event stream.
+/// the one-turn lag is uniform. SIM-044's \c kAttack resolution adds the
+/// codebase's first production RNG draw — the seeded hit check from the
+/// executor's own stream (\c kAttackStreamKey, the SIM-006
+/// stream-independence property: the attack's draws never affect any other
+/// stream). The same setup plus the same operation journal (and the same
+/// master seed) yields identical state and an identical event stream.
 ///
 /// \par Scope boundaries
 /// No objective-status transitions (the executor writes only the sanctioned

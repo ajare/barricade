@@ -165,7 +165,8 @@ _Avoid_: command, directive
 
 **Objective**:
 An agent's intended state of affairs — reaching a room, holding
-position, following, investigating, avoiding. An objective is the
+position, following, investigating, avoiding, striking (attack) or
+withdrawing (retreat — SIM-044's two threat types). An objective is the
 agent's durable *why*: it is independent of any plan or action pursuing
 it, survives their interruption, and ends only when completed,
 abandoned, or invalidated. Objectives originate from player orders or
@@ -254,11 +255,11 @@ _Avoid_: decision log (the event stream's role), trace store
 
 **Action**:
 A concrete operation an agent performs in the built environment: move,
-open door, close door, wait, follow, stop. The triad's third member —
-the objective is the durable *why*, the plan proposes the sequence, the
-action is the operation executed. An action is defined once, as
-immutable data, and its execution is runtime behaviour; a definition
-never executes anything.
+open door, close door, wait, follow, stop — and, since SIM-044, attack.
+The triad's third member — the objective is the durable *why*, the plan
+proposes the sequence, the action is the operation executed. An action
+is defined once, as immutable data, and its execution is runtime
+behaviour; a definition never executes anything.
 _Avoid_: task, maneuver, execution
 
 **Action definition**:
@@ -273,7 +274,8 @@ _Avoid_: action type
 The world's store of action definitions. Issues ActionIds and is the
 planner's discovery surface: what actions exist, what each needs as a
 parameter, what each establishes and removes. Ships with the
-engine-builtin six; extensible by registration.
+engine-builtin seven (SIM-044 appended the attack); extensible by
+registration.
 _Avoid_: library
 
 **Action execution**:
@@ -285,6 +287,26 @@ plan management (SIM-026 guards the sequence) and from the movement
 system (which runs routes): execution is the layer that turns plan steps
 into world operations, one action at a time per character.
 _Avoid_: plan management (guards the sequence), movement (runs routes)
+
+**Attack**:
+A strike on a known entity in the same room (SIM-044) — the simulation's
+first means of harm: a threat attacks a character through an explicit,
+testable `kAttack` action. An attack is a timed, interruptible action
+resolved at completion in a fixed order — authoritative re-check (the
+target live, in-room, condition-resolvable), the threat definition's
+attack config (damage, accuracy), a seeded hit check (the codebase's
+first production RNG draw), damage through the condition module's single
+write path (clamped; an attack never heals; no death — health 0 means
+incapacitated), the psychology/relationship producers, the threat's
+pending-withdrawal record, and the `AttackResolved` event (misses
+publish too; failures ride `ActionFailed`'s closed reason). The
+attacker tires (the effect table's fatigue); a hurt or tired body is
+gate-refused from attacking. The vocabulary is kind-neutral, but only
+threats generate attack objectives by shipped rules; character combat
+is SIM-053's. An attacked character becomes afraid **and** hostile or
+distrustful toward the threat (the hostility/trust deltas fire — SIM-103
+widened the relationship write path's target guard to any live agent).
+_Avoid_: damage (the condition movement), combat (the SIM-053 superset)
 
 **Action instance**:
 One action being run by one character — the executor's in-flight record

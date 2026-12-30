@@ -410,10 +410,11 @@ const Relationship *findRelationship(const WorldState &world, EntityId from,
 /// semantics, never rejection.
 ///
 /// **Validation battery**: \c from must resolve to a live character with
-/// the component (the holder's kind guard); \c to must resolve to a live
-/// character (the target's kind guard — the ticket's scope is "between
-/// individual characters"; SIM-039 widens this if authored relationships
-/// involving threats are wanted, and the \c EntityId parameters mean no
+/// the component (the holder's kind guard — only characters own a
+/// \c RelationshipMap); \c to must resolve to a live **agent** (the
+/// target's kind guard — SIM-103 widened it from characters to agents via
+/// \c findAgent, SIM-039's recorded extension point for authored
+/// relationships involving threats; the \c EntityId parameters mean no
 /// signature change); \c from != \c to (a self-relationship is a
 /// programming error, rejected like any invalid input). Any failure
 /// returns \c Status::kFailure with no state change and no event.

@@ -208,18 +208,19 @@ TEST_CASE("WorldState: identical operation sequences yield identical state",
 // Action registry (SIM-024)
 // ---------------------------------------------------------------------------
 
-TEST_CASE("WorldState: the action registry carries the builtin six",
+TEST_CASE("WorldState: the action registry carries the builtin seven",
           "[world]") {
   WorldState world;
 
-  // The constructor installs the engine-builtin vocabulary: exactly six,
-  // ids 1..6 in declaration order (fixed install order -> fixed ids — the
-  // determinism pin at world scale).
-  REQUIRE(world.actions().definitionCount() == 6u);
+  // The constructor installs the engine-builtin vocabulary: exactly seven
+  // (SIM-044 appends kAttack), ids 1..7 in declaration order (fixed
+  // install order -> fixed ids — the determinism pin at world scale).
+  REQUIRE(world.actions().definitionCount() == 7u);
   const ActionKind expected[] = {ActionKind::kMove,   ActionKind::kOpenDoor,
                                  ActionKind::kCloseDoor, ActionKind::kWait,
-                                 ActionKind::kFollow, ActionKind::kStop};
-  for (std::size_t i = 0; i < 6; ++i) {
+                                 ActionKind::kFollow, ActionKind::kStop,
+                                 ActionKind::kAttack};
+  for (std::size_t i = 0; i < 7; ++i) {
     const ActionId id(i + 1);
     REQUIRE(world.actions().has(id));
     const ActionDefinition *def = world.actions().get(id);
@@ -234,7 +235,7 @@ TEST_CASE("WorldState: the action registry carries the builtin six",
   // and its instances are distinct (ownership: the registry is world-held
   // state, like every other category).
   WorldState other;
-  REQUIRE(other.actions().definitionCount() == 6u);
+  REQUIRE(other.actions().definitionCount() == 7u);
   REQUIRE(&world.actions() != &other.actions());
   REQUIRE(world.actions().get(ActionId{1})->kind ==
           other.actions().get(ActionId{1})->kind);
@@ -245,13 +246,13 @@ TEST_CASE("WorldState: the action registry carries the builtin six",
   custom.kind = ActionKind::kWait;
   ActionId customId;
   REQUIRE(world.actions().add(custom, customId) == Status::kOk);
-  REQUIRE(customId.raw() == 7);
-  REQUIRE(world.actions().definitionCount() == 7u);
+  REQUIRE(customId.raw() == 8);
+  REQUIRE(world.actions().definitionCount() == 8u);
   REQUIRE_FALSE(other.actions().has(customId));
 
   // Const access gives read-only discovery (the ownership contract's
   // access pattern).
   const WorldState &constWorld = world;
-  REQUIRE(constWorld.actions().definitionCount() == 7u);
-  REQUIRE(constWorld.actions().get(ActionId{7}) != nullptr);
+  REQUIRE(constWorld.actions().definitionCount() == 8u);
+  REQUIRE(constWorld.actions().get(ActionId{8}) != nullptr);
 }

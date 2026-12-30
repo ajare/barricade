@@ -67,24 +67,27 @@ ActionDefinition makeDefinition(ActionKind kind) {
 
 TEST_CASE("Actions: the kind table covers every kind in declaration "
           "order", "[action]") {
-  // kAllActionKinds: the ticket's six operations, in enum declaration order.
-  REQUIRE(std::size(kAllActionKinds) == 6);
+  // kAllActionKinds: the operations, in enum declaration order (SIM-044
+  // appends kAttack — the first expansion since SIM-024).
+  REQUIRE(std::size(kAllActionKinds) == 7);
   REQUIRE(kAllActionKinds[0] == ActionKind::kMove);
   REQUIRE(kAllActionKinds[1] == ActionKind::kOpenDoor);
   REQUIRE(kAllActionKinds[2] == ActionKind::kCloseDoor);
   REQUIRE(kAllActionKinds[3] == ActionKind::kWait);
   REQUIRE(kAllActionKinds[4] == ActionKind::kFollow);
   REQUIRE(kAllActionKinds[5] == ActionKind::kStop);
+  REQUIRE(kAllActionKinds[6] == ActionKind::kAttack);
 
   // kActionParameterKinds: the required ground parameter per kind (D2) —
-  // move→room, open/close door→door, follow→entity, wait/stop→none.
-  REQUIRE(std::size(kActionParameterKinds) == 6);
+  // move→room, open/close door→door, follow/attack→entity, wait/stop→none.
+  REQUIRE(std::size(kActionParameterKinds) == 7);
   REQUIRE(kActionParameterKinds[0] == ActionParameterKind::kRoom);
   REQUIRE(kActionParameterKinds[1] == ActionParameterKind::kDoor);
   REQUIRE(kActionParameterKinds[2] == ActionParameterKind::kDoor);
   REQUIRE(kActionParameterKinds[3] == ActionParameterKind::kNone);
   REQUIRE(kActionParameterKinds[4] == ActionParameterKind::kEntity);
   REQUIRE(kActionParameterKinds[5] == ActionParameterKind::kNone);
+  REQUIRE(kActionParameterKinds[6] == ActionParameterKind::kEntity);
 
   // kAllActionParameterKinds: the four parameter kinds in declaration order
   // (the enum has no sentinel — this array IS the enumeration; the header
@@ -189,15 +192,22 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
   REQUIRE(PredicateTraits<MovingPredicate>::kKind == PredicateKind::kMoving);
   REQUIRE(PredicateTraits<KnowsAgentPredicate>::kKind ==
           PredicateKind::kKnowsAgent);
+  REQUIRE(PredicateTraits<SameRoomAsPredicate>::kKind ==
+          PredicateKind::kSameRoomAs);
+  REQUIRE(PredicateTraits<AttackedPredicate>::kKind ==
+          PredicateKind::kAttacked);
 
-  // Every predicate kind appears in the enumeration, in declaration order.
-  REQUIRE(std::size(kAllPredicateKinds) == 6);
+  // Every predicate kind appears in the enumeration, in declaration order
+  // (SIM-044 appends the position predicate and the attack's effect).
+  REQUIRE(std::size(kAllPredicateKinds) == 8);
   REQUIRE(kAllPredicateKinds[0] == PredicateKind::kInRoom);
   REQUIRE(kAllPredicateKinds[1] == PredicateKind::kDoorPassable);
   REQUIRE(kAllPredicateKinds[2] == PredicateKind::kDoorBlocked);
   REQUIRE(kAllPredicateKinds[3] == PredicateKind::kAtDoor);
   REQUIRE(kAllPredicateKinds[4] == PredicateKind::kMoving);
   REQUIRE(kAllPredicateKinds[5] == PredicateKind::kKnowsAgent);
+  REQUIRE(kAllPredicateKinds[6] == PredicateKind::kSameRoomAs);
+  REQUIRE(kAllPredicateKinds[7] == PredicateKind::kAttacked);
 
   // The variant constructs, holds and visits each alternative — the visit
   // agrees with the kind the payload was built for.
@@ -208,6 +218,8 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
   const Predicate atDoor{AtDoorPredicate{someDoor}};
   const Predicate moving{MovingPredicate{}};
   const Predicate knows{KnowsAgentPredicate{EntityId{9}}};
+  const Predicate sameRoomAs{SameRoomAsPredicate{EntityId{11}}};
+  const Predicate attacked{AttackedPredicate{EntityId{12}}};
 
   REQUIRE(predicateKindOf(inRoom) == PredicateKind::kInRoom);
   REQUIRE(predicateKindOf(passable) == PredicateKind::kDoorPassable);
@@ -215,11 +227,15 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
   REQUIRE(predicateKindOf(atDoor) == PredicateKind::kAtDoor);
   REQUIRE(predicateKindOf(moving) == PredicateKind::kMoving);
   REQUIRE(predicateKindOf(knows) == PredicateKind::kKnowsAgent);
+  REQUIRE(predicateKindOf(sameRoomAs) == PredicateKind::kSameRoomAs);
+  REQUIRE(predicateKindOf(attacked) == PredicateKind::kAttacked);
 
   // Payload values survive the round trip.
   REQUIRE(std::get<InRoomPredicate>(inRoom).room == RoomId{7});
   REQUIRE(std::get<AtDoorPredicate>(atDoor).door.t == 0.5f);
   REQUIRE(std::get<KnowsAgentPredicate>(knows).agent == EntityId{9});
+  REQUIRE(std::get<SameRoomAsPredicate>(sameRoomAs).agent == EntityId{11});
+  REQUIRE(std::get<AttackedPredicate>(attacked).target == EntityId{12});
 }
 
 // ---------------------------------------------------------------------------
@@ -228,8 +244,8 @@ TEST_CASE("Actions: the predicate vocabulary corresponds kind to payload "
 
 TEST_CASE("Actions: declarations are complete and pinned per kind",
           "[action]") {
-  REQUIRE(std::size(kActionPreconditions) == 6);
-  REQUIRE(std::size(kActionEffects) == 6);
+  REQUIRE(std::size(kActionPreconditions) == 7);
+  REQUIRE(std::size(kActionEffects) == 7);
 
   // kMove: no preconditions (goal-driven); effects establish movement and
   // occupancy — the old room needs no removal (the functional ruling).
@@ -282,10 +298,21 @@ TEST_CASE("Actions: declarations are complete and pinned per kind",
   REQUIRE(kActionEffects[5][0].kind == PredicateKind::kMoving);
   REQUIRE(kActionEffects[5][0].polarity == EffectPolarity::kRemove);
 
+  // kAttack (SIM-044): the target must be known AND in the same room —
+  // the pair is explicit redundancy by design (the planner's knowledge
+  // lens subsumes kKnowsAgent in kSameRoomAs; the executor's authoritative
+  // lens splits them). The effect is the attack's planner-facing goal.
+  REQUIRE(kActionPreconditions[6].size() == 2);
+  REQUIRE(kActionPreconditions[6][0] == PredicateKind::kKnowsAgent);
+  REQUIRE(kActionPreconditions[6][1] == PredicateKind::kSameRoomAs);
+  REQUIRE(kActionEffects[6].size() == 1);
+  REQUIRE(kActionEffects[6][0].kind == PredicateKind::kAttacked);
+  REQUIRE(kActionEffects[6][0].polarity == EffectPolarity::kAdd);
+
   // The policies and estimates tables are complete and pinned per kind
   // (placeholder values, D5/D6 — the pin makes a silent value change a
   // test failure, which is the point of pinning placeholders).
-  REQUIRE(std::size(kActionInterruptionPolicies) == 6);
+  REQUIRE(std::size(kActionInterruptionPolicies) == 7);
   REQUIRE(kActionInterruptionPolicies[0] ==
           ActionInterruptionPolicy::kInterruptible); // kMove
   REQUIRE(kActionInterruptionPolicies[1] ==
@@ -298,22 +325,26 @@ TEST_CASE("Actions: declarations are complete and pinned per kind",
           ActionInterruptionPolicy::kInterruptible); // kFollow
   REQUIRE(kActionInterruptionPolicies[5] ==
           ActionInterruptionPolicy::kInterruptible); // kStop
+  REQUIRE(kActionInterruptionPolicies[6] ==
+          ActionInterruptionPolicy::kInterruptible); // kAttack (SIM-044)
 
-  REQUIRE(std::size(kActionDurationEstimates) == 6);
+  REQUIRE(std::size(kActionDurationEstimates) == 7);
   REQUIRE(kActionDurationEstimates[0] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[1] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[2] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[3] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[4] == SimDuration{1});
   REQUIRE(kActionDurationEstimates[5] == SimDuration{0}); // kStop: instantaneous
+  REQUIRE(kActionDurationEstimates[6] == SimDuration{1}); // kAttack (SIM-044)
 
-  REQUIRE(std::size(kActionCostEstimates) == 6);
+  REQUIRE(std::size(kActionCostEstimates) == 7);
   REQUIRE(kActionCostEstimates[0] == 1.0f);
   REQUIRE(kActionCostEstimates[1] == 1.0f);
   REQUIRE(kActionCostEstimates[2] == 1.0f);
   REQUIRE(kActionCostEstimates[3] == 1.0f);
   REQUIRE(kActionCostEstimates[4] == 1.0f);
   REQUIRE(kActionCostEstimates[5] == 0.0f); // kStop: instantaneous
+  REQUIRE(kActionCostEstimates[6] == 1.0f); // kAttack (SIM-044)
 }
 
 // ---------------------------------------------------------------------------
@@ -425,18 +456,20 @@ TEST_CASE("Actions: the registry registers and queries", "[action]") {
 // The builtin install
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Actions: installBuiltinActions registers the builtin six",
+TEST_CASE("Actions: installBuiltinActions registers the builtin seven",
           "[action]") {
   ActionRegistry registry;
   installBuiltinActions(registry);
 
-  // Exactly six, ids 1..6, in declaration order (fixed install order ->
-  // fixed ids: the determinism pin at registry scale).
-  REQUIRE(registry.definitionCount() == 6);
+  // Exactly seven (SIM-044 appends kAttack), ids 1..7, in declaration
+  // order (fixed install order -> fixed ids: the determinism pin at
+  // registry scale).
+  REQUIRE(registry.definitionCount() == 7);
   ActionKind expected[] = {ActionKind::kMove,   ActionKind::kOpenDoor,
                            ActionKind::kCloseDoor, ActionKind::kWait,
-                           ActionKind::kFollow, ActionKind::kStop};
-  for (std::size_t i = 0; i < 6; ++i) {
+                           ActionKind::kFollow, ActionKind::kStop,
+                           ActionKind::kAttack};
+  for (std::size_t i = 0; i < 7; ++i) {
     const ActionId id(i + 1);
     REQUIRE(registry.has(id));
     const ActionDefinition *def = registry.get(id);
@@ -454,21 +487,21 @@ TEST_CASE("Actions: installBuiltinActions registers the builtin six",
             kActionParameterKinds[static_cast<std::size_t>(def->kind)]);
   }
 
-  // Registration extends, never renumbers: the next add issues id 7 (the
+  // Registration extends, never renumbers: the next add issues id 8 (the
   // M6 scenario-action extension path, D9).
   ActionDefinition custom;
   custom.kind = ActionKind::kWait; // any kind; the registry stores data
   ActionId customId;
   REQUIRE(registry.add(custom, customId) == Status::kOk);
-  REQUIRE(customId.raw() == 7);
-  REQUIRE(registry.definitionCount() == 7);
+  REQUIRE(customId.raw() == 8);
+  REQUIRE(registry.definitionCount() == 8);
 
   // The install-once posture is documented, not policed: a second install
   // duplicates every kind under new ids (pinned so the posture's
   // consequence is on file).
   installBuiltinActions(registry);
-  REQUIRE(registry.definitionCount() == 13);
-  REQUIRE(registry.get(ActionId{8})->kind == ActionKind::kMove);
+  REQUIRE(registry.definitionCount() == 15);
+  REQUIRE(registry.get(ActionId{9})->kind == ActionKind::kMove);
 }
 
 // ---------------------------------------------------------------------------

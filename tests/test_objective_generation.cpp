@@ -64,10 +64,10 @@ static_assert(std::is_aggregate_v<ObjectiveCandidate>,
               "ObjectiveCandidate must be an aggregate (§6 case 12)");
 static_assert(std::is_trivially_copyable_v<ObjectiveCandidate>,
               "ObjectiveCandidate must be trivially copyable (§6 case 12)");
-static_assert(kGenerationRuleCount == 5u,
+static_assert(kGenerationRuleCount == 7u,
               "one character rule (SIM-020) + the four threat rules "
-              "(SIM-042) — a rule is a deliberate scope change and updates "
-              "this pin");
+              "(SIM-042) + the attack and retreat rules (SIM-044) — a rule "
+              "is a deliberate scope change and updates this pin");
 static_assert(std::size(kGenerationRules) == kGenerationRuleCount,
               "the rule table covers every rule id (§6 case 12)");
 

@@ -38,30 +38,51 @@ ObjectiveTargetKind kindOf(const ObjectiveTarget &target) {
 
 TEST_CASE("Objectives: the kind table covers every type in declaration "
           "order", "[objective]") {
-  // kAllObjectiveTypes: the five plan kinds, in enum declaration order.
-  REQUIRE(std::size(kAllObjectiveTypes) == 5);
+  // kAllObjectiveTypes: the plan kinds, in enum declaration order (SIM-044
+  // appends kAttack and kRetreat — the first expansion since the enum's
+  // founding).
+  REQUIRE(std::size(kAllObjectiveTypes) == 7);
   REQUIRE(kAllObjectiveTypes[0] == ObjectiveType::kMoveToLocation);
   REQUIRE(kAllObjectiveTypes[1] == ObjectiveType::kFollow);
   REQUIRE(kAllObjectiveTypes[2] == ObjectiveType::kStay);
   REQUIRE(kAllObjectiveTypes[3] == ObjectiveType::kInvestigate);
   REQUIRE(kAllObjectiveTypes[4] == ObjectiveType::kAvoidArea);
+  REQUIRE(kAllObjectiveTypes[5] == ObjectiveType::kAttack);
+  REQUIRE(kAllObjectiveTypes[6] == ObjectiveType::kRetreat);
 
   // kObjectiveTargetKinds: the required target kind per type — the M2
   // list from the plan (move-to-location, follow, stay, investigate,
-  // avoid-area) with the proposal's target shapes (D4–D6).
-  REQUIRE(std::size(kObjectiveTargetKinds) == 5);
+  // avoid-area) with the proposal's target shapes (D4–D6), plus SIM-044's
+  // two entity-targeted types (kAttack, kRetreat).
+  REQUIRE(std::size(kObjectiveTargetKinds) == 7);
   REQUIRE(kObjectiveTargetKinds[0] == ObjectiveTargetKind::kRoom);
   REQUIRE(kObjectiveTargetKinds[1] == ObjectiveTargetKind::kEntity);
   REQUIRE(kObjectiveTargetKinds[2] == ObjectiveTargetKind::kNone);
   REQUIRE(kObjectiveTargetKinds[3] == ObjectiveTargetKind::kPoint);
   REQUIRE(kObjectiveTargetKinds[4] == ObjectiveTargetKind::kArea);
+  REQUIRE(kObjectiveTargetKinds[5] == ObjectiveTargetKind::kEntity);
+  REQUIRE(kObjectiveTargetKinds[6] == ObjectiveTargetKind::kEntity);
 
-  // Every required kind is distinct (the bijection's type side; the
-  // compile-time half lives in the header's kObjectiveKindsBijective).
-  for (std::size_t i = 0; i < std::size(kObjectiveTargetKinds); ++i) {
-    for (std::size_t j = i + 1; j < std::size(kObjectiveTargetKinds); ++j) {
-      REQUIRE(kObjectiveTargetKinds[i] != kObjectiveTargetKinds[j]);
+  // Coverage, not distinctness (SIM-044's documented deviation): the
+  // strict bijection ("no two types share a kind") was relaxed to a
+  // coverage check — kAttack and kRetreat are entity-targeted like
+  // kFollow, so kEntity is required by several types. Every kind still
+  // appears (the compile-time half lives in the header's
+  // kObjectiveKindsCovered). The enum has no sentinel (ids.hpp's
+  // posture), so the kind enumeration is spelled here.
+  const ObjectiveTargetKind allKinds[] = {
+      ObjectiveTargetKind::kRoom, ObjectiveTargetKind::kEntity,
+      ObjectiveTargetKind::kNone, ObjectiveTargetKind::kPoint,
+      ObjectiveTargetKind::kArea};
+  for (ObjectiveTargetKind kind : allKinds) {
+    bool covered = false;
+    for (std::size_t i = 0; i < std::size(kObjectiveTargetKinds); ++i) {
+      if (kObjectiveTargetKinds[i] == kind) {
+        covered = true;
+        break;
+      }
     }
+    REQUIRE(covered);
   }
 }
 
@@ -78,6 +99,10 @@ TEST_CASE("Objectives: type, required kind and payload agree for every "
           ObjectiveTargetKind::kPoint);
   REQUIRE(ObjectiveTargetTraits<AreaTarget>::kKind ==
           ObjectiveTargetKind::kArea);
+  REQUIRE(ObjectiveTargetTraits<AttackTarget>::kKind ==
+          ObjectiveTargetKind::kEntity);
+  REQUIRE(ObjectiveTargetTraits<RetreatTarget>::kKind ==
+          ObjectiveTargetKind::kEntity);
 
   // Type→payload mapping (D3's type side), via the same fail-closed
   // traits chain the header's static_asserts use.
@@ -96,20 +121,32 @@ TEST_CASE("Objectives: type, required kind and payload agree for every "
   REQUIRE(ObjectiveTargetTraits<
               ObjectiveTargetOf<ObjectiveType::kAvoidArea>::Type>::kKind ==
           kObjectiveTargetKinds[static_cast<std::size_t>(ObjectiveType::kAvoidArea)]);
+  REQUIRE(ObjectiveTargetTraits<
+              ObjectiveTargetOf<ObjectiveType::kAttack>::Type>::kKind ==
+          kObjectiveTargetKinds[static_cast<std::size_t>(
+              ObjectiveType::kAttack)]);
+  REQUIRE(ObjectiveTargetTraits<
+              ObjectiveTargetOf<ObjectiveType::kRetreat>::Type>::kKind ==
+          kObjectiveTargetKinds[static_cast<std::size_t>(
+              ObjectiveType::kRetreat)]);
 
-  // One payload per type (the variant's extent).
-  REQUIRE(std::variant_size_v<ObjectiveTarget> == 5);
+  // One payload per type (the variant's extent — SIM-044 appends
+  // AttackTarget and RetreatTarget; the distinct types keep std::get
+  // unambiguous).
+  REQUIRE(std::variant_size_v<ObjectiveTarget> == 7);
 
   // kObjectivePayloadKinds: the derived mirror table — entry i is the kind
   // of the variant's i-th alternative. The header's generative alignment
   // assert guards it at compile time; these REQUIREs pin it from the test
   // side (it had no coverage at all before).
-  REQUIRE(std::size(kObjectivePayloadKinds) == 5);
+  REQUIRE(std::size(kObjectivePayloadKinds) == 7);
   REQUIRE(kObjectivePayloadKinds[0] == ObjectiveTargetKind::kRoom);
   REQUIRE(kObjectivePayloadKinds[1] == ObjectiveTargetKind::kEntity);
   REQUIRE(kObjectivePayloadKinds[2] == ObjectiveTargetKind::kNone);
   REQUIRE(kObjectivePayloadKinds[3] == ObjectiveTargetKind::kPoint);
   REQUIRE(kObjectivePayloadKinds[4] == ObjectiveTargetKind::kArea);
+  REQUIRE(kObjectivePayloadKinds[5] == ObjectiveTargetKind::kEntity);
+  REQUIRE(kObjectivePayloadKinds[6] == ObjectiveTargetKind::kEntity);
 
   // The sum is total and round-trips: each payload constructs, holds and
   // visits back to its required kind.
@@ -118,11 +155,14 @@ TEST_CASE("Objectives: type, required kind and payload agree for every "
       EntityTarget{EntityId{7}},
       StayTarget{},
       PointTarget{Vec2{1.0f, 2.0f}},
-      AreaTarget{Vec2{4.0f, 5.0f}, 2.5f}};
+      AreaTarget{Vec2{4.0f, 5.0f}, 2.5f},
+      AttackTarget{EntityId{8}},
+      RetreatTarget{EntityId{9}}};
   const ObjectiveTargetKind expected[] = {
       ObjectiveTargetKind::kRoom, ObjectiveTargetKind::kEntity,
       ObjectiveTargetKind::kNone, ObjectiveTargetKind::kPoint,
-      ObjectiveTargetKind::kArea};
+      ObjectiveTargetKind::kArea, ObjectiveTargetKind::kEntity,
+      ObjectiveTargetKind::kEntity};
   for (std::size_t i = 0; i < std::size(targets); ++i) {
     CAPTURE(i);
     REQUIRE(kindOf(targets[i]) == expected[i]);
@@ -136,6 +176,8 @@ TEST_CASE("Objectives: type, required kind and payload agree for every "
   REQUIRE(std::get<AreaTarget>(targets[4]).center.x == Approx(4.0f));
   REQUIRE(std::get<AreaTarget>(targets[4]).center.y == Approx(5.0f));
   REQUIRE(std::get<AreaTarget>(targets[4]).radius == Approx(2.5f));
+  REQUIRE(std::get<AttackTarget>(targets[5]).entity == EntityId{8});
+  REQUIRE(std::get<RetreatTarget>(targets[6]).entity == EntityId{9});
 }
 
 TEST_CASE("Objectives: definitions carry the ticket's fields with value "

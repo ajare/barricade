@@ -423,6 +423,28 @@ struct RelationshipChanged {
   RelationshipValue after;      ///< The value post-delta.
 };
 
+/// \brief An attack resolved (SIM-044) — the attack's own record.
+///
+/// Published by the executor's resolution block at a \c kAttack completion,
+/// after the resolution's writes (damage, the producers, the retreat record)
+/// and before \c ActionCompleted (the door precedent: the world change
+/// precedes the lifecycle event). A **miss** publishes too (\c hit false,
+/// \c damage 0 — the attack resolved). The outcome: \c hit (the seeded hit
+/// check's result) and \c damage (the resolved magnitude, ≥ 0, pre-clamp —
+/// the actual health movement rides \c PhysicalConditionChanged, the
+/// authoritative record). The cause: a failure rides \c ActionFailed's
+/// closed key (the resolution never reaches this event when it fails); the
+/// success intent is reconstructable via the plan/objective chain. The
+/// payload is \c AgentId-domain (the executor's domain — a threat attacks
+/// and a character is attacked by generation; the concrete kinds are
+/// recoverable through \c findThreat/\c findCharacter, the upcast doctrine).
+struct AttackResolved {
+  AgentId attacker;   ///< Who attacked (any agent kind; threat by generation).
+  AgentId target;     ///< Who was attacked (character by generation).
+  bool hit;           ///< The seeded hit check's result.
+  ConditionValue damage; ///< The resolved damage magnitude (≥ 0, pre-clamp).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -463,6 +485,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<PsychologyChanged> =
     true;
 template <> inline constexpr bool kIsAnyEventAlternative<RelationshipChanged> =
     true;
+template <> inline constexpr bool kIsAnyEventAlternative<AttackResolved> =
+    true;
 
 /// \brief The closed union of all event types.
 ///
@@ -481,6 +505,6 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               PlanInterrupted, PlanResumed, PlanCompleted,
                               PlanFailed, PlanReplanned,
                               PhysicalConditionChanged, PsychologyChanged,
-                              RelationshipChanged>;
+                              RelationshipChanged, AttackResolved>;
 
 } // namespace barricade

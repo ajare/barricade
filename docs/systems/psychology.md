@@ -96,8 +96,9 @@ non-negative signal stays non-negative:
 
 The rule is a pure function of the fractions (`accumulateFearDelta`); the
 channel is the only `WorldState`-touching part, and it validates before it
-resolves. Until a production producer exists (the posture below), scenario
-authors and tests drive this channel directly.
+resolves. SIM-044 landed the channel's first **production producer** (the
+attack resolution's fear feed, below — Q2-A); until then, and for every
+non-attack source, scenario authors and tests drive the channel directly.
 
 ## The recovery rule and `updateFear`
 
@@ -222,9 +223,9 @@ a clamped no-op at the cap or floor publishes nothing, so
 `PsychologyChanged{agent, dimension, before, after}` is emitted exactly
 once per real change, straddling it (`before`/`after` are the in-range
 values). Every rise and fall in the module — accumulation, recovery, a
-scenario author's adjustment, later a threat's proximity (SIM-039+) or an
-attack (SIM-044) — routes through this one path; there is no second write
-surface.
+scenario author's adjustment, threat proximity (SIM-039+) and an
+attack (SIM-044 — shipped) — routes through this one path; there is no
+second write surface.
 
 ## The queries: `findPsychologyState` and `fearFraction`
 
@@ -300,20 +301,31 @@ at `× 1.0f` exactly.
 
 ## The producer posture — what this is not
 
-SIM-033 ships the **channel**, not the producers. No perception→fear wiring
+SIM-033 ships the **channel**, not the producers — and SIM-044 ships the
+first one. No perception→fear wiring
 exists yet: SIM-040 gave `ThreatDetected` its production emitter (the
 recognition channel — every threat→character detection emits it, every
 step), but the `accumulateFear` wiring stays deferred: the signal-magnitude
 policy is ruled nowhere (SIM-040 proposal D9), and the first-consumer rule
-says the channel lands with the ruling, not before. Until then:
+says the channel lands with the ruling, not before. Status since:
 
-- **Scenario authors and tests drive `accumulateFear` directly** — the
-  channel is the documented producer surface.
+- **SIM-044 (attacks) ships the first production producer** (owner ruling
+  Q2-A): the attack resolution calls `accumulateFear` on the attacked
+  **character** with a **damage-derived signal** (the psychology scale's
+  [0, 100] contract is damage's natural range — a unit conversion, no new
+  constant; clamped to the channel contract at the arithmetic site). The
+  bravery/emotional-stability modulation is this module's shipped one; a
+  miss → signal 0 → the channel's silent no-op. The producers fire at the
+  resolution, hit or miss (the attack occurred; the danger is perceived).
+  The **detection-side** magnitude ruling stays pending (SIM-040 D9) — the
+  two may be revisited together (SIM-046's follow-up index). Downstream
+  consumers ship: risk damping (SIM-037), group propagation (SIM-034).
+- **Scenario authors and tests still drive `accumulateFear` directly** —
+  the channel is the documented producer surface.
 - SIM-040 (threats) **shipped the producer side**: danger is classified
   (`ThreatState` × `CharacterState` at detection) and the event fires; the
   magnitude ruling and the `accumulateFear` feed land with the ticket that
-  owns them (SIM-042 named, SIM-033 §3.8's cluster); SIM-044 (attacks)
-  raises fear through the same channel when an agent is hurt.
+  owns them (SIM-042 named, SIM-033 §3.8's cluster).
 - SIM-034 (group fear) **ships**: `updateGroupFear` propagates and reassures
   nearby characters' fear through the shipped rules and write path — it does
   not open a second write surface.
@@ -322,6 +334,14 @@ says the channel lands with the ruling, not before. Until then:
   *remaining* attribute→system mappings
   ([attribute-modifiers.md](attribute-modifiers.md)) — bravery's decision
   side (the risk pull) lives in the scorer, not here.
+
+**Resolved (Finding 1 → SIM-103):** an attacked character becomes
+**AFRAID** — risk-damped scoring (SIM-037) and group propagation (SIM-034)
+— and the attack's hostility/trust deltas toward the attacker **fire**:
+SIM-103 widened `applyRelationshipDelta`'s target guard to any live agent
+(`findAgent`), so a threat attacker lands — the victim gains hostility
+(+5) and loses trust (−5, clamped; a no-op at the 0 floor on a neutral
+victim). See [relationships.md](relationships.md).
 
 ## Determinism
 
@@ -353,8 +373,12 @@ journal → identical state and event stream. No RNG, no clock.
   threat-to-character detection fires it, every step) and owns threat
   perception; the `accumulateFear` feed with the classified magnitude
   lands with the magnitude ruling (SIM-042 named — SIM-040 proposal D9).
-- **SIM-044 (attacks)**: attacks raise fear through the same channel (and
-  damage through condition's).
+- **SIM-044 (attacks)**: **shipped** — attacks raise fear through the same
+  channel (the damage-derived signal, bravery-modulated; a miss is silent)
+  and damage through condition's; the attack's hostility/trust deltas fire
+  (SIM-103 widened the relationship write path's target guard — Finding 1
+  resolved; [relationships.md](relationships.md)). An attacked character
+  becomes afraid and hostile/distrustful toward the threat.
 - **SIM-069 (#72 — condition-driven objective selection)**: the decision
   side consumes condition to choose objectives worth having. Issue #72
   records that whichever ticket lands first owns the decision-context
@@ -369,7 +393,10 @@ journal → identical state and event stream. No RNG, no clock.
 - Proposal:
   [sim-033-individual-fear.md](../proposals/sim-033-individual-fear.md);
   group influence:
-  [sim-034-group-fear-influence.md](../proposals/sim-034-group-fear-influence.md)
+  [sim-034-group-fear-influence.md](../proposals/sim-034-group-fear-influence.md);
+  the first production producer:
+  [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md)
+  (D5/Q2-A — the damage-derived signal at the attack resolution)
 - Ticket: [#33 — SIM-033](https://github.com/ajare/barricade/issues/33);
   [#34 — SIM-034](https://github.com/ajare/barricade/issues/34)
 - Code: `include/barricade/world/psychology.hpp`,

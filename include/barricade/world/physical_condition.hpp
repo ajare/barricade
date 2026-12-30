@@ -78,8 +78,10 @@
 /// predicate** (proposal D12/Q7): SIM-024 D7's predicate reservation is
 /// honoured for items (SIM-052); capability took the simpler route because
 /// nothing consumes it through the predicate vocabulary today. No collapse
-/// mid-route (SIM-044 owns it — the first ticket that produces mid-route
-/// degradation). No authored starting condition (scenario authors call
+/// mid-route mechanism — SIM-044 D9 rules the gate **is** the semantics (the
+/// leg in flight runs to completion per §3.7; the next boundary refuses
+/// exertion), so the movement system gains no condition awareness. No
+/// authored starting condition (scenario authors call
 /// \c applyConditionDelta after spawn). No death at health 0 — 0 means
 /// incapacitated, and the rule already refuses exertion far above it.
 ///
@@ -329,18 +331,20 @@ constexpr float exertionScale(float strengthFraction) noexcept {
 ///   by \c ActionKind (completeness-asserted).
 ///
 /// The declaration of **which actions the rule can refuse**: the physically
-/// exerting four — move, openDoor, closeDoor, follow — are gated; \c kWait
-/// (the timing sink) and \c kStop (a synchronous cancel) involve no
-/// exertion and are never refused (SIM-032 Q2). The table lives here —
-/// with the rule that reads it — so the planner and the executor hold no
-/// kind lists of their own.
+/// exerting five — move, openDoor, closeDoor, follow, attack — are gated;
+/// \c kWait (the timing sink) and \c kStop (a synchronous cancel) involve
+/// no exertion and are never refused (SIM-032 Q2; SIM-044 D1 extends the
+/// exerting set with the strike). The table lives here — with the rule that
+/// reads it — so the planner and the executor hold no kind lists of their
+/// own.
 inline constexpr bool kActionConditionGated[] = {
     /* kMove      */ true,
     /* kOpenDoor  */ true,
     /* kCloseDoor */ true,
     /* kWait      */ false,
     /* kFollow    */ true,
-    /* kStop      */ false};
+    /* kStop      */ false,
+    /* kAttack    */ true};
 
 static_assert(std::size(kActionConditionGated) == kActionKindCount,
               "every ActionKind must have exactly one entry in "
@@ -422,6 +426,16 @@ inline constexpr ConditionEffect kCloseDoorConditionEffects[] = {
 inline constexpr ConditionEffect kFollowConditionEffects[] = {
     {PhysicalDimension::kFatigue, 3}};
 
+/// \brief kAttack's effects: swinging tires (SIM-044 D1).
+///
+/// The attacker's exertion — the same weight as move/follow (placeholder,
+/// flagged for SIM-063). SIM-032's recorded split lands here: *damage does
+/// not tire — fatigue is the exertion channel*; the target's damage is the
+/// resolution's (SIM-044 D2), on a different agent and axis, not this
+/// table's.
+inline constexpr ConditionEffect kAttackConditionEffects[] = {
+    {PhysicalDimension::kFatigue, 3}};
+
 /// \brief Effects per action kind, indexed by \c ActionKind
 ///   (completeness-asserted).
 ///
@@ -437,7 +451,8 @@ inline constexpr std::span<const ConditionEffect> kActionConditionEffects[] = {
     /* kCloseDoor */ kCloseDoorConditionEffects,
     /* kWait      */ {},
     /* kFollow    */ kFollowConditionEffects,
-    /* kStop      */ {}};
+    /* kStop      */ {},
+    /* kAttack    */ kAttackConditionEffects};
 
 static_assert(std::size(kActionConditionEffects) == kActionKindCount,
               "every ActionKind must have exactly one effect set");

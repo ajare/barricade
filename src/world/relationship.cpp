@@ -126,12 +126,14 @@ Status applyRelationshipDelta(WorldState &world, EntityId from, EntityId to,
     return Status::kFailure;
   }
   auto &registry = world.entities().enttRegistry();
-  // Kind guards: relationships are between characters (the ticket's
-  // scope; SIM-039 widens the target if authored relationships involving
-  // threats are wanted — the EntityId parameters keep that a validation
-  // change, never a signature change).
+  // Kind guards: the holder must be a character (only characters own a
+  // RelationshipMap). The target may be any live agent — SIM-103 widens
+  // the target from characters to agents via findAgent (SIM-039's
+  // recorded extension point: authored relationships involving threats;
+  // a validation change, never a signature change). Non-agents (rooms,
+  // bare entities) still fail closed.
   if (registry.try_get<CharacterState>(holderEntity) == nullptr ||
-      registry.try_get<CharacterState>(targetEntity) == nullptr) {
+      findAgent(world, to) == nullptr) {
     return Status::kFailure;
   }
   RelationshipMap *map = registry.try_get<RelationshipMap>(holderEntity);

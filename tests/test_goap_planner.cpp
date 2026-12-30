@@ -750,7 +750,7 @@ TEST_CASE("Planner: plans reference the world's registry, custom definitions "
   ChainWorld fx2; // both doors closed
   ActionId customId;
   REQUIRE(fx2.world.actions().add(cheap, customId) == Status::kOk);
-  REQUIRE(customId.raw() == 7); // the extension path issues id 7
+  REQUIRE(customId.raw() == 8); // SIM-044 grew the builtin seven
 
   const RoomTarget toB2{fx2.b};
   const PlanResult r2 =

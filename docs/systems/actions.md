@@ -52,12 +52,27 @@ shipped with SIM-017); `events.hpp` pre-declared `ActionStarted` /
 | `kWait` | none | — | — | interruptible |
 | `kFollow` | entity | `kKnowsAgent` | `+kMoving` | interruptible |
 | `kStop` | none | `kMoving` | `−kMoving` | interruptible |
+| `kAttack` | entity | `kKnowsAgent`, `kSameRoomAs` | `+kAttacked` | interruptible |
 
-The six kinds are the ticket's list. `ActionKind` is a closed, append-only
+The first six kinds are SIM-024's list; SIM-044 appended the seventh —
+`kAttack` (registry id 7), the codebase's first vocabulary expansion since
+SIM-024: a **timed, interruptible** kind (duration estimate 1 — the
+SIM-024 D5 placeholder posture; a swing takes a beat; cost 1.0) that
+grounds `EntityParameter` verbatim (the struct's doc widens from "the agent
+to follow" to "the agent to follow or attack" — the SIM-017 D4 upcast
+recipe unchanged). Its precondition pair is explicit redundancy by design:
+`kSameRoomAs` subsumes `kKnowsAgent` in the planner's knowledge lens, but
+the executor's authoritative lens splits them (belief vs truth) — declaring
+both keeps each lens honest. `kAttack` is a goal achieved by **resolution**
+(the completion's damage), never by a held state predicate — see
+[action-execution.md](action-execution.md)'s per-kind contract.
+
+`ActionKind` is a closed, append-only
 enum and a **policy key** (the `ObjectiveType` pattern): SIM-025 looks up
 parameters, declarations, policies and estimates by kind; SIM-027's
 executor dispatches on it. Estimates and policies are placeholders pending
-review and tuning (proposal D5/D6) — and the move row carries a recorded
+review and tuning (proposal D5/D6; SIM-044's rows likewise — flagged for
+SIM-063) — and the move row carries a recorded
 obligation: a nominal move cost makes plan comparisons degenerate, so
 SIM-025 must refine it from `NavigationGraph` path cost.
 
@@ -69,12 +84,13 @@ tracking semantics are SIM-027/028's.
 ## Ground parameters: the triangle
 
 Each kind requires exactly one ground parameter — move → room, open/close
-door → door, follow → entity, wait/stop → none — checked by the SIM-017
-triangle pattern: `kActionParameterKinds` indexed by kind, fail-closed
-`ActionParameterTraits` / `ActionParameterOf`, generative folds that fail
-the build at the add site of a half-wired kind. Kind→payload is
-deliberately **many-to-one** (two door kinds, two no-parameter kinds), so
-the kind-level bijection check of objectives does not apply; the
+door → door, follow/attack → entity, wait/stop → none — checked by the
+SIM-017 triangle pattern: `kActionParameterKinds` indexed by kind,
+fail-closed `ActionParameterTraits` / `ActionParameterOf`, generative folds
+that fail the build at the add site of a half-wired kind. Kind→payload is
+deliberately **many-to-one** (two door kinds, two no-parameter kinds, and
+since SIM-044 follow and attack share `EntityParameter`), so the
+kind-level bijection check of objectives does not apply; the
 parameter-kind↔payload bijection does.
 
 *Grounding* — binding a concrete parameter (an objective target, a
@@ -97,6 +113,28 @@ the ticket's "consistent representation" AC:
 | `kAtDoor` | `AtDoorPredicate { DoorRef door }` | own state (distance evaluation) |
 | `kMoving` | `MovingPredicate {}` | own state |
 | `kKnowsAgent` | `KnowsAgentPredicate { EntityId agent }` | knowledge |
+| `kSameRoomAs` | `SameRoomAsPredicate { EntityId agent }` | knowledge (planner) / authoritative (executor) |
+| `kAttacked` | `AttackedPredicate { EntityId target }` | struck set (planner sim) / none — authoritative fails closed false |
+
+The six original predicates are SIM-024's list; SIM-044 appended the pair
+the attack needs — the reserved position-predicate slot spent and one
+effect predicate:
+
+- **`kSameRoomAs`** ("the acting agent and an entity share a room") is the
+  attack's range. Two lenses, one declaration (the SIM-027 D6 shape): the
+  planner's lens is **knowledge** (the entity's *believed* room equals the
+  simulated room; unknown entity → false, fail-closed — the information
+  boundary is structural: the planner never reads another agent's
+  authoritative position); the executor's lens is **authoritative**
+  (`findAgent` on both — the rooms equal; either unresolvable → false).
+- **`kAttacked`** ("the acting agent has attacked an entity") is `kAttack`'s
+  planner-facing **effect** — the goal a search reaches. The authoritative
+  lens answers **false, fail-closed**: no strike store exists (*predicates
+  are vocabulary, not truth* — this file's own rule), and the authoritative
+  trace of an attack is the event stream (`AttackResolved`) plus the
+  condition state, not a predicate.
+
+Both ground from `EntityParameter.entity` by the type-matching rule.
 
 Predicates are **vocabulary, not truth**: which lens evaluates one —
 authoritative world state, an agent's knowledge, the agent's own state —
@@ -119,8 +157,10 @@ Two structural rules carry the declarations:
 Missing on purpose: resource/item predicates (SIM-052 and friends — the
 first resource consumers; requirements are preconditions, consumption and
 production are `kRemove`/`kAdd` effects — no parallel resource machinery,
-proposal D7), position/visibility predicates (if SIM-025's lens design
-needs them), door-status-precision predicates (the broken-door edge).
+proposal D7), and door-status-precision predicates (the broken-door edge).
+The position/visibility reservation this list once carried is **spent**
+(SIM-044): `kSameRoomAs` landed as the attack's range and `kAttacked` as
+its effect; visibility predicates remain absent (no consumer yet).
 SIM-032's capability gate shipped **without** extending this vocabulary —
 a direct call at the planner's expansion check and the executor's start
 pipeline (D12/Q7, recorded deviation; items keep D7's predicate shape).
@@ -140,7 +180,8 @@ Declarations are **ungrounded**. Payloads bind from the kind's single
 parameter at grounding time (SIM-025), by the type-matching rule: the
 kind's parameter fills the payload field of matching type — move's room
 fills `kInRoom`'s `RoomId`, the door parameter fills every `DoorRef`
-field, follow's entity fills `kKnowsAgent`'s `EntityId`. Worked example:
+field, follow's entity fills `kKnowsAgent`'s `EntityId`, attack's entity
+fills `kSameRoomAs`'s and `kAttacked`'s (SIM-044). Worked example:
 grounding `kMove` with room `R` yields effects `{+kMoving, +kInRoom{R}}`.
 
 The objective-target → goal-predicate mapping (`kMoveToLocation`'s
@@ -166,7 +207,8 @@ surface. It is world-owned (`WorldState::actions()`) and **not** an entt
 store: action definitions are data, never entities (SIM-002 scope rule).
 
 `installBuiltinActions` registers **every `ActionKind` exactly once, in
-declaration order** — the builtin six today, ids 1..6; a kind added to the
+declaration order** — the builtin seven today (SIM-044 appended `kAttack`),
+ids 1..7; a kind added to the
 enum is builtin by being added, and the table completeness asserts
 guarantee its declarations exist. `WorldState`'s constructor installs once:
 fixed install order → fixed ids across every world, no caller precondition.
@@ -212,4 +254,8 @@ monotonic issuance, and builtin ids are fixed by install order. No
 randomness, no world access, no unordered iteration: the vocabulary and
 the builtin set are bit-identical across runs and worlds by construction
 (pinned by the `[action]` suite and the world-state suite's id-stability
-pin).
+pin). SIM-044's `kAttack` does not touch the vocabulary's determinism —
+the kind's only runtime randomness is the resolution's seeded hit check,
+the executor's business and the codebase's first production RNG draw (see
+[action-execution.md](action-execution.md) and
+[randomness.md](randomness.md)).

@@ -152,6 +152,7 @@ condition**, and **resolution points**:
 | `kWait` | **never** (no effects to check — the step's content is its duration) | record + `ActionStarted`; wait out duration | elapsed ≥ duration | none — the timing sink | interruptible |
 | `kFollow` | agent already in the target's **known** room (the belief at grounding) | route to the known room → `startMovement` (D12: minimal tracking) | movement ends in arrival (stamp) | `+kMoving` at start | interruptible |
 | `kStop` | agent not moving (`−kMoving` already true) | `cancelMovement` — start and complete within one update (duration 0) | immediate | `−kMoving` at cancellation | interruptible |
+| `kAttack` | **never** — the goal is achieved by *resolution* (the completion's damage), not by a state predicate already holding; a repeated swing is a fresh attack, not a skip (SIM-044) | record + `ActionStarted`; wait out duration (not delegated — no route) | elapsed ≥ duration → the resolution block (below) | health moves **at completion** (the target's `kHealth` delta); the attacker's `+3` fatigue via the effect table; `ThreatState.retreatFrom` set | interruptible |
 
 Notes that ride with the table:
 
@@ -176,6 +177,75 @@ Notes that ride with the table:
   mapped operation (`startMovement`, a door transition, `cancelMovement`) or
   an existing system's own work (movement's room flip). The executor keeps
   derived truth in sync and adds no predicate state (D7's structural ruling).
+
+### The attack resolution (SIM-044)
+
+`kAttack` is the one kind whose completion **applies domain content** — the
+resolution block in `action_executor.cpp`'s anonymous namespace, and the
+executor's **only kind-aware site the ticket adds** (its pre-existing
+kind-aware sites — satisfaction, door completion, delegated routing — are
+untouched). It is also the only site reading kind-specific **threat
+content**: the config read (`findThreatDefinition`) and the record write
+(`ThreatState.retreatFrom`). SIM-043's purity is preserved everywhere
+outside the resolution. The start pipeline is the shipped one verbatim —
+never satisfied; the grounded preconditions (`kKnowsAgent`, `kSameRoomAs`)
+against authoritative state; the condition gate (`actionPossibleNow` —
+`kAttack` is gated, [physical-condition.md](physical-condition.md)); not
+delegated (no route); commit + `ActionStarted`.
+
+At completion (`elapsed ≥ duration`), the block runs in a **fixed order**
+(sim-044 proposal D2):
+
+1. **Re-check (authoritative)**: the target resolves as a live agent
+   (`findAgent`) **with a `PhysicalCondition`** (`findPhysicalCondition` —
+   belt-and-braces; every spawned kind carries one since SIM-043 Q1-A) and
+   shares the attacker's room. Divergence → `finishFailed` with
+   `kTargetUnavailable` — the world moved under the swing (the target left
+   the room, died, or was never condition-resolvable).
+2. **Config**: `findThreatDefinition(attacker)` →
+   `ThreatProperties.attack` (`ThreatAttackProperties`: damage, accuracy —
+   [threats.md](threats.md)). Unresolvable — a non-threat attacker (a
+   character holds no attack objective and no order produces the type;
+   hand-built only) → `finishFailed` with `kPreconditionFailed`
+   (fail-closed).
+3. **Hit check**: `world.random().stream(kAttackStreamKey).chance(accuracy)`
+   — **the codebase's first production RNG draw** (the SIM-006 convention:
+   the `inline constexpr` stream key adjacent to the system that draws; the
+   stream-independence property — the attack's draws never affect any other
+   stream). `chance()` degrades out-of-range values naturally: accuracy 0 or
+   non-finite → miss (the fail-closed direction); ≥ 1 → always hit.
+4. **Damage (hit only)**: `applyConditionDelta(world, target, kHealth,
+   −damage)` — the single write path ([physical-condition.md](physical-condition.md)):
+   clamped [0, 100], event-only-on-change. The damage is clamped ≥ 0 at the
+   arithmetic site — **an attack never heals** (the signed channel stays
+   SIM-051's reserved recovery channel). A hit on an incapacitated target at
+   health 0 lands at the floor: silent (no death — the clamp is the
+   semantics, SIM-032's boundary).
+5. **Producers** (Q2-A; the character target only): `accumulateFear` with
+   the damage-derived signal (bravery-modulated; a miss → signal 0 → the
+   channel's silent no-op) plus the hostility/trust placeholder deltas —
+   which **fire** (SIM-103 widened `applyRelationshipDelta`'s target
+   guard to any live agent, so a threat attacker lands; Finding 1
+   resolved — see [relationships.md](relationships.md) and
+   [psychology.md](psychology.md)).
+6. **Retreat record** (Q1-A): `ThreatState.retreatFrom` is set to the
+   target — the pending-withdrawal record (overwritten per resolution;
+   consumed when a `kRetreat` objective commits, via the decision loop's
+   `ObjectiveStarted` subscription —
+   [decision-loop.md](decision-loop.md)).
+7. **`AttackResolved`** publishes — after the resolution's writes, before
+   `finishComplete` (the door precedent: the world change precedes the
+   lifecycle event). **Misses publish too** (`hit` = false, damage 0 — the
+   attack resolved).
+8. **`finishComplete`**: `ActionCompleted` → the effect table
+   (`applyActionConditionEffects[kAttack]` — the attacker's +3 fatigue) →
+   the plan bridge.
+
+The failure surface separates the completion-time rejection from body
+refusal: `kTargetUnavailable` ("the world moved under the swing") vs
+`kPreconditionFailed` (stale belief, gate refusal, unresolvable config) —
+the `kDoorTransitionRejected` precedent for a kind's completion-rejection
+(SIM-044 D8).
 
 ## Movement-outcome detection (D8)
 
@@ -218,7 +288,7 @@ Every row is a test (test_action_execution.cpp):
 
 | Circumstance | Action ending | Plan effect |
 |---|---|---|
-| Plan interrupted; action **interruptible** (wait, move, follow, stop) | stops at the next update → `ActionInterrupted{kPlanInterrupted}`; record cleared; delegated movement **not cancelled** (runs to its natural end — its arrival stamp finds no record and is ignored) | stays `kInterrupted`, index preserved |
+| Plan interrupted; action **interruptible** (wait, move, follow, stop, attack — SIM-044) | stops at the next update → `ActionInterrupted{kPlanInterrupted}`; record cleared; delegated movement **not cancelled** (runs to its natural end — its arrival stamp finds no record and is ignored) | stays `kInterrupted`, index preserved |
 | Plan interrupted; action **uninterruptible** (door op) | **runs to completion** → `ActionCompleted`; record cleared; index **not** advanced (`advanceStep` guards to `kEngaged`) | unchanged until resume — the reconciliation below handles it |
 | Caller calls `interruptAction(world, character)` | honours `ActionInterruptionPolicy`: `kUninterruptible` → `kWrongPolicy`, nothing happens; else → `ActionInterrupted{kExplicit}`, record cleared; delegated movement not cancelled | caller's composition (SIM-028) — the executor makes no plan call |
 | Delegated movement ends: stamp `kNoRoute` / `kPathInvalid` | `ActionFailed{kMovementInterrupted}` + `failPlan(kExecutionFailed)` — the character gave up; the sequence is broken | the differential runs (SIM-026 D9): transient ends via `kPlanFailed`, persistent survives |
@@ -296,7 +366,10 @@ vocabulary home keeps the event catalog's include graph one-way):
   died). The values name *who ended the pursuit*, not how the action
   physically stopped.
 - `ActionFailureReason` — `kPreconditionFailed`, `kNoRoute`,
-  `kDoorTransitionRejected`, `kMovementInterrupted`. The failure signal that
+  `kDoorTransitionRejected`, `kMovementInterrupted`, and (SIM-044)
+  `kTargetUnavailable` — a timed kind's completion-time re-check found its
+  target gone (left the room, destroyed, or otherwise not resolvable): the
+  world moved under the swing. The failure signal that
   bridges to `PlanFailureReason::kExecutionFailed`.
 
 SIM-029 amendment: "stored nowhere else" still holds for the executor —
@@ -315,6 +388,13 @@ and interrupted steps apply nothing). The event and its rules belong to
 the condition module; the executor is its caller
 ([physical-condition.md](physical-condition.md)).
 
+SIM-044 amendment: the executor publishes a **fifth** event — but not a
+lifecycle one. `AttackResolved` (the attack's own domain record: attacker,
+target, hit, damage) publishes from the resolution block, after the
+resolution's writes and before `ActionCompleted`; misses publish too. The
+catalog entry belongs to [event-system.md](event-system.md); the executor
+is its publisher. The four lifecycle events above are unchanged.
+
 ## The validation surface (D6)
 
 The executor must not re-derive the `kAtDoor` wall-in-ring rule, the door
@@ -331,7 +411,10 @@ consumer; this ticket spends it via a new shared surface,
 - `holdsPredicate` — the **authoritative** evaluation of a grounded predicate
   (live `CharacterState.room`, `MovementState.status`, live door status via
   `statusAllowsPassage`, the shared structural door-in-room rule, `kKnowsAgent`
-  via the acting agent's `KnowledgeBase`). It differs from the planner's
+  via the acting agent's `KnowledgeBase`, and — SIM-044 — `kSameRoomAs`
+  via `findAgent` on both sides, the rooms equal; `kAttacked` answers
+  **false, fail-closed**: no strike store exists, predicates are vocabulary
+  not truth). It differs from the planner's
   internal `holdsSim` in exactly one way: live state instead of `SimState`.
 - `isDoorOfRoom` — the structural door-in-room rule (the `atDoor`
   wall-in-ring check), shared by both lenses.
@@ -340,11 +423,17 @@ consumer; this ticket spends it via a new shared surface,
 
 Ascending token order; fixed check orders (first failure wins); ordered
 `std::map` storage keyed by `AgentId` (SIM-043 — the merged `liveAgents`
-walk); no RNG; no clock reads beyond the
+walk); SIM-044 amendment — the `kAttack` resolution adds the codebase's
+first production RNG draw (the seeded hit check from the executor's own
+stream, `kAttackStreamKey`; the SIM-006 stream-independence property), so
+determinism now rides the master seed as well as the operation journal;
+no clock reads beyond the
 world's simulation time; handler stamps are order-independent; the one-turn
-lag is uniform. The same setup plus the same operation journal yields identical
+lag is uniform. The same setup plus the same operation journal (and the
+same master seed) yields identical
 state and an identical event stream (pinned by the `[action-execution]`
-suite's twin-world determinism test).
+suite's twin-world determinism test and the `[threat-attacks]` suite's
+twin-world pin).
 
 ## What is deliberately absent
 
@@ -363,9 +452,11 @@ suite's twin-world determinism test).
   Threat execution **landed with SIM-043**: the record map is keyed by
   `AgentId`, the walk is the merged `liveAgents` list, and `transitionAgent`
   / `sweepDeadRecords` are agent-scoped — a threat's delegated kinds
-  (`kMove`, `kFollow`) execute through this same executor. What is still
-  absent is threat-*specific* action vocabulary (attacks SIM-044, hiding
-  SIM-045), not the execution path.
+  (`kMove`, `kFollow`) execute through this same executor. **SIM-044 landed
+  the attack**: `kAttack` executes through this same executor, with the
+  resolution block as the ticket's one kind-aware addition (its only reader
+  of threat content). What is still absent is threat-*specific* action
+  vocabulary beyond the strike — hiding (SIM-045).
 - **Order wiring** landed with SIM-028 (no longer absent):
   `interpretOrder` commits intentions (objectives), never routes — the
   route belongs to the move action, and the decision loop executes what

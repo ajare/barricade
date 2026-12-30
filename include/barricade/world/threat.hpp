@@ -69,9 +69,12 @@
 /// RelationshipMap) are **not** attached: their modules' write paths are
 /// character-kind-guarded, and no ticket requires them on a threat — the
 /// fail-closed resolvers (psychology, relationship) answer null for agents
-/// without the component. A threat that becomes damageable (a SIM-044
-/// decision) extends the damage guards then; the condition itself already
-/// ships.
+/// without the component. SIM-044 made threats damageable through the
+/// condition channel — the attack's fatigue effect tires the attacker and
+/// the gate refuses attacks from a hurt body — with the condition already
+/// shipped; the character-family producers (fear, hostility) stay
+/// character-kind-guarded, so threats still carry no \c PsychologyState /
+/// \c RelationshipMap.
 ///
 /// \par Behaviour
 /// State types are inert data. Spawning, location mutation and queries are
@@ -99,6 +102,7 @@
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/attribute.hpp"
 #include "barricade/world/objective.hpp"
+#include "barricade/world/physical_condition.hpp"
 
 #include <array>
 #include <string>
@@ -119,14 +123,16 @@ class WorldState; ///< Free functions below take it by reference only.
 /// system has not yet earned). The fields are the behaviours M4's tickets
 /// name, one per consuming ticket:
 ///
-/// - \c canAttack — SIM-044 (attack resolution and damage);
+/// - \c canAttack — SIM-044 (attack resolution and damage; the generation
+///   rule \c kAttackTarget is the reader);
 /// - \c canHide — SIM-045 (concealment);
-/// - \c canRetreat — SIM-044 (the retreat action and its trigger state;
-///   SIM-042 declined the retreat rule — no knowledge input distinguishes
-///   retreat from pursuit, sim-042 proposal D3.4 — and SIM-043's Q2
-///   ruling deferred the whole behaviour to SIM-044: with attacks
-///   (SIM-044) there is no trigger input yet, and shipping the vocabulary
-///   now would be the first dormant flag in the codebase);
+/// - \c canRetreat — SIM-044 (resolved there, Q1-A: the generation rule
+///   \c kRetreatTarget is the reader; the trigger is the pending-withdrawal
+///   record the attack resolution sets). SIM-042 declined the retreat rule
+///   — no knowledge input distinguishes retreat from pursuit, sim-042
+///   proposal D3.4 — and SIM-043's Q2 ruling deferred the whole behaviour
+///   to SIM-044: with attacks there was no trigger input yet, and shipping
+///   the vocabulary earlier would be the first dormant flag in the codebase;
 /// - \c canSearch — SIM-042/043 (searching last-known locations — SIM-042
 ///   ships the generation rule's reader; SIM-043 the action. SIM-041
 ///   shipped the knowledge inputs the search reads);
@@ -208,6 +214,25 @@ struct ThreatObjectivePreferences {
       priorityScale = makeNeutralPriorityScale(); ///< Per-type priority scale.
 };
 
+/// \brief Threat attack configuration (SIM-044 D6).
+///
+/// The one-member-per-ticket doctrine on \c ThreatProperties exercised a
+/// second time (after SIM-042's \c objectives). Fail-closed defaults (the
+/// \c ThreatSenses posture — "a threat that authors nothing does nothing"):
+/// \c damage 0 (a hit, no movement — the clamp makes it silent), \c accuracy
+/// 0 (never hits). \c damage is clamped ≥ 0 at the resolution's arithmetic
+/// site (an attack never heals — the signed channel stays SIM-051's reserved
+/// recovery channel). \c accuracy is a raw float: \c RandomStream::chance
+/// degrades per its contract (NaN and negatives miss; accuracy ≥ 1 always
+/// hits), so authors own the [0, 1] range — the fail-closed default is 0.
+/// Plain data, no validation factory (the \c ThreatDefinition precedent —
+/// a definition built from any \c ThreatProperties already satisfies its
+/// invariants).
+struct ThreatAttackProperties {
+  ConditionValue damage = 0; ///< Health points removed per hit (0–100).
+  float accuracy = 0.0f;     ///< Hit chance as a [0, 1] fraction.
+};
+
 /// \brief Threat properties: the authored content of a threat definition.
 ///
 /// The threat analogue of \c CharacterProperties (character.hpp), and the
@@ -222,7 +247,9 @@ struct ThreatObjectivePreferences {
 /// configuration landed with SIM-042: \c objectives carries the
 /// \c ThreatObjectivePreferences the ticket named ("keep threat-specific
 /// preferences configurable") — the one-member-per-ticket doctrine's
-/// extension point, exercised for the first time.
+/// extension point, exercised for the first time. SIM-044 exercised it a
+/// second time: \c attack carries the \c ThreatAttackProperties the ticket
+/// named ("attack capabilities configurable by threat definition").
 struct ThreatProperties {
   /// The validated attribute set; neutral until authored (SIM-030 reuse).
   AttributeSet attributes = AttributeSet::neutral();
@@ -233,6 +260,9 @@ struct ThreatProperties {
   /// The objective preferences (default: neutral scales — SIM-042 reads
   /// them at candidate production).
   ThreatObjectivePreferences objectives;
+  /// The attack configuration (default: damage 0, accuracy 0 — SIM-044
+  /// reads it at the resolution point).
+  ThreatAttackProperties attack;
 };
 
 /// \brief Immutable definition of a threat type: name, properties.
@@ -267,11 +297,16 @@ struct ThreatDefinition {
 /// shape \c findAgent reserves for future agent kinds, so kind-agnostic
 /// systems read every agent's location through one signature with no kind
 /// check (this file's "Location model"). Future threat runtime state
-/// (SIM-044's attack records, SIM-045's concealment) lands here as its
-/// ticket requires — the struct is the threat's state drawer, not a
-/// finished shape.
+/// (SIM-045's concealment) lands here as its ticket requires — the struct is
+/// the threat's state drawer, not a finished shape. SIM-044 filled the
+/// first drawer slot: the pending-withdrawal record (D7).
 struct ThreatState {
   AgentDefinitionId definition; ///< Reference into the \c AgentCatalog.
+  /// The pending-withdrawal record (SIM-044 D7): the entity this threat
+  /// owes a withdrawal for. Set at each attack resolution (overwritten per
+  /// resolution — the most recent attack wins), consumed when the \c
+  /// kRetreat objective commits. Invalid (the default) = no withdrawal owed.
+  EntityId retreatFrom;
 };
 
 // ---------------------------------------------------------------------------
@@ -335,8 +370,9 @@ const ThreatState *findThreat(const WorldState &world, ThreatId id) noexcept;
 /// are never replaced today.
 ///
 /// SIM-042's rules are the first consumers (the capability gates and the
-/// preference scales read it); SIM-043/044/045's action systems will want
-/// it too.
+/// preference scales read it); SIM-043's action systems read it, and SIM-044
+/// does too (the attack resolution reads \c ThreatProperties.attack through
+/// it). SIM-045's concealment will want it as well.
 const ThreatDefinition *findThreatDefinition(const WorldState &world,
                                              ThreatId id) noexcept;
 

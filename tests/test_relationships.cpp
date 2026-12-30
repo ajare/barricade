@@ -394,8 +394,13 @@ TEST_CASE("relationships: applyRelationshipDelta is validate-first — "
                                  RelationshipDimension::kTrust, 10) ==
           Status::kFailure);
 
-  // Live non-character endpoints: the kind guards (relationships are
-  // between characters — the ticket's scope).
+  // Live non-agent endpoints: the kind guards. The holder must be a
+  // character (only characters own a RelationshipMap); since SIM-103
+  // the target guard widened from characters to any live agent
+  // (findAgent) — but a bare entity is neither: no CharacterState, no
+  // AgentState. (A threat — a live agent — now PASSES as a target; that
+  // case lives in test_threat_attacks.cpp, whose fixture has the
+  // threat-spawn helpers this character-only fixture lacks.)
   REQUIRE(applyRelationshipDelta(world, bare, fx.bob,
                                  RelationshipDimension::kTrust, 10) ==
           Status::kFailure);

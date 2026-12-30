@@ -81,8 +81,11 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
   // reference first; the location is the standalone AgentState beside it —
   // the shape findAgent reserves for future agent kinds (threat.hpp "Location
   // model"), so kind-agnostic systems read it without a kind check.
+  // retreatFrom starts invalid (no withdrawal owed — SIM-044's record is
+  // set at the first attack resolution); the explicit member keeps the
+  // aggregate init complete (the second-member warning).
   world.entities().enttRegistry().emplace<ThreatState>(
-      entity, ThreatState{definition});
+      entity, ThreatState{definition, EntityId{}});
   world.entities().enttRegistry().emplace<AgentState>(
       entity, AgentState{room, position});
   // SIM-012 (R1): the idle MovementState is attached alongside and is never

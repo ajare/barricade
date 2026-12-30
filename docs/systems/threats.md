@@ -27,7 +27,11 @@ infrastructure set, tabulated below):
   it beside `ThreatState`. Kind-agnostic systems read every agent's
   location through `findAgent` with no kind check.
 - **`ThreatState`** — the threat-specific part: the reference to the
-  immutable definition (`AgentDefinitionId`). The component's *presence* is
+  immutable definition (`AgentDefinitionId`), plus (SIM-044) the
+  **pending-withdrawal record** (`retreatFrom` — the entity this threat owes
+  a withdrawal for; set at each attack resolution, consumed when a
+  `kRetreat` objective commits; invalid = no withdrawal owed). The
+  component's *presence* is
   the kind marker (`try_get<ThreatState>` answers "is a threat") — the
   codebase's replacement for type hierarchies.
 
@@ -52,8 +56,13 @@ Threat *types* are authored data, never entities, and they live in the
     threat-specific branch.
   - `capabilities` — `ThreatCapabilities`: five explicit `bool`s, all
     default-false, one per behaviour M4's tickets name — `canAttack`
-    (SIM-044), `canHide` (SIM-045), `canRetreat` (SIM-043/044 — SIM-042
-    declined the retreat rule: no knowledge input exists yet),
+    (SIM-044 — resolved there: the `kAttackTarget` generation rule is the
+    reader), `canHide` (SIM-045), `canRetreat` (SIM-044 — resolved there,
+    Q1-A: the `kRetreatTarget` generation rule is the reader; the trigger
+    is the pending-withdrawal record the attack resolution sets;
+    SIM-042 declined the retreat rule — no knowledge input exists yet — and
+    SIM-043's Q2 ruling deferred the whole behaviour to SIM-044, both
+    spent),
     `canSearch` (SIM-042/043 — SIM-042 ships the generation rule's
     reader), `canGuard` (SIM-042 — the generation rule's reader; the
     action side is SIM-043). Default-false is the fail-closed direction
@@ -75,6 +84,19 @@ Threat *types* are authored data, never entities, and they live in the
     preference shape known. One multiplicative priority scale per objective
     type (default: neutral `1.0`), read by the threat generation rules
     (threat_objectives.cpp) — the knob SIM-063's archetypes tune.
+  - `attack` — `ThreatAttackProperties` (SIM-044): the one-member-per-ticket
+    doctrine's **second exercise** (after SIM-042's `objectives`):
+    `damage` (health points removed per hit, 0–100; default 0) and
+    `accuracy` (hit chance as a [0, 1] fraction; default 0.0) — the
+    fail-closed defaults of the `ThreatSenses` posture ("a threat that
+    authors nothing does nothing": a hit, no movement; never hits). Read at
+    the attack resolution through `findThreatDefinition`
+    ([action-execution.md](action-execution.md)); `damage` is clamped ≥ 0
+    at the resolution's arithmetic site (an attack never heals — the signed
+    channel stays SIM-051's reserved recovery channel); `accuracy` degrades
+    through `RandomStream::chance`'s contract (non-finite and negative
+    values miss; ≥ 1 always hits — authors own the [0, 1] range). Plain
+    data, no validation factory (the `ThreatDefinition` precedent).
 - **`AgentCatalog`** — shared with characters
   ([characters.md](characters.md)): `add<Def>` issues an
   `AgentDefinitionId` from 1 across **both** definition types (one id
@@ -130,12 +152,12 @@ always-present-never-detached discipline of the character spawn:
 
 | Component | At spawn | Purpose |
 |---|---|---|
-| `ThreatState` | ✅ | kind marker + definition reference |
+| `ThreatState` | ✅ | kind marker + definition reference + the pending-withdrawal record (`retreatFrom`, SIM-044 — invalid at spawn; set at each attack resolution) |
 | `AgentState` | ✅ | standalone location (the `findAgent` reserved shape) |
 | `MovementState` | ✅ | idle (SIM-012 R1); **SIM-043 drives threat movement** (the merged movement walk reaches it through the agent-scoped `findMovement`/`startMovement`) |
 | `Senses` | ✅ | mapped from the authored `ThreatSenses` at spawn (SIM-040 D6 — fail-closed per sense; empty when nothing is authored; always attached, never detached) |
 | `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041's content is read-side — `recentHearings` surfaces the threat's heard disturbances from the log, with no new storage (SIM-041 D1/D2) |
-| `PhysicalCondition` | ✅ | **healthy at spawn (SIM-043 Q1-A)** — the condition gate's landing: `spawnThreat` attaches `PhysicalCondition::healthy()`, and the agent-scoped `applyConditionDelta`/`applyActionConditionEffects` (widened `CharacterId`→`AgentId`) now reach it, so a threat tires from moving (+fatigue per `kMove`/`kFollow`, strength-scaled) and the gate refuses gated kinds at fatigue ≥ 90. No recovery until SIM-051. |
+| `PhysicalCondition` | ✅ | **healthy at spawn (SIM-043 Q1-A)** — the condition gate's landing: `spawnThreat` attaches `PhysicalCondition::healthy()`, and the agent-scoped `applyConditionDelta`/`applyActionConditionEffects` (widened `CharacterId`→`AgentId`) now reach it, so a threat tires from moving (+fatigue per `kMove`/`kFollow`, strength-scaled) and the gate refuses gated kinds at fatigue ≥ 90. SIM-044 extends the exertion set with the strike (+3 fatigue per `kAttack`; a hurt body is gate-refused from attacking). No recovery until SIM-051. |
 
 The remaining character-family runtime components are **deliberately absent**:
 
@@ -187,18 +209,22 @@ that:
 | `findPhysicalCondition` | the **healthy** condition (SIM-043 Q1-A — `spawnThreat` attaches it; the resolver guard widened `CharacterState`→`findAgent`) | the SIM-043 change |
 | psychology / relationship | `nullptr` — fail-closed | none |
 
-## Objective generation (SIM-042)
+## Objective generation (SIM-042; extended by SIM-044)
 
 SIM-042 makes threats the first agent kind beside characters to *generate*
 objectives. The generation module (`threat_objectives.cpp`) reads this
-module's authored data — the capability gates (`canSearch`, `canGuard`) and
-the `ThreatObjectivePreferences` priority scales — through
-`findThreatDefinition`, plus the threat's own `AgentState` and
-`KnowledgeBase`; it produces `kFollow` (pursue), `kInvestigate` (investigate
-a heard disturbance, or search a last-known position) and `kStay` (guard)
-candidates that commit through the shared objective manager (owner domain
-`AgentId`). The full rule table, the pursue-vs-search room discriminator and
-the preference arithmetic live in [objectives.md](objectives.md); this module
+module's authored data — the capability gates (`canSearch`, `canGuard`,
+and since SIM-044 `canAttack`/`canRetreat`) and the
+`ThreatObjectivePreferences` priority scales — through
+`findThreatDefinition`, plus the threat's own `AgentState`,
+`KnowledgeBase` and (since SIM-044) its own `ThreatState` (the
+pending-withdrawal record); it produces `kFollow` (pursue), `kInvestigate`
+(investigate a heard disturbance, or search a last-known position), `kStay`
+(guard), `kAttack` (strike) and `kRetreat` (withdraw) candidates that
+commit through the shared objective manager (owner domain
+`AgentId`). The full rule table, the pursue-vs-search room discriminator,
+the retreat trigger and the preference arithmetic live in
+[objectives.md](objectives.md); this module
 ships the **data** they read and the **resolver** that reaches it. (SIM-042
 left committed threat objectives inert — no consumer read a threat holding
 yet; SIM-043 wires the threat decision chain, below.)
@@ -237,9 +263,10 @@ What ships, in terms of this module's data:
     point (the hearing rule), same `kMove` composition.
   - *guard* — `kGuardLocation` (gated `canGuard`) → `kStay` → an empty plan
     (the two-turn commit-then-complete cycle).
-  - **Hide defers to SIM-045** (`canHide` stays unread); **retreat defers to
-    SIM-044** (`canRetreat` — Q2: shipping it now would be a dormant stub,
-    which the no-stub doctrine forbids).
+  - **Hide defers to SIM-045** (`canHide` stays unread); **retreat landed
+    with SIM-044** (Q1-A — `canRetreat` resolved there; the no-stub
+    doctrine's wait is over: the trigger is the attack resolution's
+    pending-withdrawal record, which only exists once attacks exist).
 - **The condition gate (Q1-A).** Because `spawnThreat` attaches a healthy
   `PhysicalCondition` and the effect path is agent-scoped, a threat tires
   from moving (+3 fatigue per `kMove`/`kFollow`, strength-scaled) and the
@@ -254,6 +281,87 @@ What ships, in terms of this module's data:
 The proposal is
 [sim-043-threat-planning-and-movement.md](../proposals/sim-043-threat-planning-and-movement.md)
 (decisions D1–D8, the change map, the §8 implementation record).
+
+## Attacks (SIM-044; scoring retuned by SIM-104)
+
+SIM-044 is the ticket that makes the simulation dangerous: threats attack
+characters through explicit, testable actions. Like SIM-043 it ships **no
+new canonical system** (the order stays ten) and no new subsystem — the
+attack rides the shipped chain end to end: generation (`kAttackTarget`,
+gated `canAttack`) → scoring/selection → planning (the `kAttack`/
+`kRetreat` goal mappings) → execution (`kAttack`, the executor's timed
+kind) → resolution (the executor's kind-aware completion site) → damage
+(SIM-032's single write path). What ships, in terms of this module's data:
+
+- **The attack config** — `ThreatProperties.attack`
+  (`ThreatAttackProperties`: damage, accuracy — the one-member-per-ticket
+  doctrine's second exercise; fail-closed defaults: a threat that authors
+  nothing deals no damage and never hits). The resolution reads it through
+  `findThreatDefinition` — this module's resolver, now with a second
+  reader beside the generation rules.
+- **The capabilities resolved** — `canAttack` (the `kAttackTarget`
+  generation rule's gate) and `canRetreat` (the `kRetreatTarget` rule's
+  gate, Q1-A). Both had been waiting since SIM-039; both default false, so
+  an unauthored threat still does nothing.
+- **The retreat record** — `ThreatState.retreatFrom`, the drawer's first
+  landing: set at each attack resolution (overwritten per resolution — the
+  most recent attack wins), consumed when a `kRetreat` objective commits
+  (the decision loop's `ObjectiveStarted` subscription —
+  [decision-loop.md](decision-loop.md)). The flight itself is `kMove` —
+  shipped, no new action kind.
+- **The resolution** — the executor's fixed-order block (re-check →
+  config → the seeded hit check, the codebase's first production RNG draw
+  → damage → the producers → the retreat record → `AttackResolved` →
+  `ActionCompleted`); the full contract lives in
+  [action-execution.md](action-execution.md). A non-threat attacker fails
+  closed (`kPreconditionFailed` — unreachable via generation; the
+  generation rule's `findCharacter` target gate means a threat attacking
+  another threat is not authored).
+
+**The composition tension — RESOLVED by SIM-104 (SIM-044 Finding 2).**
+The retreat mechanism is whole end to end — record set at resolution →
+the rule fires on `canRetreat` + the record → the deterministic
+destination (the lowest-`RoomId` navigation-adjacent room of the agent's
+current room that is not the believed target's room — belief-vs-truth
+holds) → `kMove` execution → the record consumed at commit → the leaf-room
+edge (`kNoPlan`; the `kTransient` abandonment resolves the hold) — but
+SIM-044's shipped scoring favored a fresh attack candidate over the
+retreat every cycle, so the "hit-and-run" (attack, then withdraw) did not
+compose while the victim is attackable. **SIM-104 retunes the arithmetic**
+— the `kAttackTarget` priority to 0.9, the `kRetreatTarget` priority to
+1.0, and the `kRetreat` scoring row to `{1.0, 0.9, 0.7}` — **and it now
+composes**: at the turn after an attack resolves the retreat candidate
+(utility 0.755, secondary slot) clears the re-committed attack primary
+(0.67) + the 0.05 margin, so selection promotes the retreat and the
+threat withdraws; re-engagement still cycles (after the withdrawal the
+same-room premise dies; a re-acquired victim regrows an attack candidate).
+The retune is safe by gating — a `kRetreat` candidate exists ONLY after
+an attack resolution sets the record, so no attack means no retreat at
+any table values — and it is arithmetic on existing factors (no new RNG
+draws, no new stream keys). The row is high-valued because every factor
+contributes positively: under attack, withdrawal is the highest-stakes,
+most valuable goal. SIM-063 still owns the final tuning pass; the rows
+and priorities remain tunable. (The same family owned the attack-vs-
+pursuit selection margin — Finding 3 — which the same retune fixes: the
+fresh attack's 0.62 clears the pursuit primary's 0.55 + margin,
+committing first-pass. Full story: [objectives.md](objectives.md),
+*Threat generation*.)
+
+**The producers (Q2-A).** The resolution fires the psychology/relationship
+producers on a character target: fear (damage-derived signal,
+bravery-modulated) **ships and fires**; the hostility/trust deltas **fire
+too** — SIM-103 widened `applyRelationshipDelta`'s target guard to any
+live agent (`findAgent`), resolving Finding 1's inertness (see
+[psychology.md](psychology.md) and
+[relationships.md](relationships.md)). An attacked character becomes
+AFRAID (risk-damped scoring, group propagation) **and**
+hostile/distrustful toward the threat (hostility +5, trust −5 clamped —
+a no-op at the 0 floor on a neutral victim).
+
+The proposal is
+[sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md)
+(decisions D1–D10, the owner rulings Q1-A/Q2-A, the change map, the test
+plan, the follow-up index).
 
 ## Determinism
 
@@ -276,9 +384,13 @@ validate-first battery are order-independent reads.
   (capabilities, preference scales) and the resolver (`findThreatDefinition`);
   planning and movement driving landed with SIM-043 as a **domain
   completion** of the acting chain (above — no new threat-side system, the
-  shared systems widened to `AgentId`); attacks (SIM-044), hiding (SIM-045)
-  and retreat (SIM-044) are their own systems; this module ships the data
-  they read, nothing more.
+  shared systems widened to `AgentId`); attacks and retreat landed with
+  SIM-044 on the shared chain (above — no new threat-side system; this
+  module ships the data the shipped readers consume: `canAttack`/
+  `canRetreat` read by the generation rules, `ThreatProperties.attack`
+  read by the executor's resolution, `ThreatState.retreatFrom` set and
+  consumed across the resolution/commit). Hiding (SIM-045) is the next
+  reserved behaviour; this module ships the data it reads, nothing more.
 - **No scenario/blueprint authoring yet.** SIM-038's D3 ("No threats slot")
   reserved nothing for threats in the scenario format — they enter as new
   executable constructs, and the fail-closed loader covers the interim.
@@ -299,12 +411,15 @@ validate-first battery are order-independent reads.
   (decisions D1–D10, the change map, the follow-up index).
 - Proposal (SIM-042 — threat objectives): [sim-042-threat-objectives.md](../proposals/sim-042-threat-objectives.md).
 - Proposal (SIM-043 — threat planning & movement): [sim-043-threat-planning-and-movement.md](../proposals/sim-043-threat-planning-and-movement.md).
+- Proposal (SIM-044 — attacks): [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md).
 - Shared infrastructure: [characters.md](characters.md),
   [attributes.md](attributes.md), [entity-system.md](entity-system.md),
   [movement.md](movement.md), [perception.md](perception.md),
-  [knowledge.md](knowledge.md), [objectives.md](objectives.md).
+  [knowledge.md](knowledge.md), [objectives.md](objectives.md),
+  [action-execution.md](action-execution.md).
 - Code: `include/barricade/world/threat.hpp` (the contracts),
   `src/world/threat.cpp`, `src/world/character.cpp` (the resolver arms),
   `include/barricade/world/threat_objectives.hpp`,
   `src/world/threat_objectives.cpp`, `tests/test_threats.cpp`,
-  `tests/test_threat_objectives.cpp`, `tests/test_threat_planning.cpp`.
+  `tests/test_threat_objectives.cpp`, `tests/test_threat_planning.cpp`,
+  `tests/test_threat_attacks.cpp`.

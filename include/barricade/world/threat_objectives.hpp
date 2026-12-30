@@ -10,9 +10,10 @@
 /// path, the hand-off pool — typed on characters; SIM-042 widens the
 /// owner domain to \c AgentId (objective_generation.hpp's SIM-042
 /// paragraph) and adds the four threat rules: pursue, investigate
-/// disturbance, search last-known location, guard location. This module
-/// owns the threat side of that split: the walk, the kind-scoped
-/// dispatcher, the four rule bodies and the system entry. The shared
+/// disturbance, search last-known location, guard location. SIM-044
+/// appends the attack and retreat rules (the module's rule bodies grow
+/// to six). This module owns the threat side of that split: the walk,
+/// the kind-scoped dispatcher, the rule bodies and the system entry. The shared
 /// commit step (\c commitGeneratedCandidates) is composed, not
 /// duplicated — the discipline is shared, the rule sets are not
 /// (sim-042 proposal D2).
@@ -30,7 +31,7 @@
 /// consumer contract, recorded in knowledge.md's boundaries), never the
 /// perception system directly.
 ///
-/// \par The rules (sim-042 proposal D3)
+/// \par The rules (sim-042 proposal D3; SIM-044 appends the last two)
 /// \code
 /// kPursueTarget            — fresh belief, live character, believed
 ///                             HERE   → kFollow    (priority 0.7)
@@ -44,12 +45,19 @@
 /// kGuardLocation           — no fresh belief about any live
 ///                             character, canGuard
 ///                             → kStay (hold position)  (priority 0.3)
+/// kAttackTarget            — fresh belief, live character, believed
+///                             HERE, canAttack
+///                             → kAttack (strike)  (priority 0.9)
+/// kRetreatTarget           — the pending-withdrawal record present,
+///                             canRetreat
+///                             → kRetreat (withdraw) (priority 1.0)
 /// \endcode
 /// "Approach detected character" is absorbed by \c kPursueTarget (the
-/// same knowledge fact, the same output — proposal D3.1); hide and
-/// retreat defer (their trigger inputs do not exist: \c canHide's
-/// consumer is SIM-045, retreat's with its action — SIM-043/044; the
-/// house refuses dormant stubs, the SIM-020 precedent). The
+/// same knowledge fact, the same output — proposal D3.1); hide defers
+/// (\c canHide's consumer is SIM-045; the house refuses dormant stubs,
+/// the SIM-020 precedent); retreat landed whole with SIM-044 (Q1-A —
+/// its trigger is the attack resolution's pending-withdrawal record,
+/// which only exists once attacks exist). The
 /// pursue-vs-search discriminator is the **room** the belief places the
 /// character in, not the belief's age: \c updateKnowledge prunes
 /// fully-stale entries before generation runs in the same turn, so every
@@ -94,7 +102,7 @@ class WorldState; ///< The system entry takes it by reference only.
 /// threat run never clears the whole pool, which belongs to the
 /// world-wide personal run and reaps dead threats' stale entries in the
 /// meantime, hidden by \c findGeneratedCandidates' liveness filter); the
-/// four threat rules run over the threat's own definition, state and
+/// threat rules run over the threat's own definition, state and
 /// beliefs; survivors commit through \c commitGeneratedCandidates — the
 /// shared step — with \c ObjectiveSource::kInternal and the
 /// preference-scaled priority. \c kSlotsFull candidates land in the pool.

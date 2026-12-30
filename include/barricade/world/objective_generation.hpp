@@ -130,10 +130,11 @@ class WorldState; ///< Free functions below take it by reference only.
 /// Exactly one character rule is live today: \c kRemainWithGroup (D9).
 /// The character ticket's other four examples are deferred by input
 /// dependency (file-level doc, "The input gap") and are registered
-/// nowhere. SIM-042 appends the four **threat** rules below — the
-/// append pattern is the documented one (rule value, table row, dispatch
-/// line, premise case), and the completeness static_asserts fail the
-/// build at the add site if a step is missed.
+/// nowhere. SIM-042 appends the four **threat** rules below, SIM-044
+/// appends \c kAttackTarget and \c kRetreatTarget — the append pattern
+/// is the documented one (rule value, table row, dispatch line, premise
+/// case), and the completeness static_asserts fail the build at the add
+/// site if a step is missed.
 enum class GenerationRuleId {
   kRemainWithGroup, ///< Remain with the agents one currently believes are
                     ///< present — naively, \c kFollow on a freshly believed
@@ -150,6 +151,13 @@ enum class GenerationRuleId {
   kGuardLocation,   ///< Threat: guard position — \c kStay when nothing
                     ///< fresher wants the threat, gated \c canGuard
                     ///< (SIM-042).
+  kAttackTarget,    ///< Threat: attack a live character freshly believed
+                    ///< to be in the threat's own room — \c kAttack on
+                    ///< the lowest-token qualifier, gated \c canAttack
+                    ///< (SIM-044).
+  kRetreatTarget,   ///< Threat: withdraw from the entity just attacked —
+                    ///< \c kRetreat on the pending-withdrawal record's
+                    ///< target, gated \c canRetreat (SIM-044, Q1-A).
   kCount,           ///< Sentinel: never a real rule; keeps the completeness
                     ///< static_asserts below compile-checked.
 };
@@ -160,7 +168,9 @@ inline constexpr GenerationRuleId kAllGenerationRules[] = {
     GenerationRuleId::kPursueTarget,
     GenerationRuleId::kInvestigateDisturbance,
     GenerationRuleId::kSearchLastKnown,
-    GenerationRuleId::kGuardLocation};
+    GenerationRuleId::kGuardLocation,
+    GenerationRuleId::kAttackTarget,
+    GenerationRuleId::kRetreatTarget};
 
 /// \brief The number of generation rules (\c kCount as \c std::size_t) —
 /// the bound of the generative checks below.
@@ -262,7 +272,24 @@ inline constexpr GenerationRule kGenerationRules[] = {
     {GenerationRuleId::kGuardLocation,
      ObjectiveDefinition{ObjectiveType::kStay, 0.0f, 0.0f,
                          ObjectivePersistence::kPersistent},
-     0.3f}};
+     0.3f},
+    // The two SIM-044 rows, retuned by SIM-104 so the hit-and-run
+    // composes. Priorities continue the signal-freshness ordering and now
+    // clear the selection margin: a fresh attack target (0.9) beats a
+    // fresh pursuit (0.7) by more than the 0.05 switch margin, and a
+    // pending withdrawal (1.0) ranks above both. Paired with the raised
+    // kRetreat scoring row (objective_scoring.hpp), the post-swing
+    // selection commits the retreat — the threat attacks, then withdraws —
+    // instead of re-attacking every cycle. SIM-104 resolved the
+    // oscillation SIM-044 recorded here; SIM-063 owns the final tuning.
+    {GenerationRuleId::kAttackTarget,
+     ObjectiveDefinition{ObjectiveType::kAttack, 0.0f, 0.0f,
+                         ObjectivePersistence::kPersistent},
+     0.9f},
+    {GenerationRuleId::kRetreatTarget,
+     ObjectiveDefinition{ObjectiveType::kRetreat, 0.0f, 0.0f,
+                         ObjectivePersistence::kTransient},
+     1.0f}};
 
 static_assert(
     std::size(kGenerationRules) == kGenerationRuleCount,

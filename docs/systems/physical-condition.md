@@ -95,7 +95,8 @@ enrich the rule around them.
 
 `kActionConditionGated` is the declaration of **which actions the rule can
 refuse**, indexed by `ActionKind` (completeness-asserted): the physically
-exerting four — move, openDoor, closeDoor, follow — are gated; wait (the
+exerting five — move, openDoor, closeDoor, follow, attack (SIM-044 D1
+extends the exerting set with the strike) — are gated; wait (the
 timing sink) and stop (a synchronous cancel) involve no exertion and are
 never refused (SIM-032 Q2). The table lives with the rule that reads it, so
 the planner and the executor hold no kind lists of their own.
@@ -121,6 +122,7 @@ completeness-asserted):
 | `kWait` | — | recovery policy has no ticket (Q4) |
 | `kFollow` | fatigue +3 | it walks too — the same exertion as move |
 | `kStop` | — | an instantaneous cancel is no exertion |
+| `kAttack` | fatigue +3 | swinging tires (SIM-044 — the same weight as move/follow; placeholder, flagged for SIM-063). SIM-032's recorded split lands here: *damage does not tire — fatigue is the exertion channel*; the target's damage is the resolution's (SIM-044 D2), on a different agent and axis, not this table's |
 
 **Placeholders** (SIM-032 Q3, the SIM-024 D5 precedent): there are no
 existing constants to derive them from, and tuning is gameplay's call.
@@ -164,6 +166,17 @@ two-axis change is two operations, two events. The payload is
 **cause-agnostic**: an action's exertion, an attack's damage (SIM-044) and
 a scenario author's adjustment are indistinguishable on the bus — the
 producer knows, and diagnostics read the stream.
+
+**SIM-044 landed the first external damaging caller** — the negative-channel
+reservation SIM-032 recorded ("SIM-044 wants a damaging delta — that is the
+negative channel this module reserves for recovery") spent: the attack
+resolution calls `applyConditionDelta(world, target, kHealth, −damage)`
+(the single write path, verbatim). The damage is clamped ≥ 0 at the
+resolution's arithmetic site — **an attack never heals**; the signed channel
+stays SIM-051's reserved recovery channel. The write path's rules apply
+unchanged: clamp to [0, 100], event-only-on-change — a hit on an
+incapacitated target at health 0 lands at the floor: **silent** (no death —
+the clamp is the semantics, SIM-032's boundary; recovery is SIM-051).
 
 `applyActionConditionEffects(world, id, kind)` reads the effect table and
 routes each entry through the operation — the clamping and event rules are
@@ -244,9 +257,17 @@ the goal unreachable while the body refuses), a transient one is abandoned.
   shape, recorded): nothing consumes capability through the predicate
   vocabulary today, and the reservation stays honoured for **items**
   (SIM-052).
-- **No collapse mid-route.** Health 0 means incapacitated, and the rule
-  refuses exertion far above it; collapse and death are SIM-044's billing
-  (Q5/Q6 — the first ticket that produces mid-route degradation).
+- **No collapse mid-route — the gate IS the semantics** (SIM-044 D9, the
+  SIM-032 Q6 collapse ruling resolved): **no collapse mechanism ships.** A
+  leg in flight runs to completion (SIM-032 §3.7's mid-route ruling —
+  *"finishing the leg you are on while wounded makes sense; what fails is
+  the next attempt"*); the next boundary refuses exertion (health < 25 →
+  gated kinds refused — the rule is shipped, untouched), and the movement
+  system gains no condition awareness (no new `MovementInterruptReason`).
+  The overrule path (ship collapse — a condition-aware movement check) is
+  recorded in the SIM-044 proposal; it would cross the ownership boundary
+  SIM-032 deliberately avoided. Health 0 means incapacitated (no death —
+  the clamp is the semantics); the owner-death lifecycle bridge is SIM-068.
 - **No authored starting condition.** Scenario authors who want a hurt
   or tired character call `applyConditionDelta` after spawn; the
   definition side stays clean (condition is not `CharacterProperties`
@@ -272,9 +293,18 @@ identical state and event stream. No RNG, no clock.
   attaches a healthy `PhysicalCondition` at spawn, and the resolver /
   write-path guards widened to `findAgent`, so a threat tires from moving
   under the **same one rule** (no exemption branch; the rule and its
-  thresholds are untouched). Attacks and collapse remain SIM-044.
-- **SIM-044 (attacks)**: the first damage producer — attacks route through
-  `applyConditionDelta`, and SIM-044 owns collapse.
+  thresholds are untouched). SIM-044 made threats damageable through the
+  condition channel (the attack's fatigue effect tires the attacker; the
+  gate refuses attacks from a hurt body) — with the condition already
+  shipped; the character-family producers stay character-side: fear writes
+  `PsychologyState` (character-only), and SIM-103 widened the relationship
+  write path's target guard, so the attack's hostility/trust deltas fire.
+- **SIM-044 (attacks)**: landed — the first damage producer: attacks route
+  through `applyConditionDelta` (the damaging delta, above), the gate table
+  gains the `kAttack` row (true — the exerting set extended), the effect
+  table gains its +3 fatigue row, and **D9 ruled the gate IS the semantics:
+  no collapse mechanism ships** (the ruling SIM-032 Q6 deferred here — see
+  *The condition posture* above).
 - **SIM-051 (injuries/treatment)**: injuries enrich the rule's input
   (more dimensions or richer predicates); treatment is the first consumer
   of the reserved negative-delta channel.
@@ -302,7 +332,9 @@ identical state and event stream. No RNG, no clock.
 - Proposal:
   [sim-032-physical-condition.md](../proposals/sim-032-physical-condition.md),
   [sim-036-attribute-modifiers.md](../proposals/sim-036-attribute-modifiers.md)
-  (the exertion scale, D8)
+  (the exertion scale, D8),
+  [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md)
+  (the damaging caller, D9's collapse ruling)
 - Ticket: [#32 — SIM-032](https://github.com/ajare/barricade/issues/32)
 - Code: `include/barricade/world/physical_condition.hpp`,
   `src/world/physical_condition.cpp`, `src/world/character.cpp` (spawn

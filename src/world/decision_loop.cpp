@@ -308,6 +308,52 @@ void installDecisionLoop(WorldState &world) {
         target.plans().discardPlan(event.objective);
       });
 
+  // SIM-044 D7 (Q1-A): the retreat consumption — the pending-withdrawal
+  // record clears when a kRetreat objective COMMITS for a threat. The
+  // ObjectiveStarted subscription is the one hook every commit path
+  // shares: generation-direct commit (a free slot), selection commit and
+  // replacement all route through startObjective, which publishes it —
+  // the completion/abandonment subscriptions above fire too late (the
+  // debt is consumed at COMMIT, per D7: the record is present at
+  // generation and collection, consumed only at commit). Kind-guarded:
+  // the owner must resolve as a threat (the registry's try_get), the
+  // objective must carry the kRetreat type, and the record is cleared
+  // only when it still matches the committed objective's target (a
+  // record overwritten by a newer attack in between keeps its debt).
+  // Lifetime: set at the attack resolution (action_executor.cpp), cleared
+  // here at the retreat objective's start — bounded by the commit, or by
+  // the threat's death (the record dies with the entity), or by the next
+  // attack overwriting it; there is no TTL (recorded).
+  world.events().subscribe<ObjectiveStarted>(
+      [](const ObjectiveStarted &event, WorldState &target) {
+        // Latent: publish is phase-queued and insertion is synchronous
+        // within the commit, so the entry is stored at delivery (phase
+        // 5); a mid-phase resolveType<ObjectiveStarted> between the two
+        // would silently skip this clear.
+        const ObjectiveEntry *entry =
+            target.objectives().find(target, event.objective);
+        if (entry == nullptr ||
+            entry->instance.definition.type != ObjectiveType::kRetreat) {
+          return; // Not a retreat commitment: nothing to consume.
+        }
+        const RetreatTarget *retreat =
+            std::get_if<RetreatTarget>(&entry->instance.target);
+        if (retreat == nullptr) {
+          return; // Malformed (out of contract): fail closed.
+        }
+        entt::entity entity{};
+        if (!EntityRegistry::tokenToEntt(EntityId(event.owner), entity)) {
+          return; // Unresolvable owner: nothing to clear.
+        }
+        if (ThreatState *state =
+                target.entities().enttRegistry().try_get<ThreatState>(
+                    entity)) {
+          if (state->retreatFrom == retreat->entity) {
+            state->retreatFrom = EntityId{}; // Invalid: no withdrawal owed.
+          }
+        }
+      });
+
   // SIM-029 D6: the outcome records — event-derived. The events already
   // carry the complete structured payloads (the closed reason enums); the
   // subscriptions give them history in the store (the bus keeps none —

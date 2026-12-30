@@ -69,12 +69,12 @@ static_assert(std::is_trivially_copyable_v<SelectionDecision>,
               "SelectionDecision must be a plain value: decisions are "
               "compared and digested by value (AC4)");
 static_assert(
-    std::variant_size_v<AnyEvent> == 29u,
-    "the event catalog grew by exactly one (RelationshipChanged, SIM-035) "
-    "on top of PsychologyChanged (SIM-033), PhysicalConditionChanged "
-    "(SIM-032), the action lifecycle endings (SIM-027) and the plan "
-    "lifecycle six (SIM-026) — the three-place change is deliberate and "
-    "counted");
+    std::variant_size_v<AnyEvent> == 30u,
+    "the event catalog grew by exactly one (AttackResolved, SIM-044) on "
+    "top of RelationshipChanged (SIM-035), PsychologyChanged (SIM-033), "
+    "PhysicalConditionChanged (SIM-032), the action lifecycle endings "
+    "(SIM-027) and the plan lifecycle six (SIM-026) — the three-place "
+    "change is deliberate and counted");
 
 // ---------------------------------------------------------------------------
 // Comparison helpers (the bits-not-vibes discipline)
@@ -181,6 +181,10 @@ ObjectiveTarget targetFor(ObjectiveType type) {
     return PointTarget{Vec2{1.0f, 2.0f}};
   case ObjectiveType::kAvoidArea:
     return AreaTarget{Vec2{3.0f, 4.0f}, 2.0f};
+  case ObjectiveType::kAttack: // SIM-044: the new entity-targeted types.
+    return AttackTarget{EntityId{7}};
+  case ObjectiveType::kRetreat:
+    return RetreatTarget{EntityId{7}};
   case ObjectiveType::kCount:
     break;
   }

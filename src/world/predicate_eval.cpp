@@ -60,6 +60,15 @@ std::optional<Predicate> groundPredicate(PredicateKind pk,
           if (pk == PredicateKind::kKnowsAgent) {
             return Predicate{KnowsAgentPredicate{p.entity}};
           }
+          // SIM-044: the attack's position predicate and its planner-facing
+          // effect ground from the same EntityParameter (the type-matching
+          // rule — the parameter's entity IS the predicate's entity).
+          if (pk == PredicateKind::kSameRoomAs) {
+            return Predicate{SameRoomAsPredicate{p.entity}};
+          }
+          if (pk == PredicateKind::kAttacked) {
+            return Predicate{AttackedPredicate{p.entity}};
+          }
           if (pk == PredicateKind::kMoving) {
             return Predicate{MovingPredicate{}};
           }
@@ -148,12 +157,35 @@ bool holdsPredicate(const WorldState &world, AgentId agent,
           // not passable, hence "blocked" (the planner's fail-safe, mirrored
           // so both lenses agree on what "blocked" means).
           return !doorPassableAt(world, p.door);
-        } else { // KnowsAgentPredicate — the knowledge lens: belief, never
-                  // authoritative state (SIM-025's D2 rule honoured).
-                  // Slot existence is the question; staleness is the
-                  // replanning signal's business (SIM-026 D5), not this
-                  // query's.
+        } else if constexpr (std::is_same_v<T, SameRoomAsPredicate>) {
+          // SIM-044: the authoritative lens — findAgent on BOTH sides, the
+          // rooms equal; either unresolvable answers false (fail-closed).
+          // The planner's knowledge lens (the believed room) is
+          // holdsSim's, in goap_planner.cpp — the two lenses never mix.
+          const AgentState *self = findAgent(world, agent);
+          const AgentState *other = findAgent(world, p.agent);
+          return self != nullptr && other != nullptr &&
+                 self->room == other->room;
+        } else if constexpr (std::is_same_v<T, AttackedPredicate>) {
+          // SIM-044: fail-closed FALSE — no strike store exists
+          // (predicates are vocabulary, not truth; the file's own rule).
+          // The authoritative trace of an attack is the event stream
+          // (AttackResolved) plus the condition state, not a predicate.
+          (void)p;
+          return false;
+        } else if constexpr (std::is_same_v<T, KnowsAgentPredicate>) {
+          // The knowledge lens: belief, never authoritative state
+          // (SIM-025's D2 rule honoured). Slot existence is the question;
+          // staleness is the replanning signal's business (SIM-026 D5),
+          // not this query's.
           return findKnownEntity(world, agent, p.agent) != nullptr;
+        } else {
+          // Fail-closed totality (SIM-044): a predicate alternative
+          // without an authoritative rule does not compile here.
+          static_assert(sizeof(T) == 0,
+                        "holdsPredicate: unhandled predicate alternative; "
+                        "register one (SIM-027 §3.5)");
+          return false;
         }
       },
       pred);

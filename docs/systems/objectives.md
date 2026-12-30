@@ -54,12 +54,22 @@ reserved for instances).
 | `kStay` | `kNone` | `StayTarget {}` | hold position (M1: the `StayPut` order) |
 | `kInvestigate` | `kPoint` | `PointTarget { Vec2 point }` | go to a known disturbance and look around |
 | `kAvoidArea` | `kArea` | `AreaTarget { Vec2 center; float radius }` | keep out of a known or feared region |
+| `kAttack` | `kEntity` | `AttackTarget { EntityId entity }` | strike a known entity in the same room (SIM-044) |
+| `kRetreat` | `kEntity` | `RetreatTarget { EntityId entity }` | withdraw from a just-attacked entity (SIM-044) |
 
-The five kinds are the plan's M2 list. The two M1 order kinds map 1:1 onto
-them (`MoveToRoom` → `kMoveToLocation`, `StayPut` → `kStay` — orders.hpp's
-promise); `kFollow` re-enters the codebase here, as SIM-015's scoping
-decision R2 deferred it ("it re-enters as an objective type and an
-action").
+The first five kinds are the plan's M2 list. SIM-044 appended the two
+threat kinds — the enum's first additions since its founding: `kAttack`
+(**persistent** — the pursuit family's posture: a committed intent to
+attack survives plan interruption; the persistence differential handles
+the rest) and `kRetreat` (**transient** — the withdrawal beat is transient:
+a failed plan abandons it rather than sticking). Both are entity-targeted
+like `kFollow`, each with its **own distinct payload** (`AttackTarget` /
+`RetreatTarget` — the `ObjectiveTarget` variant keeps one alternative per
+*type*, so every `std::get` stays unambiguous). The two M1 order kinds map
+1:1 onto them (`MoveToRoom` → `kMoveToLocation`, `StayPut` → `kStay` —
+orders.hpp's promise); `kFollow` re-enters the codebase at SIM-017, as
+SIM-015's scoping decision R2 deferred it ("it re-enters as an objective
+type and an action").
 
 `ObjectiveType` is a closed, append-only enum and a **policy key** (the
 `KnowledgeFact` pattern): later tickets look things up by type — target
@@ -70,8 +80,14 @@ structural, not a convention.
 
 ## The type↔kind↔payload triangle
 
-Every objective type requires exactly one kind of target, and every kind has
-exactly one payload. The correspondence is **structural, not conventional**,
+Every objective type requires exactly one kind of target, and every payload
+carries exactly one kind. SIM-017 checked the correspondence as a **strict
+bijection** (no two types share a kind); SIM-044 relaxed it to a
+**coverage check** — a kind may be required by several types (`kEntity` is
+now required by `kFollow`, `kAttack` and `kRetreat`; every kind some type
+requires is carried by a payload, and every payload kind is required by a
+type — no orphan in either direction) — while each type keeps its **own
+distinct payload**. The correspondence is **structural, not conventional**,
 checked at compile time:
 
 - `kObjectiveTargetKinds` is indexed by `ObjectiveType` — one required kind
@@ -86,9 +102,9 @@ checked at compile time:
   variant's alternative order aligns with `ObjectiveType` declaration order,
   `kObjectivePayloadKinds` never drifts from the traits, and
   `kAllObjectiveTypes` holds every type exactly once in order;
-- a constexpr bijection check (`kObjectiveKindsBijective`) guarantees no two
-  types share a target kind and every kind some type requires is carried by
-  exactly one payload.
+- a constexpr coverage check (`kObjectiveKindsCovered`) guarantees no
+  orphan kind and no orphan payload in either direction (SIM-044's
+  relaxation — the strict "no two types share a kind" clause is gone).
 
 A half-wired kind — a type without a payload, a payload without a trait, a
 requirement table missing an entry, a missing or mis-registered
@@ -100,9 +116,11 @@ consumers treat the enum as an opaque policy key, so the objective manager's
 core lifecycle (SIM-019) never changes when kinds are added.
 
 `ObjectiveTarget` itself is a `PlayerOrder`-style closed `std::variant`:
-pure value data, fail-closed visits, one alternative per target kind, with
-the alternative order deliberately aligned with `ObjectiveType` declaration
-order (asserted).
+pure value data, fail-closed visits, one alternative per `ObjectiveType`
+(SIM-044: `kAttack` and `kRetreat` share the `kEntity` *kind* with
+`kFollow` but carry distinct payload types, so the alternatives stay
+distinct), with the alternative order deliberately aligned with
+`ObjectiveType` declaration order (asserted).
 
 ## The definition
 
@@ -237,6 +255,8 @@ never knowledge, never cached on the instance. The per-kind rules:
 | `kStay`            | always                                                             |
 | `kInvestigate`     | the point is finite (both coordinates)                             |
 | `kAvoidArea`       | centre finite ∧ radius finite ∧ radius > 0                         |
+| `kAttack`          | `findAgent` resolves the entity as a live **agent** (SIM-044 — the `kFollow` arm's rule mirrored exactly; the payloads are distinct, the rule is one) |
+| `kRetreat`         | `findAgent` resolves the entity as a live **agent** (SIM-044 — as `kAttack`) |
 
 The rules answer the ticket's "target destruction, target movement or
 changed conditions" explicitly:
@@ -494,13 +514,25 @@ other producer uses: commit when there's room, never overwrite.
 
 `generatePersonalObjectives(WorldState&)` and `generateThreatObjectives(WorldState&)` are phase-4 simulation systems (canonical order **#8** and **#9** — the threat walk runs immediately after the character walk, before the decision loop). Each turn they walk live agents in ascending token order and, for each, consult a constexpr table of **generation rules** — `kGenerationRules[]`, one row per `GenerationRuleId`. Each row is a complete decision: the definition to propose, the priority to commit with, and the rule id that produced it (provenance rides on every `ObjectiveCandidate`). The table is the seam the decision model will be tuned through: changing *what agents want* is a table edit plus a rule body, never a scheduler or manager change.
 
-**SIM-042 widened the table to all agents.** It now holds **five** rules under one vocabulary, but dispatch is **kind-scoped**: the character walk (`generatePersonalObjectives`, the `CharacterState` view) fires only the character rule; the threat walk (`generateThreatObjectives`, the `ThreatState` view) fires only the threat rules. The owner domain is `AgentId` (SIM-042's widening), so threats hold objectives through the same manager and the same produce → dedup → commit-or-pool discipline — `commitGeneratedCandidates`, the shared commit step both walkers compose. The character rule — `kRemainWithGroup`: *if I freshly believe a live character is in my room, I want to remain with them* (the lowest-token such character, as the total order) — outputs a `kFollow` objective. The four threat rules are documented under Threat generation below.
+**SIM-042 widened the table to all agents.** It now holds **seven** rules
+under one vocabulary (SIM-044 appended the threat's `kAttackTarget` and
+`kRetreatTarget`), but dispatch is **kind-scoped**: the character walk
+(`generatePersonalObjectives`, the `CharacterState` view) fires only the
+character rule; the threat walk (`generateThreatObjectives`, the
+`ThreatState` view) fires only the threat rules. The owner domain is
+`AgentId` (SIM-042's widening), so threats hold objectives through the same
+manager and the same produce → dedup → commit-or-pool discipline —
+`commitGeneratedCandidates`, the shared commit step both walkers compose.
+The character rule — `kRemainWithGroup`: *if I freshly believe a live
+character is in my room, I want to remain with them* (the lowest-token such
+character, as the total order) — outputs a `kFollow` objective. The six
+threat rules are documented under Threat generation below.
 
 A **per-agent overload** — `generatePersonalObjectives(WorldState&, CharacterId)` — runs the same discipline for a single character: the same rule-table consultation over that agent's own state and beliefs, with the run-start pool reset (D3) scoped to that agent's entry, so every other agent's holdings and pooled candidates are untouched. Invalid, dead or foreign owners are no-ops (the D12 liveness boundary). The scheduler registers the world-wide form; the per-agent form is the handle per-agent callers use — the blueprint editor's Generate button runs one character's rules, not everyone's. Step turn's world-wide generation is unaffected. There is deliberately **no per-threat overload** (the first-consumer rule: no threat editor surface exists yet).
 
 Appending a rule is a six-step recipe — one `GenerationRuleId` value, one `kAllGenerationRules` entry, one `kGenerationRules` row, one rule body **in the matching kind's dispatcher** (the character walk's `generateCandidates` or the threat walk's), **one `rulePremiseHolds` premise case** (SIM-021: a missed case silently excludes the rule's candidates — the fail-closed default makes the step load-bearing), and the count pin in the generation test — documented in the SIM-021 proposal (§5.1); the structural invariants (finite priorities, table covers every id, generative id order) are `static_assert`ed so the append cannot quietly break the framework.
 
-### Threat generation (SIM-042)
+### Threat generation (SIM-042; extended by SIM-044; retuned by SIM-104)
 
 `generateThreatObjectives(WorldState&)` is the threat half of the producer. Each threat consults the same rule table over its **own** `ThreatDefinition` (the capability gates and preference scales — authored data, reached through `findThreatDefinition`), its own `AgentState` (its room) and its own `KnowledgeBase`:
 
@@ -510,12 +542,88 @@ Appending a rule is a six-step recipe — one `GenerationRuleId` value, one `kAl
 | `kInvestigateDisturbance` | — | a hearing within the retention window | `kInvestigate` at the most recent heard point | 0.6 |
 | `kSearchLastKnown` | `canSearch` | a fresh belief about a live character believed **elsewhere** | `kInvestigate` at the last-known position | 0.5 |
 | `kGuardLocation` | `canGuard` | **no** fresh belief about any live character | `kStay` — hold position | 0.3 |
+| `kAttackTarget` | `canAttack` | a fresh belief about a live character believed **here**, and the believed room still equals the agent's own room | `kAttack` on the lowest-token qualifier | 0.9 |
+| `kRetreatTarget` | `canRetreat` | the pending-withdrawal record present (`ThreatState.retreatFrom`, set at each attack resolution) and its target a live character | `kRetreat` on the record's target | 1.0 |
 
-**The pursue-vs-search discriminator is the room** the belief places the character in, not the belief's age: `updateKnowledge` prunes fully-stale entries before generation runs in the same turn, so every surviving belief is fresh, and a belief in another room is what makes search fire while pursue stays silent. `factIsStale` remains the rules' freshness gate, load-bearing when per-fact windows diverge. Investigate is entity-agnostic (it reads the hearing log, so any heard disturbance fires it); pursue, search and guard read the belief index and gate on `findCharacter` — a threat will not pursue or search another threat. Guard is the **negative trigger**: what a threat wants when nothing fresher does (a threat's `kStay` is `kStay` — hold position, not flee; SIM-042 D4).
+**The pursue-vs-search discriminator is the room** the belief places the character in, not the belief's age: `updateKnowledge` prunes fully-stale entries before generation runs in the same turn, so every surviving belief is fresh, and a belief in another room is what makes search fire while pursue stays silent. `factIsStale` remains the rules' freshness gate, load-bearing when per-fact windows diverge. Investigate is entity-agnostic (it reads the hearing log, so any heard disturbance fires it); pursue, search, guard and attack read the belief index and gate on `findCharacter` — a threat will not pursue, search or attack another threat. Guard is the **negative trigger**: what a threat wants when nothing fresher does (a threat's `kStay` is `kStay` — hold position, not flee; SIM-042 D4).
+
+**SIM-044's two rules continue the signal-freshness ordering** (the two
+priorities retuned by SIM-104 — see the composition note below): a fresh
+attack target (0.9) beats a fresh pursuit (0.7), and a pending withdrawal
+(1.0) ranks above both. The attack rule mirrors `pursueTarget`'s body with
+two recorded differences: the output is the `kAttack` definition, and the
+**same-room condition is in the premise** — the attack's validity is
+position-dependent, so a candidate whose believed room has drifted from the
+agent's room is excluded at collection, no churn (pursuit's premise omits
+it deliberately: the pursuit goal — the believed room — stays meaningful
+across rooms; the objective drives the movement). The retreat rule reads
+the threat's **own** `ThreatState` (the drawer's first landing): the
+record is present at generation and collection and **consumed only at
+commit** — the decision loop's `ObjectiveStarted` subscription clears it
+when a `kRetreat` objective commits ([decision-loop.md](decision-loop.md)),
+so the premise stays consistent across the pipeline.
+
+**SIM-104 resolved the composition tension (SIM-044 Finding 2).** The
+retreat mechanism was whole end to end since SIM-044 — the attack
+resolution sets the record → the rule fires on `canRetreat` + the record
+→ the deterministic destination (the lowest-`RoomId` navigation-adjacent
+room of the agent's current room that is **not** the believed target's
+room — belief-vs-truth holds: the threat flees from where it *believes*
+the target is) → `kMove` execution → the record consumed at commit → the
+leaf-room edge (`kNoPlan{kGoalUnsatisfiable}`; the `kTransient`
+abandonment resolves the hold) — but SIM-044's shipped six-factor scoring
+favored a fresh attack candidate over the retreat every cycle, so the
+"hit-and-run" (attack, then withdraw) did NOT compose while the victim
+was attackable: the retreat executed only once attack candidates stopped
+(belief staleness, or the victim gone). **SIM-104 retunes the arithmetic
+— the `kRetreatTarget` priority to 1.0, the `kAttackTarget` priority to
+0.9, and the `kRetreat` scoring row to `{1.0, 0.9, 0.7}` (the scoring
+rows below) — and the hit-and-run composes.** The binding comparison is
+the post-swing shape: at the turn after an attack resolves, the attack
+objective is re-committed as PRIMARY (utility 0.67) while the retreat
+candidate sits in a SECONDARY slot (utility 0.755); 0.755 > 0.67 + the
+0.05 switch margin (SIM-023's hysteresis), so selection promotes the
+retreat and the threat withdraws.
+
+**Why the retune is safe — the gating.** A `kRetreat` candidate is
+generated ONLY after an attack resolution sets the `ThreatState.retreatFrom`
+record (the rule's gate: `canRetreat` + a valid record + a live character
+target), and the record is consumed when the `kRetreat` objective commits.
+No attack ⇒ no candidate ⇒ the retreat cannot win selection at ANY table
+values — the retune cannot make a threat retreat when it has not attacked.
+
+**Why the row is high-valued — the positive-contribution arithmetic.**
+Every scoring factor contributes positively (the scorer has no
+repulsion/penalty channel), so a "safe and cheap" retreat row (low
+benefit/risk/effort) would necessarily score BELOW the attack it must
+displace — benefit alone capped at 1.0 cannot reach the bar. The retreat
+row must therefore be high-valued: **under attack, withdrawal is the
+highest-stakes, most valuable goal.** That is why the row rose even
+though retreat is intuitively the "safe" option — the old `{0.3, 0.1, 0.1}`
+safety-posture shape (the `kAvoidArea` row's) is exactly what left the
+retreat under the attack it had to displace.
+
+**Re-engagement still cycles.** After the withdrawal completes (the
+record consumed, the threat in an adjacent room) the attack rule's
+same-room premise dies, so attack candidates dry up; if the retreat's plan
+fails, or the threat re-acquires the victim, a fresh attack candidate wins
+again. The hit-and-run cycles — it is not a one-shot flee.
+
+The same retune also fixes **Finding 3 — the Case-1 selection margin**:
+the sim-044 proposal's "0.8 beats 0.7 → `kAttack` commits as incumbent"
+was not what SIM-044's shipped terms produced first-pass — the attack's
+utility total (0.59) beat pursuit's (0.55), but the 0.04 advantage did not
+exceed the 0.05 margin → `kRetainPrimary`, and the attack won the pass
+after pursuit's satisfied goal ended it. With the retuned priorities the
+fresh attack (0.62) clears the held pursuit primary (0.55) + the 0.05
+margin, so the attack commits on the first pass. The retune is arithmetic
+on existing factors — no new RNG draws, no new stream keys — and **SIM-063
+still owns the final tuning pass**: the rows and priorities remain tunable
+values, now with the hit-and-run actually composing.
 
 **Capability gates degrade silently** ("permissions, never obligations" — SIM-040's posture): a rule whose flag the definition does not set produces nothing. **Preference scales** (`ThreatObjectivePreferences::priorityScale`, one per objective type, threat.hpp) multiply the row priority at production — multiplicative, so the table's relative ordering survives the scale; non-finite entries fail closed to the neutral `1.0` at the arithmetic site (SIM-042 D5). This is the knob SIM-063's archetypes tune.
 
-"Approach detected character" is absorbed by `kPursueTarget` (the same knowledge fact, the same output). Hide and retreat defer: `canHide`'s consumer is SIM-045, and retreat's trigger state does not exist yet (SIM-044 — SIM-043 Q2 ruled retreat whole-deferred, since shipping it now would be a dormant stub the no-stub doctrine forbids) — the house refuses dormant stubs. **SIM-043 wired the threat decision chain**: committed threat objectives are no longer inert — the decision loop, the action executor and the movement system now walk every agent kind (the merged `liveAgents` walk), so a threat's committed objective is collected, scored, selected, planned, executed and reconciled through the same `AgentId`-scoped chain as a character's. The four behaviours that compose out of this (pursuit, search, investigate, guard) are documented in [threats.md](threats.md) *(Planning and movement)*.
+"Approach detected character" is absorbed by `kPursueTarget` (the same knowledge fact, the same output). Hide defers: `canHide`'s consumer is SIM-045 — the house refuses dormant stubs. Retreat **landed whole with SIM-044** (owner ruling Q1-A): its trigger is the attack resolution's pending-withdrawal record, which only exists once attacks exist (SIM-043 Q2's whole-deferral is spent). **SIM-043 wired the threat decision chain**: committed threat objectives are no longer inert — the decision loop, the action executor and the movement system now walk every agent kind (the merged `liveAgents` walk), so a threat's committed objective is collected, scored, selected, planned, executed and reconciled through the same `AgentId`-scoped chain as a character's. The behaviours that compose out of this (pursuit, search, investigate, guard — and since SIM-044, attack and retreat) are documented in [threats.md](threats.md) *(Planning and movement)*.
 
 ### The commit/reject contract
 
@@ -550,8 +658,9 @@ A rule reads **only** the generating agent's own state: its `AgentState`
 (own room), its own freshness-gated `KnowledgeBase` (a belief counts
 only while its room fact is within the staleness window), its own
 holdings (the dedup gate), and — for a threat — its own
-`ThreatDefinition` (the authored capability gates and preference scales;
-that is the agent's own content, not world state). It never reads another
+`ThreatDefinition` (the authored capability gates and preference scales)
+and its own `ThreatState` (SIM-044's pending-withdrawal record — the
+threat's own runtime state, never another agent's). It never reads another
 agent's beliefs, the authoritative truth about a target's current room, or
 anything the agent has not perceived. An entity that exists but was never
 observed generates nothing; a target that has since moved is still followed
@@ -778,8 +887,9 @@ today only `kFollow` candidates carry an agent target in practice.
 The effort strain reads the condition's **worst** limitation (the max of
 the fatigue fraction and the hurt fraction — one dominant limitation
 decides the damping) and applies to the **exerting** goal types only:
-the `kExertingObjectiveTypes` table (move/follow/investigate exert;
-stay/avoid do not) is the objective-level reading of SIM-032 Q2's
+the `kExertingObjectiveTypes` table (move/follow/investigate/attack exert
+— SIM-044 extended the exerting set with the strike; stay/avoid/retreat do
+not) is the objective-level reading of SIM-032 Q2's
 exertion reasoning, and never feeds the planner's action gate. This is
 the preference half only — *feasibility* ("can the body attempt the
 action?") stays SIM-032's gates', untouched. SIM-069 corrected the
@@ -832,7 +942,15 @@ Every authored number lives in one `EvaluationTerms` aggregate — six
 factor weights (summing to 1.0, compile-checked within tolerance), one
 `PerTypeTerms` row per `ObjectiveType` (the policy-key billing:
 `objectives.md` always said scoring weights are looked up by type), and
-the three commitment values. The single tuning point is
+the three commitment values. SIM-044 appended the two threat-type rows —
+`kAttack` `{benefit 0.8, risk 0.6, effort 0.5}` (valuable, risky, costly;
+unchanged by SIM-104) and `kRetreat` `{1.0, 0.9, 0.7}` (SIM-104's retune:
+under attack, withdrawal is the highest-stakes, most valuable goal — every
+factor contributes positively, so a "safe and cheap" row would score below
+the attack it must displace; *Threat generation* above) — both
+M2-placeholder priors, flagged for SIM-063's tuning, which now tunes with
+the hit-and-run actually composing; the row-count static_asserts fail the
+build at the add site if a row is missed. The single tuning point is
 `kDefaultEvaluationTerms`, an `inline constexpr` table — *tuning is a
 table edit*, the `kGenerationRules` precedent. The scorers take terms as
 a parameter defaulting to it, so future callers (per-character
@@ -985,7 +1103,14 @@ stored, no per-agent counter exists — stickiness derives from the scores
 themselves plus the incumbent's commitment bias. The recorded
 consequence (AC1): two objectives within the margin of each other can
 never oscillate — the comparison fails in both directions (an iterated
-fixed within-margin pair is pinned).
+fixed within-margin pair is pinned). The margin's worked examples are the
+hit-and-run (SIM-104; *Threat generation* above): the retreat challenger's
+0.755 clears the re-committed attack primary's 0.67 + the 0.05 margin, so
+selection promotes the retreat — and the fresh attack's 0.62 clears the
+held pursuit primary's 0.55 + the margin, committing on the first pass
+(Finding 3, resolved by the same retune; under SIM-044's shipped terms the
+attack's 0.04 advantage over pursuit fell inside the margin and committed
+a pass late).
 
 Two commitment mechanisms stay distinct: SIM-022's `kCommitment` factor
 is a *scoring-side bias* ("what's in hand scores higher, all else
@@ -1198,7 +1323,8 @@ sequence.
 - Proposal (SIM-023): [sim-023-decision-selection.md](../proposals/sim-023-decision-selection.md)
 - Proposal (SIM-028 — integration): [sim-028-integration.md](../proposals/sim-028-integration.md)
 - Proposal (SIM-042 — threat objectives): [sim-042-threat-objectives.md](../proposals/sim-042-threat-objectives.md)
+- Proposal (SIM-044 — attacks): [sim-044-threat-attacks.md](../proposals/sim-044-threat-attacks.md)
 - Tickets: [SIM-017 — #17](https://github.com/ajare/barricade/issues/17), [SIM-018 — #18](https://github.com/ajare/barricade/issues/18), [SIM-019 — #19](https://github.com/ajare/barricade/issues/19), [SIM-020 — #20](https://github.com/ajare/barricade/issues/20), [SIM-021 — #21](https://github.com/ajare/barricade/issues/21), [SIM-022 — #22](https://github.com/ajare/barricade/issues/22), [SIM-023 — #23](https://github.com/ajare/barricade/issues/23)
 - Plan: `docs/survival_simulation_implementation_plan.md` §M2
 - Headers: `include/barricade/world/objective.hpp`, `include/barricade/world/objective_instance.hpp`, `include/barricade/world/objective_manager.hpp`, `include/barricade/world/objective_generation.hpp`, `include/barricade/world/objective_candidates.hpp`, `include/barricade/world/objective_scoring.hpp`, `include/barricade/world/objective_selection.hpp`, `include/barricade/world/threat_objectives.hpp`
-- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`, `tests/test_objective_selection.cpp`, `tests/test_threat_objectives.cpp`
+- Tests: `tests/test_objective_definitions.cpp`, `tests/test_objective_instances.cpp`, `tests/test_objective_manager.cpp`, `tests/test_objective_generation.cpp`, `tests/test_objective_candidates.cpp`, `tests/test_objective_scoring.cpp`, `tests/test_objective_selection.cpp`, `tests/test_threat_objectives.cpp`, `tests/test_threat_attacks.cpp`

@@ -30,6 +30,7 @@
 #include <map>
 #include <optional>
 #include <queue>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -52,13 +53,18 @@ struct DoorRefLess {
 
 /// \brief The planner's model of the world after a candidate sequence:
 /// the agent's room (functional — SIM-024's structural rule: one room,
-/// replacement is the only removal), the moving flag, and door
+/// replacement is the only removal), the moving flag, door
 /// passability **overrides only** (absent entries evaluate against live
-/// state — the simulated state stays small regardless of blueprint size).
+/// state — the simulated state stays small regardless of blueprint size),
+/// and SIM-044's struck-entity set (the kAttack effect's resolution
+/// point — the doors map's pattern: ordered, deterministic).
 struct SimState {
   RoomId room;
   bool moving = false;
   std::map<DoorRef, bool, DoorRefLess> doors;
+  std::set<EntityId> struck; ///< Entities this sequence has attacked
+                             ///< (kAttack's +kAttacked effect; ordered —
+                             ///< the determinism rule).
 };
 
 /// \brief Lexicographic map comparison: \c std::map's relational operators
@@ -84,7 +90,11 @@ bool doorsLess(const std::map<DoorRef, bool, DoorRefLess> &a,
 bool operator<(const SimState &a, const SimState &b) noexcept {
   if (a.room != b.room) return a.room < b.room;
   if (a.moving != b.moving) return a.moving < b.moving;
-  return doorsLess(a.doors, b.doors);
+  if (doorsLess(a.doors, b.doors)) return true;
+  if (doorsLess(b.doors, a.doors)) return false;
+  // SIM-044: the struck set compares after the doors (std::set ships a
+  // lexicographic operator< — EntityId has one, ids.hpp).
+  return a.struck < b.struck;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,8 +219,9 @@ bool simPassable(const PlanningContext &ctx, const SimState &sim,
 /// agree on "at a door" by construction.
 
 /// \brief Evaluate one grounded predicate against the simulated state.
-/// The fail-closed visit is exhaustive: a seventh predicate alternative
-/// does not compile here (the closed-sum discipline).
+/// The fail-closed visit is exhaustive: a predicate alternative without
+/// an arm does not compile here (the closed-sum discipline, extended by
+/// SIM-044's two new alternatives — the final else static_asserts).
 bool holdsSim(const PlanningContext &ctx, const SimState &sim,
               const Predicate &p) {
   return std::visit(
@@ -226,10 +237,30 @@ bool holdsSim(const PlanningContext &ctx, const SimState &sim,
           return simPassable(ctx, sim, pred.door);
         } else if constexpr (std::is_same_v<T, DoorBlockedPredicate>) {
           return !simPassable(ctx, sim, pred.door);
-        } else { // KnowsAgentPredicate — the knowledge lens: belief or
-                 // nothing, never authoritative state (D2).
+        } else if constexpr (std::is_same_v<T, SameRoomAsPredicate>) {
+          // SIM-044's knowledge lens: the entity's BELIEVED room equals
+          // the simulated room; unknown or roomless belief answers false
+          // (fail-closed — the information boundary is structural: the
+          // planner never reads another agent's authoritative position).
+          const KnownEntity *known =
+              findKnownEntity(ctx.world, ctx.planner, pred.agent);
+          return known != nullptr && known->lastKnownRoom.valid() &&
+                 known->lastKnownRoom == sim.room;
+        } else if constexpr (std::is_same_v<T, AttackedPredicate>) {
+          // SIM-044: the struck set — kAttack's planner-facing effect.
+          return sim.struck.count(pred.target) > 0;
+        } else if constexpr (std::is_same_v<T, KnowsAgentPredicate>) {
+          // The knowledge lens: belief or nothing, never authoritative
+          // state (D2).
           return findKnownEntity(ctx.world, ctx.planner, pred.agent) !=
                  nullptr;
+        } else {
+          // Fail-closed totality (SIM-044): a predicate alternative
+          // without a simulated rule does not compile here.
+          static_assert(sizeof(T) == 0,
+                        "holdsSim: unhandled predicate alternative; "
+                        "register one (SIM-025 §3.2)");
+          return false;
         }
       },
       p);
@@ -279,7 +310,7 @@ bool preconditionsHold(const PlanningContext &ctx, const SimState &sim,
 /// polarity updates the same boolean — open's \c {+kDoorPassable,
 /// −kDoorBlocked} agree, close's mirror agrees). Ungroundable effects are
 /// skipped (fail-closed, as above); \c kAtDoor and \c kKnowsAgent carry no
-/// declared effects in M2.
+/// declared effects, and SIM-044's \c kAttacked lands on the struck set.
 void applyEffects(SimState &sim, ActionKind kind, const ActionParameter &param) {
   for (const ActionEffect &eff :
        kActionEffects[static_cast<std::size_t>(kind)]) {
@@ -296,8 +327,16 @@ void applyEffects(SimState &sim, ActionKind kind, const ActionParameter &param) 
             sim.doors[pred.door] = (eff.polarity == EffectPolarity::kAdd);
           } else if constexpr (std::is_same_v<T, DoorBlockedPredicate>) {
             sim.doors[pred.door] = (eff.polarity != EffectPolarity::kAdd);
+          } else if constexpr (std::is_same_v<T, AttackedPredicate>) {
+            // SIM-044: the struck set — kAttack's declared effect.
+            if (eff.polarity == EffectPolarity::kAdd) {
+              sim.struck.insert(pred.target);
+            } else {
+              sim.struck.erase(pred.target);
+            }
           }
-          // AtDoor / KnowsAgent: no declared effects; nothing to do.
+          // AtDoor / KnowsAgent / SameRoomAs: no declared effects;
+          // nothing to do.
         },
         *grounded);
   }
@@ -416,7 +455,8 @@ PlanResult noPlan(NoPlanReason reason) {
 // ---------------------------------------------------------------------------
 
 /// \brief The per-invocation search state: the context, the mapped goal,
-/// and the follow goal's knowledge dependencies (the assumption record).
+/// and the goal-bound entity's knowledge dependencies (the assumption
+/// record — the entity slot, shared by kFollow and SIM-044's kAttack).
 struct Search {
   const PlanningContext &ctx;
   std::vector<Predicate> goal;
@@ -435,8 +475,9 @@ struct Search {
   explicit Search(const PlanningContext &c) : ctx(c) {}
 
   /// \brief The assumption set for a successful plan: the knowledge the
-  /// plan rests on. M2 emits the follow goal's entity belief; physical
-  /// dependencies are world-lens constraints, not assumptions (D8).
+  /// plan rests on. M2 emits the goal-bound entity's belief (follow, and
+  /// SIM-044's attack); physical dependencies are world-lens constraints,
+  /// not assumptions (D8).
   std::vector<Assumption> assumptions() const {
     std::vector<Assumption> out;
     if (haveFollowEntity) {
@@ -620,9 +661,11 @@ PlanResult runSearch(Search &search) {
         break;
       }
       case ActionParameterKind::kEntity: {
-        // The goal's entity — one candidate; kKnowsAgent gates it (§3.3).
-        // Non-follow goals produce no candidates: follow binding is
-        // goal-driven in M2's provisional semantics.
+        // The goal-bound entity — one candidate; kKnowsAgent gates it (§3.3).
+        // The binding is goal-driven (M2's provisional semantics) and shared
+        // by kFollow and SIM-044's kAttack: a kind the goal does not consume
+        // still grounds here, but its branch is strictly costlier with no
+        // goal progress, so uniform-cost search never pops it into the plan.
         if (search.haveFollowEntity) {
           if (auto stop =
                   tryStep(EntityParameter{search.followEntity}, def.estimatedCost)) {
@@ -739,6 +782,78 @@ PlanResult GOAPPlanner::plan(const PlanningContext &context) {
     // The vocabulary deferral (D5): no predicate expresses "outside the
     // area"; the deferral is named in the result, not silent.
     return noPlan(NoPlanReason::kGoalUnsupported);
+  }
+  case ObjectiveType::kAttack: {
+    if (!std::holds_alternative<AttackTarget>(context.target)) {
+      return invalidContext(InvalidContextReason::kTargetMismatch);
+    }
+    const EntityId entity = std::get<AttackTarget>(context.target).entity;
+    // Knowledge-gated like kFollow: the target must be known with a
+    // valid believed room — unknown is a plan-level truth (D7), not
+    // malformed input (the kFollow precedent).
+    const KnownEntity *belief =
+        findKnownEntity(context.world, context.planner, entity);
+    if (belief == nullptr || !belief->lastKnownRoom.valid()) {
+      PlanResult result = noPlan(NoPlanReason::kGoalUnsatisfiable);
+      result.diagnostics.entity = entity;
+      return result;
+    }
+    // SIM-044: the goal is kAttack's own effect — the search grounds
+    // kAttack(entity) (its preconditions read the knowledge lens: the
+    // belief holds, the believed room equals the simulated room) and
+    // the +kAttacked effect satisfies it. The entity binding rides the
+    // follow-entity slot — the search's one kEntity binding (the
+    // goal-driven binding's provisional semantics, §3.3) — and the
+    // assumption records the belief the mapping consulted, exactly as
+    // kFollow does (the stale-assumption replan then guards the
+    // attack's position premise).
+    search.haveFollowEntity = true;
+    search.followEntity = entity;
+    search.followBelievedRoom = belief->lastKnownRoom;
+    search.goal.push_back(Predicate{AttackedPredicate{entity}});
+    break;
+  }
+  case ObjectiveType::kRetreat: {
+    if (!std::holds_alternative<RetreatTarget>(context.target)) {
+      return invalidContext(InvalidContextReason::kTargetMismatch);
+    }
+    const EntityId retreatEntity =
+        std::get<RetreatTarget>(context.target).entity;
+    // SIM-044 D7's destination policy: the LOWEST-RoomId
+    // navigation-adjacent room of the agent's current room that is NOT
+    // the target's believed room (deterministic — the (distance,
+    // RoomId) tie-break posture's RoomId ordering; belief-vs-truth
+    // holds: the threat flees from where it BELIEVES the target is).
+    // A null/invalid belief forbids no room.
+    RoomId forbidden;
+    bool haveForbidden = false;
+    if (const KnownEntity *belief =
+            findKnownEntity(context.world, context.planner, retreatEntity)) {
+      if (belief->lastKnownRoom.valid()) {
+        forbidden = belief->lastKnownRoom;
+        haveForbidden = true;
+      }
+    }
+    RoomId destination;
+    bool found = false;
+    for (const NavigationEdge &edge : context.nav.edges(agent->room)) {
+      if (haveForbidden && edge.to == forbidden) {
+        continue; // The target's room: not a destination.
+      }
+      if (!found || edge.to < destination) {
+        destination = edge.to;
+        found = true;
+      }
+    }
+    if (!found) {
+      // The leaf-room edge: no adjacent room qualifies → fail-closed,
+      // honest (the kTransient abandonment resolves the hold, D7).
+      PlanResult result = noPlan(NoPlanReason::kGoalUnsatisfiable);
+      result.diagnostics.entity = retreatEntity;
+      return result;
+    }
+    search.goal.push_back(Predicate{InRoomPredicate{destination}});
+    break;
   }
   default:
     // kCount — the sentinel answers fail-closed, as an unsupported goal.

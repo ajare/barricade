@@ -153,9 +153,27 @@ extends it again: `RelationshipChanged` carries `{holder, target,
 dimension, before, after}` — published by the relationship module's single
 write path on each delta that actually moved a value (a clamped no-op
 publishes nothing), cause-agnostic: a scenario author's adjustment,
-attack-driven hostility (SIM-044) and cooperation-driven trust (SIM-049)
+attack-driven hostility (SIM-044 — wired at the attack resolution and
+firing since SIM-103 widened the write path's target guard; see
+[relationships.md](relationships.md)) and cooperation-driven trust (SIM-049)
 are indistinguishable here
-([relationships.md](relationships.md)).
+([relationships.md](relationships.md)). The attack payload (SIM-044)
+extends it once more — the **thirtieth** event, the variant grown 29 → 30
+through the same three-place change: `AttackResolved` carries
+`{attacker, target, hit, damage}` — the attack's **own** record beside the
+generic channels (`Action*` carries the actor, not the target;
+`PhysicalConditionChanged` carries the target, not the cause — its
+cause-agnosticism is doctrine; the SIM-040 `ThreatDetected` precedent: a
+domain occurrence gets its own record). Published by the executor's
+resolution block at a `kAttack` completion, after the resolution's writes
+(damage, the producers, the retreat record) and before `ActionCompleted`
+(the door precedent: the world change precedes the lifecycle event).
+**Misses publish too** (`hit` = false, damage 0 — the attack resolved);
+failures ride `ActionFailed`'s closed key and never reach this event. The
+payload is `AgentId`-domain (the executor's domain — a threat attacks and
+a character is attacked by generation; the concrete kinds are recoverable
+through `findThreat`/`findCharacter`, the upcast doctrine)
+([action-execution.md](action-execution.md)).
 
 Payload ids are **data, not live tokens**: an `EntityDestroyed` payload's
 id no longer resolves in the registry. Handlers treat every field as a
