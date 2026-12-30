@@ -62,6 +62,16 @@
 ///   outcome records, event-derived (D6): the closed reason enums the
 ///   pipeline already publishes, now with history.
 ///
+/// \par Character-keyed store (SIM-042 D6, stands under SIM-043)
+/// The store is keyed by \c CharacterId and records characters only. SIM-043
+/// widened the decision loop's walk to every agent kind, but the diagnostic
+/// appends (\c kHold, \c kSelection, \c kPlanReconciliation) and the outcome
+/// subscriptions are kind-guarded: a **threat's** unit of work runs selection
+/// and reconciliation **unrecorded**. This is the first-consumer rule (SIM-042
+/// D6) — the store serves the character why-log demand that exists, with no
+/// speculative threat surface. SIM-066 is the named ticket if a threat
+/// why-log demand lands.
+///
 /// \par Bounds and determinism
 /// Per-agent rings, capped at \c kDefaultDiagnosticRecordCap records each
 /// (oldest evicted): memory is bounded without any purge mechanism, and a

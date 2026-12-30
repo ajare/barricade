@@ -132,24 +132,27 @@ always-present-never-detached discipline of the character spawn:
 |---|---|---|
 | `ThreatState` | ✅ | kind marker + definition reference |
 | `AgentState` | ✅ | standalone location (the `findAgent` reserved shape) |
-| `MovementState` | ✅ | idle (SIM-012 R1); SIM-043 drives threat movement |
+| `MovementState` | ✅ | idle (SIM-012 R1); **SIM-043 drives threat movement** (the merged movement walk reaches it through the agent-scoped `findMovement`/`startMovement`) |
 | `Senses` | ✅ | mapped from the authored `ThreatSenses` at spawn (SIM-040 D6 — fail-closed per sense; empty when nothing is authored; always attached, never detached) |
 | `KnowledgeBase` | ✅ | empty at spawn (SIM-014); the shipped M1 pipeline fills it as the threat observes (*Perceptually live from spawn*, below); SIM-041's content is read-side — `recentHearings` surfaces the threat's heard disturbances from the log, with no new storage (SIM-041 D1/D2) |
+| `PhysicalCondition` | ✅ | **healthy at spawn (SIM-043 Q1-A)** — the condition gate's landing: `spawnThreat` attaches `PhysicalCondition::healthy()`, and the agent-scoped `applyConditionDelta`/`applyActionConditionEffects` (widened `CharacterId`→`AgentId`) now reach it, so a threat tires from moving (+fatigue per `kMove`/`kFollow`, strength-scaled) and the gate refuses gated kinds at fatigue ≥ 90. No recovery until SIM-051. |
 
-The character-family runtime components are **deliberately absent**:
+The remaining character-family runtime components are **deliberately absent**:
 
-- **`PhysicalCondition`** — the module's write path is character-kind-guarded
-  and no M4 ticket requires a damageable threat. The fail-closed resolver
-  answers null (exactly what
-  [physical-condition.md](physical-condition.md)'s overload anticipated —
-  "SIM-039's threats are the first entity kind that could lack" the
-  component). **Named revisit: SIM-044** — if threats become damageable,
-  that ticket extends the guard and attaches condition then.
 - **`PsychologyState`** — fear is character-side (SIM-033); threat retreat
-  is behaviour (SIM-042), not emotion.
+  is behaviour (SIM-044), not emotion. The fail-closed resolver answers null.
 - **`RelationshipMap`** — `applyRelationshipDelta`'s holder guard is
   `CharacterState`-only; unreachable for threats without a module change no
-  M4 ticket asks for.
+  M4 ticket asks for. The fail-closed resolver answers null.
+- **`PersonalityState`** — threats carry no personality; `findPersonalityDefinition`
+  answers null (the correct answer, not a gap).
+
+`PhysicalCondition` was the exception that SIM-043 closed: SIM-039 left it
+absent (the module's write path was character-kind-guarded and no M4 ticket
+then required a condition-carrying threat — the named revisit was SIM-044).
+Q1-A ruled the other way — the condition gate is one rule, and widening the
+acting chain to `AgentId` (SIM-043's whole point) makes the threat's fatigue
+fall out of the existing effect path rather than a threat-specific branch.
 
 **Perceptually live from spawn.** The shipped M1 perception and knowledge
 systems are component-based, not kind-based: `updatePerception` collects
@@ -160,12 +163,13 @@ spawn — observations flow into its `KnowledgeBase`, and a threat that
 detects a character also emits `ThreatDetected` (the recognition channel;
 SIM-040 D8). The `Observation` record shape was built with threats in
 mind: its observer/observed are `EntityId`s that "survive threats and
-world objects without change". Every *acting* system (decision loop,
-movement, psychology) stays character-guarded until SIM-043+; detection
-remains detection — no selection, no pursuit. SIM-039's original
-"same-room observer from day one" consequence is now authored-driven: a
-threat that authors no senses observes nothing (the fail-closed half of
-the mapping).
+world objects without change". Detection remains detection on its own — what
+SIM-043 added is the *acting* half: the decision loop, movement and the
+action executor now walk every agent kind, so a threat's generated
+objectives are selected, planned and executed (see *Planning and movement
+(SIM-043)*, below). SIM-039's original "same-room observer from day one"
+consequence is now authored-driven: a threat that authors no senses observes
+nothing (the fail-closed half of the mapping).
 
 ## Resolvers: one signature, both kinds
 
@@ -180,7 +184,8 @@ that:
 | `findSenses` | the component | none (component-based) |
 | `findThreatDefinition` | `ThreatState` → catalog → the `ThreatDefinition` (SIM-042 — the `findPersonalityDefinition` precedent, resolving the definition the generation rules read) | the SIM-042 addition |
 | `findPersonalityDefinition` | `nullptr` — threats carry no personality | none — the correct answer, not a gap |
-| `findPhysicalCondition` / psychology / relationship | `nullptr` — fail-closed | none |
+| `findPhysicalCondition` | the **healthy** condition (SIM-043 Q1-A — `spawnThreat` attaches it; the resolver guard widened `CharacterState`→`findAgent`) | the SIM-043 change |
+| psychology / relationship | `nullptr` — fail-closed | none |
 
 ## Objective generation (SIM-042)
 
@@ -194,9 +199,61 @@ a heard disturbance, or search a last-known position) and `kStay` (guard)
 candidates that commit through the shared objective manager (owner domain
 `AgentId`). The full rule table, the pursue-vs-search room discriminator and
 the preference arithmetic live in [objectives.md](objectives.md); this module
-ships the **data** they read and the **resolver** that reaches it. Committed
-threat objectives are inert until SIM-043 wires the threat decision chain —
-no consumer reads a threat holding yet.
+ships the **data** they read and the **resolver** that reaches it. (SIM-042
+left committed threat objectives inert — no consumer read a threat holding
+yet; SIM-043 wires the threat decision chain, below.)
+
+## Planning and movement (SIM-043)
+
+SIM-043 is a **domain completion**, not new behaviour: the acting chain —
+objective selection, GOAP planning, action execution and movement — was
+widened from `CharacterId` to `AgentId`, so threats run the *same* decision
+pipeline as characters through the *same* systems. No new canonical system
+(the order stays ten), no new `ActionKind`, no new event type. `CharacterId`
+and `ThreatId` call sites compile unchanged by implicit upcast to `AgentId`
+/ `EntityId` (SIM-001 static polymorphism; no downcast exists).
+
+What ships, in terms of this module's data:
+
+- **The merged walk.** The systems that used to walk `liveCharacters`
+  (movement, the action executor, the decision loop) now collect **both**
+  `registry.view<CharacterState>()` and `registry.view<ThreatState>()` into
+  one `std::vector<AgentId>`, `std::sort`ed into global ascending token order
+  — door crossings serialise across kinds, and the determinism argument is
+  unchanged (the token order is the total order).
+- **The four behaviours, zero new machinery.** Each is a data-driven
+  composition of the existing rules and actions:
+  - *pursuit* — `kPursueTarget` → `kFollow` on a character believed in the
+    threat's room. The planner's `kFollow` goal is the believed room, so a
+    same-room pursuit is already satisfied → an **empty plan that completes
+    immediately** (the threat is already with the target); real movement is
+    the search case below.
+  - *search* — `kSearchLastKnown` (gated `canSearch`) → `kInvestigate` at
+    the believed `lastKnownPosition`; the planner resolves the containing
+    room and plans a `kMove`, so the threat **walks to the room it believes
+    the character was in**. Belief-vs-truth holds structurally: the plan
+    targets the believed room, never the authoritative position.
+  - *investigate* — `kInvestigateDisturbance` → `kInvestigate` at a heard
+    point (the hearing rule), same `kMove` composition.
+  - *guard* — `kGuardLocation` (gated `canGuard`) → `kStay` → an empty plan
+    (the two-turn commit-then-complete cycle).
+  - **Hide defers to SIM-045** (`canHide` stays unread); **retreat defers to
+    SIM-044** (`canRetreat` — Q2: shipping it now would be a dormant stub,
+    which the no-stub doctrine forbids).
+- **The condition gate (Q1-A).** Because `spawnThreat` attaches a healthy
+  `PhysicalCondition` and the effect path is agent-scoped, a threat tires
+  from moving (+3 fatigue per `kMove`/`kFollow`, strength-scaled) and the
+  single gate rule refuses gated kinds at fatigue ≥ 90 (~30 move actions).
+  No recovery until SIM-051. This is the existing rule and the existing
+  thresholds — the ticket widened the guard, it did not touch the rule.
+- **Diagnostics stay character-keyed.** SIM-042 D6 stands (the first-consumer
+  rule): a threat's unit of work runs selection + reconciliation **unrecorded**
+  in the decision diagnostics store. SIM-066 is the named ticket if a threat
+  why-log demand lands.
+
+The proposal is
+[sim-043-threat-planning-and-movement.md](../proposals/sim-043-threat-planning-and-movement.md)
+(decisions D1–D8, the change map, the §8 implementation record).
 
 ## Determinism
 
@@ -217,16 +274,22 @@ validate-first battery are order-independent reads.
   generation landed with SIM-042 on the **generation** layer
   ([objectives.md](objectives.md)) — this module ships the data it reads
   (capabilities, preference scales) and the resolver (`findThreatDefinition`);
-  planning and movement driving (SIM-043), attacks (SIM-044), hiding
-  (SIM-045) are their own systems; this module ships the data they read,
-  nothing more.
+  planning and movement driving landed with SIM-043 as a **domain
+  completion** of the acting chain (above — no new threat-side system, the
+  shared systems widened to `AgentId`); attacks (SIM-044), hiding (SIM-045)
+  and retreat (SIM-044) are their own systems; this module ships the data
+  they read, nothing more.
 - **No scenario/blueprint authoring yet.** SIM-038's D3 ("No threats slot")
   reserved nothing for threats in the scenario format — they enter as new
   executable constructs, and the fail-closed loader covers the interim.
   Authoring arrives with SIM-046's encounter (or a format-extension ticket).
-- **No movement-system generalisation.** `setLocation` stays
-  character-guarded; how SIM-043's threat movement reaches
-  `setThreatLocation` (generalise vs threat arm) is SIM-043's decision.
+- **Movement is generalised, location mutation is not.** SIM-043 made the
+  movement *system* agent-scoped (the merged walk drives `startMovement` /
+  `findMovement` for both kinds, dispatching the position write to
+  `setLocation` or `setThreatLocation` by kind). But `setLocation` and
+  `setThreatLocation` remain the two kind-guarded mutation paths — the
+  generalisation is in the walk and the query, not a single kind-agnostic
+  setter.
 - **State types are inert data.** No method runs the simulation; spawning,
   location mutation and queries are free functions taking `WorldState&`.
 
@@ -235,6 +298,7 @@ validate-first battery are order-independent reads.
 - Proposal: [sim-039-threat-definitions.md](../proposals/sim-039-threat-definitions.md)
   (decisions D1–D10, the change map, the follow-up index).
 - Proposal (SIM-042 — threat objectives): [sim-042-threat-objectives.md](../proposals/sim-042-threat-objectives.md).
+- Proposal (SIM-043 — threat planning & movement): [sim-043-threat-planning-and-movement.md](../proposals/sim-043-threat-planning-and-movement.md).
 - Shared infrastructure: [characters.md](characters.md),
   [attributes.md](attributes.md), [entity-system.md](entity-system.md),
   [movement.md](movement.md), [perception.md](perception.md),
@@ -243,4 +307,4 @@ validate-first battery are order-independent reads.
   `src/world/threat.cpp`, `src/world/character.cpp` (the resolver arms),
   `include/barricade/world/threat_objectives.hpp`,
   `src/world/threat_objectives.cpp`, `tests/test_threats.cpp`,
-  `tests/test_threat_objectives.cpp`.
+  `tests/test_threat_objectives.cpp`, `tests/test_threat_planning.cpp`.

@@ -67,12 +67,15 @@
 /// and event streams (pinned by the two-run test).
 ///
 /// \par Scope boundaries
-/// No selection, no planning, no movement, no sweep for threats — a
-/// committed threat objective is inert until SIM-043's chain consumes
-/// it (proposal D6). No diagnostics (the store is character-keyed).
-/// No per-threat generation overload (the first-consumer rule — no
-/// threat editor surface exists). This header cannot name a scoring,
-/// plan, action or scheduler type (the include list makes it so).
+/// This module **generates**: no selection, no planning, no movement, no
+/// sweep for threats. Committed threat objectives are consumed by the
+/// decision loop's chain since SIM-043 (the same agent-scoped chain as
+/// characters — the inert gap SIM-042 D6 named is closed); this header
+/// stays generation-only (the include list makes it so — it cannot name a
+/// scoring, plan, action or scheduler type). No diagnostics (the store is
+/// character-keyed; a threat's work runs unrecorded). No per-threat
+/// generation overload (the first-consumer rule — no threat editor surface
+/// exists).
 
 #include "barricade/world/objective_generation.hpp"
 

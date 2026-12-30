@@ -8,7 +8,7 @@
 /// The M2 decision chain's last mile. SIM-025 turns a committed objective
 /// into a \c Plan; SIM-026 gives the plan a lifecycle (\c ManagedPlan);
 /// this header is where a plan step stops being a ledger entry and becomes
-/// a **world operation**: the executor reads each character's committed
+/// a **world operation**: the executor reads each agent's committed
 /// pursuit, validates the next step against authoritative state, runs the
 /// kind's mapped operation, tracks its progress and duration, applies the
 /// kind's effects at their recorded resolution points, and reports every
@@ -24,7 +24,7 @@
 /// - \c ActionExecutor — a manager held **by value** inside \c WorldState
 ///   (the \c ObjectiveManager/\c PlanManager precedent), reached through
 ///   \c WorldState::executions(). It owns the in-flight records (one slot
-///   per character), issues no ids (the character token is the key), and
+///   per agent), issues no ids (the agent token is the key), and
 ///   exposes const \c find plus the one caller-facing operation
 ///   \c interruptAction. The handler-facing stamp entry points are private
 ///   (friend: \c installActionExecutor) — the record is the executor's own
@@ -36,21 +36,22 @@
 ///   **finalized** movement facts.
 ///
 /// \par Which plan runs (D3)
-/// Per turn, per character: the **primary** slot of the objective holding →
+/// Per turn, per agent: the **primary** slot of the objective holding →
 /// the objective is \c kActive → its managed plan is \c kEngaged with steps
-/// remaining. That plan's step at \c currentStep is the character's current
+/// remaining. That plan's step at \c currentStep is the agent's current
 /// step. Secondaries **never execute** (the slot semantics are the ruling —
 /// commitment is the permission to pursue); the executor does not even read
 /// them. No primary / suspended / no plan / interrupted / failed /
-/// completed → the character does nothing this turn.
+/// completed → the agent does nothing this turn.
 ///
 /// \par The per-turn shape (D4, D5)
-/// \c updateActions processes every live character in ascending token order
-/// (explicit sort — the SIM-012 rule), at most **one transition per
-/// character per turn** (start **or** consume **or** clear — never two). A
-/// character with an in-flight record consumes it (timed kinds by elapsed
-/// duration; delegated kinds by the movement-outcome stamp); a character
-/// without one runs the start pipeline on its current step: satisfaction
+/// \c updateActions processes every live agent in ascending token order
+/// (explicit sort — the SIM-012 rule; SIM-043: characters and threats
+/// merge into one sorted walk), at most **one transition per
+/// agent per turn** (start **or** consume **or** clear — never two). An
+/// agent with an in-flight record consumes it (timed kinds by elapsed
+/// duration; delegated kinds by the movement-outcome stamp); an
+/// agent without one runs the start pipeline on its current step: satisfaction
 /// check (skip = \c advanceStep, no action events) → registry → door
 /// resolution → preconditions against **authoritative** state → route
 /// (delegated kinds) → commit (\c ActionStarted). Any failure after the
@@ -86,7 +87,7 @@
 ///
 /// \par Determinism
 /// Ascending token order; fixed check orders (first failure wins); ordered
-/// \c std::map storage keyed by \c CharacterId; no RNG; no clock reads
+/// \c std::map storage keyed by \c AgentId; no RNG; no clock reads
 /// beyond the world's simulation time; handler stamps are order-independent;
 /// the one-turn lag is uniform. The same setup plus the same operation
 /// journal yields identical state and an identical event stream.
@@ -97,9 +98,10 @@
 /// and the failure bridge's abandon runs inside \c failPlan, SIM-026 D9).
 /// No self-invoked policy (no auto-replan, no auto-suspend;
 /// \c interruptAction is caller-driven). No \c ActionInstanceId (one slot
-/// per character makes \c (ActionId, CharacterId) unambiguous — D2). Full
-/// follow-tracking, threat execution and resource actions are dated to
-/// SIM-028/039/032+ (§3.16's recipes). The header includes no
+/// per agent makes \c (ActionId, AgentId) unambiguous — D2, extended to the
+/// agent domain in SIM-043). Full follow-tracking and resource actions are
+/// dated to SIM-028/032+ (§3.16's recipes); threat execution landed with
+/// SIM-043 (the chain's domain completion). The header includes no
 /// \c events.hpp, no planner, no \c world_state.hpp (the include discipline
 /// is \c plan_manager.hpp's: vocabulary in the header, the catalog and the
 /// evaluation surface in the \c .cpp, \c WorldState forward-declared).
@@ -122,7 +124,7 @@ class WorldState; ///< Methods below take it by reference only.
 // The in-flight record (D1, D2)
 // ---------------------------------------------------------------------------
 
-/// \brief One action being run by one character: the executor's in-flight
+/// \brief One action being run by one agent: the executor's in-flight
 /// record.
 ///
 /// A plain aggregate (the \c ManagedPlan precedent, \c is_aggregate
@@ -131,10 +133,11 @@ class WorldState; ///< Methods below take it by reference only.
 /// step's binding), \c startedAt (a \c SimTimePoint from the world's
 /// clock), the duration (timed kinds; the estimate for delegated kinds,
 /// unused — their movement-outcome stamp decides), the delegation marker,
-/// and the **movement-outcome stamp** for delegated kinds. The character is
-/// the storage key (\c std::map<CharacterId, ActionInstance>), so the record
-/// carries no actor field — one slot per character (D2), and
-/// \c (ActionId, CharacterId) is unambiguous (no \c ActionInstanceId — D2's
+/// and the **movement-outcome stamp** for delegated kinds. The agent is
+/// the storage key (\c std::map<AgentId, ActionInstance> — SIM-043 widened
+/// the key from the character domain), so the record
+/// carries no actor field — one slot per agent (D2), and
+/// \c (ActionId, AgentId) is unambiguous (no \c ActionInstanceId — D2's
 /// ruling).
 ///
 /// The stamp fields are written only by \c installActionExecutor's
@@ -190,7 +193,7 @@ static_assert(std::is_trivially_copyable_v<ActionInstance>,
 
 /// \brief The outcome of \c ActionExecutor::interruptAction.
 ///
-/// The fixed check order (character → record → policy), success-first; the
+/// The fixed check order (agent → record → policy), success-first; the
 /// rejections change nothing and publish nothing (the house posture). \c
 /// kWrongPolicy is the \c ActionInterruptionPolicy enforcement SIM-026 D6
 /// assigned here: an uninterruptible action is committed once begun, so an
@@ -201,10 +204,12 @@ enum class ActionInterruptResult {
                       ///< record cleared. A delegated movement is **not**
                       ///< cancelled (D9's flagged ruling — it runs to its
                       ///< natural end; its arrival stamp finds no record).
-  kUnknownCharacter, ///< The character does not resolve to a live character
-                      ///< (the \c interpretOrder / \c insertObjective
-                      ///< precedent).
-  kNoAction,         ///< The character has no in-flight action.
+  kUnknownCharacter, ///< The agent does not resolve to a live agent (the
+                      ///< \c interpretOrder / \c insertObjective
+                      ///< precedent; SIM-043 widened the guard from
+                      ///< characters to agents — the member keeps its
+                      ///< character-era name, the enum being append-only).
+  kNoAction,         ///< The agent has no in-flight action.
   kWrongPolicy,      ///< The action's \c ActionInterruptionPolicy is
                       ///< \c kUninterruptible — committed once begun.
 };
@@ -230,7 +235,7 @@ enum class ActionInterruptResult {
 /// is the one caller-facing operation. The stamp entry points are private
 /// (\c installActionExecutor is the friend) — the handlers are declared with
 /// the manager, and all judgement stays in \c updateActions. No ids are
-/// issued; the character token is the key (D2).
+/// issued; the agent token is the key (D2; SIM-043 widened the domain).
 ///
 /// \par What the executor never does
 /// No objective-status transitions (only the sanctioned \c progress writes —
@@ -251,28 +256,28 @@ public:
   ActionExecutor(ActionExecutor &&) = delete;
   ActionExecutor &operator=(ActionExecutor &&) = delete;
 
-  /// \brief The character's in-flight action record, or \c nullptr.
+  /// \brief The agent's in-flight action record, or \c nullptr.
   ///
-  /// Null when no action is in flight for the character, **or** when the
-  /// character is dead (the dead-owner invisibility every id-addressed
-  /// query inherits — a dead character's record is invisible here and
+  /// Null when no action is in flight for the agent, **or** when the
+  /// agent is dead (the dead-owner invisibility every id-addressed
+  /// query inherits — a dead agent's record is invisible here and
   /// \c updateActions's reasoned sweep clears it, never silently). Pointer
   /// stability: the returned pointer remains valid until that record is
   /// cleared or replaced (the \c PlanManager::find contract, mirrored).
   ///
   /// \param world the world state — read for the owner-liveness filter,
   ///   nothing else.
-  /// \param character whose in-flight record to locate.
+  /// \param agent whose in-flight record to locate.
   const ActionInstance *find(const WorldState &world,
-                             CharacterId character) const noexcept;
+                             AgentId agent) const noexcept;
 
-  /// \brief Interrupt a character's in-flight action — the one
+  /// \brief Interrupt an agent's in-flight action — the one
   /// caller-facing control.
   ///
-  /// Fixed check order (character → record → policy; first failure wins;
+  /// Fixed check order (agent → record → policy; first failure wins;
   /// the rejections change nothing and publish nothing):
-  /// 1. **Character** — \c findCharacter resolves a live character, else
-  ///    \c kUnknownCharacter.
+  /// 1. **Agent** — \c findAgent resolves a live agent of any kind (SIM-043
+  ///    widened the guard from characters), else \c kUnknownCharacter.
   /// 2. **Record** — an in-flight action exists, else \c kNoAction.
   /// 3. **Policy** — the action's \c ActionInterruptionPolicy is honoured:
   ///    \c kUninterruptible → \c kWrongPolicy (committed once begun — the
@@ -286,10 +291,10 @@ public:
   /// its arrival stamp finds no record and is ignored. The plan is
   /// **untouched** — the caller composes the plan-level response (SIM-028).
   ActionInterruptResult interruptAction(WorldState &world,
-                                        CharacterId character);
+                                        AgentId agent);
 
 private:
-  /// \brief Stamp the character's record as arrived (the
+  /// \brief Stamp the agent's record as arrived (the
   /// \c MovementCompleted handler).
   ///
   /// Delegated records only — a non-delegated record's movement events are
@@ -298,9 +303,9 @@ private:
   /// record — kStop never creates one). First stamp wins (the collision
   /// guard): once the record's movement has ended, a later arrival belongs
   /// to a different movement and is ignored.
-  void stampArrived(CharacterId character) noexcept;
+  void stampArrived(AgentId agent) noexcept;
 
-  /// \brief Stamp the character's record with the movement-ending reason
+  /// \brief Stamp the agent's record with the movement-ending reason
   /// (the \c MovementInterrupted handler).
   ///
   /// Delegated records only; no record is a no-op. The reason rides the
@@ -308,7 +313,7 @@ private:
   /// interruption). First stamp wins (the collision guard): an outcome
   /// already recorded is the in-flight movement's; a later stamp belongs to
   /// a different movement and overwrites neither the stamp nor the reason.
-  void stampMovementEnded(CharacterId character,
+  void stampMovementEnded(AgentId agent,
                           MovementInterruptReason reason) noexcept;
 
   /// \brief Stamp the record whose objective matches as plan-replaced (the
@@ -323,14 +328,14 @@ private:
 
   // --- Per-turn transition machinery (friend: updateActions) -------------
   //
-  // The consume-or-start decision for one character, and the endings it can
+  // The consume-or-start decision for one agent, and the endings it can
   // reach. All of them mutate \c records_ (erase / emplace) and publish, so
   // they are private; \c updateActions is the friend that drives them. The
   // pure read-side helpers (satisfaction, route, current-step resolution,
   // progress) live in the \c .cpp's anonymous namespace — they touch no
   // record.
 
-  /// \brief Clear the records of characters that are no longer live.
+  /// \brief Clear the records of agents that are no longer live.
   ///
   /// Phase A of \c updateActions: a dead owner's record is invisible to
   /// \c find and would otherwise linger, so the reasoned sweep clears it —
@@ -338,7 +343,7 @@ private:
   /// the ordered map; the erase uses the returned iterator (safe).
   void sweepDeadRecords(WorldState &world);
 
-  /// \brief One character's single transition this turn: consume the
+  /// \brief One agent's single transition this turn: consume the
   /// in-flight record, or start the current step.
   ///
   /// Runs the completed-plan progress housekeeping first (an empty plan that
@@ -346,13 +351,13 @@ private:
   /// exists) or start (none). At most one transition (D4's one-per-turn
   /// rule): starting never chains into another start, and consuming never
   /// starts a replacement in the same turn.
-  void transitionCharacter(WorldState &world, CharacterId character);
+  void transitionAgent(WorldState &world, AgentId agent);
 
-  /// \brief Consume the character's in-flight record (§3.4's matrix).
-  void consumeRecord(WorldState &world, CharacterId character);
+  /// \brief Consume the agent's in-flight record (§3.4's matrix).
+  void consumeRecord(WorldState &world, AgentId agent);
 
-  /// \brief Run the start pipeline on the character's current step (§3.4).
-  void startNext(WorldState &world, CharacterId character);
+  /// \brief Run the start pipeline on the agent's current step (§3.4).
+  void startNext(WorldState &world, AgentId agent);
 
   /// \brief A timed record's completion check: elapsed ≥ duration applies
   /// the kind's door transition (door kinds) and completes or fails.
@@ -361,19 +366,19 @@ private:
   ///   touch: \c true advances (\c advanceStep + progress) on completion and
   ///   bridges a door-transition rejection to \c failPlan; \c false (the
   ///   plan was replaced — the record's plan is gone) does neither.
-  void tryCompleteTimed(WorldState &world, CharacterId character,
+  void tryCompleteTimed(WorldState &world, AgentId agent,
                         const ActionInstance &record, bool bridgeToPlan);
 
   /// \brief The completion ending: clear the record, publish
   /// \c ActionCompleted, then (iff \c bridgeToPlan) \c advanceStep + the
   /// progress write — the action event always precedes the plan-layer event.
-  void finishComplete(WorldState &world, CharacterId character,
+  void finishComplete(WorldState &world, AgentId agent,
                       const ActionInstance &record, bool bridgeToPlan);
 
   /// \brief The interruption ending: clear the record and publish
   /// \c ActionInterrupted{reason}. No plan-layer call (an interruption does
   /// not touch the plan — the caller composes the plan-level response).
-  void finishInterrupted(WorldState &world, CharacterId character,
+  void finishInterrupted(WorldState &world, AgentId agent,
                          const ActionInstance &record,
                          ActionInterruptReason reason);
 
@@ -381,7 +386,7 @@ private:
   /// \c ActionFailed{reason}, then (iff \c bridgeToPlan) bridge to
   /// \c failPlan(kExecutionFailed) — the persistence differential runs
   /// there (SIM-026 D9). \c ActionFailed precedes the plan-layer event.
-  void finishFailed(WorldState &world, CharacterId character,
+  void finishFailed(WorldState &world, AgentId agent,
                     const ActionInstance &record, ActionFailureReason reason,
                     bool bridgeToPlan);
 
@@ -390,11 +395,12 @@ private:
   /// — including an empty plan that completed at engage (its \c 0/0 has no
   /// formula, so the observation writes it). Idempotent; never touches the
   /// objective's status (reaching 1.0 auto-completes nothing).
-  void syncCompletedProgress(WorldState &world, CharacterId character);
+  void syncCompletedProgress(WorldState &world, AgentId agent);
 
-  /// \brief The in-flight records, keyed by character (D2): one slot per
-  /// character, ordered by token for deterministic iteration.
-  std::map<CharacterId, ActionInstance> records_;
+  /// \brief The in-flight records, keyed by agent (D2; SIM-043 widened the
+  /// key from the character domain): one slot per agent, ordered by token
+  /// for deterministic iteration.
+  std::map<AgentId, ActionInstance> records_;
 
   // The bus-handler installer stamps the records, and the Action system
   // drives the per-turn transition; they are the executor's two friends
@@ -414,16 +420,17 @@ private:
 /// \c Scheduler — \c installSimulationSystems registers it second in phase
 /// 4, directly after \c updateMovement (D4: execution consumes **finalized**
 /// movement facts, and the executor's own world writes cannot leak into the
-/// turn's perception sampling). Per run, every live character is processed
-/// in ascending token order (explicit sort — the SIM-012 rule); per
-/// character, at most one transition (start **or** consume **or** clear).
+/// turn's perception sampling). Per run, every live agent is processed
+/// in ascending token order (explicit sort — the SIM-012 rule; SIM-043:
+/// characters and threats merge into one sorted walk); per
+/// agent, at most one transition (start **or** consume **or** clear).
 ///
-/// A character with an in-flight record consumes it (§3.4's matrix: timed
+/// An agent with an in-flight record consumes it (§3.4's matrix: timed
 /// kinds by elapsed duration, delegated kinds by the movement-outcome
-/// stamp, plan-state guards and the interruption/failure paths); a character
+/// stamp, plan-state guards and the interruption/failure paths); an agent
 /// without one runs the start pipeline on its current step (satisfaction
 /// skip first — the resume reconciliation falls out of it, D10). Records for
-/// dead characters are cleared through the reasoned path
+/// dead agents are cleared through the reasoned path
 /// (\c ActionInterrupted{kObjectiveEnded}), never silently.
 ///
 /// The function publishes (enqueues) but never runs handlers; it is not

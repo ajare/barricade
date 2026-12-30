@@ -21,7 +21,9 @@
 ///   source (the planner's private copy is gone; `goap_planner.cpp` adopts
 ///   this one — behaviour-preserving, the `[planner]` suite is the gate).
 /// - \c holdsPredicate — the **authoritative** evaluation of a grounded
-///   predicate: live \c CharacterState room, live \c MovementState status,
+///   predicate: live agent room (\c findAgent — characters' composed and
+///   threats' standalone \c AgentState alike, SIM-043), live \c
+///   MovementState status,
 ///   live door status via \c statusAllowsPassage, the shared structural
 ///   door-in-room rule, and the knowledge lens (\c kKnowsAgent reads the
 ///   acting agent's \c KnowledgeBase — never authoritative state;
@@ -40,7 +42,7 @@
 ///
 /// \par Scope boundaries
 /// Vocabulary-adjacent: includes only vocabulary headers plus what the
-/// evaluation reads (characters, movement, knowledge, environment, doors).
+/// evaluation reads (agents, movement, knowledge, environment, doors).
 /// No planner, no executor, no events — the surface is stateless queries.
 /// Consumers: SIM-027's executor (start validation, satisfaction checks);
 /// SIM-025's planner (grounding, the structural rule). Future consumers
@@ -81,7 +83,7 @@ std::optional<Predicate> groundPredicate(PredicateKind pk,
 ///
 /// | Predicate            | Reads                                              |
 /// |----------------------|----------------------------------------------------|
-/// | \c kInRoom{room}     | the agent's live \c CharacterState room             |
+/// | \c kInRoom{room}     | the agent's live \c AgentState room               |
 /// | \c kMoving           | the agent's live \c MovementState status            |
 /// | \c kAtDoor{door}     | \c isDoorOfRoom on the agent's live room            |
 /// | \c kDoorPassable{d}  | the live door's \c statusAllowsPassage              |
@@ -94,7 +96,7 @@ std::optional<Predicate> groundPredicate(PredicateKind pk,
 /// is belief, never truth: \c kKnowsAgent asks what the agent believes
 /// (slot existence — staleness is the replanning signal's business,
 /// SIM-026 D5), never where the entity is.
-bool holdsPredicate(const WorldState &world, CharacterId agent,
+bool holdsPredicate(const WorldState &world, AgentId agent,
                     const Predicate &pred);
 
 /// \brief The structural door-in-room rule: the door's atomic wall lies in

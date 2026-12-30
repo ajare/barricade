@@ -148,16 +148,16 @@ constexpr PlanningBounds planningBoundsFor(
 /// reading: the goal the search sees is fixed at context construction,
 /// never mutated under it.
 ///
-/// \c planner is a \c CharacterId because the shipped \c findMovement
-/// (the \c kMoving lens) takes one, and \c ids.hpp has no downcast — a
-/// \c CharacterId upcasts to \c EntityId for every knowledge/agent query
-/// (SIM-001's static polymorphism), while the reverse does not exist.
-/// Threat planning (SIM-039/043) will need an EntityId-based variant when
-/// threats are no longer characters-only (proposal §5.1).
+/// \c planner is an \c AgentId (SIM-043 — the landing SIM-025's note
+/// below reserved): every world read it feeds (knowledge, agent state,
+/// movement, condition) takes the agent or entity domain, and \c ids.hpp's
+/// upcasts carry a \c CharacterId caller unchanged. The information
+/// boundary is structural per kind — the lens table reads the planner's
+/// own \c KnowledgeBase whatever kind it is.
 struct PlanningContext {
   const WorldState &world;         ///< Physical constraints + own state.
   const NavigationGraph &nav;      ///< Route/cost source (proposal D6).
-  CharacterId planner{};           ///< Whose knowledge gates the plan.
+  AgentId planner{};               ///< Whose knowledge gates the plan.
   ObjectiveType objectiveType{};   ///< The goal-mapping key (proposal D5).
   ObjectiveTarget target;          ///< The goal payload, by value
                                    ///< (proposal D5; §7.2's deviation).

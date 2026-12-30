@@ -56,9 +56,15 @@
 /// SIM-016's.
 ///
 /// \par Scope boundaries
-/// Agent-scoped this milestone (\c CharacterId); threat movement
-/// (SIM-039/043) generalises the legs/crossings machinery, which carries no
-/// character-specific data. No goal selection, no player-facing door
+/// Agent-scoped (\c AgentId — SIM-043 completed the widening SIM-012's
+/// scope boundary reserved for SIM-039/043): the legs/crossings machinery
+/// carries no character-specific data, and the request API takes the agent
+/// domain — characters and threats move through one system, one walk, one
+/// order rule (global ascending token order, the merge crossing kinds). The
+/// position write path is kind-scoped at its one site (a threat writes
+/// through \c setThreatLocation, a character through \c setLocation —
+/// SIM-039 D7's decision: generalise, not a threat arm). No goal selection,
+/// no player-facing door
 /// actions, no door events, no sub-room pathfinding. Speed is the baseline
 /// \c kDefaultMovementSpeed scaled per agent by agility (SIM-036 — the
 /// constant is the neutral baseline, and movement still reads no
@@ -187,16 +193,17 @@ enum class MovementStatus {
   kMoving, ///< A movement plan is active and being consumed.
 };
 
-/// \brief Per-character movement state (SIM-012).
+/// \brief Per-agent movement state (SIM-012; agent-scoped since SIM-043).
 ///
 /// Inert data — behaviour lives in \c updateMovement. No identity field
 /// (SIM-010 rule: identity is the entity token, never a component field).
-/// Always present on every character (R1): \c spawnCharacter attaches it
-/// \c kIdle alongside the \c CharacterState, and it is never detached —
+/// Always present on every agent (R1): \c spawnCharacter attaches it
+/// \c kIdle alongside the \c CharacterState, \c spawnThreat alongside the
+/// \c ThreatState (SIM-039), and it is never detached —
 /// arrival, interruption and cancellation reset it to \c kIdle and clear
 /// the plan fields. \c status is the query: \c kMoving means a plan is
 /// active; \c findMovement answers null only for invalid tokens and
-/// non-characters.
+/// non-agents.
 struct MovementState {
   MovementStatus status = MovementStatus::kIdle; ///< Active plan or not.
   std::vector<RoomId> path; ///< Requested path, [start … destination];
@@ -236,8 +243,10 @@ struct MovementState {
 ///
 /// Validate-first: nothing mutates on failure — no events, no component
 /// change, the existing movement (if any) untouched. Validation covers:
-/// the character exists; the route has at least one hop; the destination
-/// (\c route.back().to) differs from the character's current room
+/// the agent exists (any kind — \c findAgent resolves characters' composed
+/// and threats' standalone \c AgentState alike); the route has at least one
+/// hop; the destination
+/// (\c route.back().to) differs from the agent's current room
 /// ("already there" is not a valid movement request); the route is fresh
 /// (its first edge is incident to the current room — a stale route is
 /// rejected, not repaired); the chain is continuous (every next edge is in
@@ -246,24 +255,24 @@ struct MovementState {
 /// entry waypoints and the arrival point are computable and strictly
 /// inside their rooms).
 ///
-/// On success: a character already moving is superseded —
+/// On success: an agent already moving is superseded —
 /// \c MovementInterrupted{kSuperseded} is published for the old movement
 /// first — then the plan is committed into the (always-present)
 /// \c MovementState with \c status = \c kMoving.
 ///
 /// \return \c Status::kOk on success; \c Status::kFailure on any invalid
 ///   input, with no state change.
-Status startMovement(WorldState &world, CharacterId id,
+Status startMovement(WorldState &world, AgentId id,
                      std::vector<NavigationEdge> route);
 
-/// \brief Cancel a character's movement, if any.
+/// \brief Cancel an agent's movement, if any.
 ///
-/// A moving character stops: \c MovementInterrupted{kCancelled} is
-/// published and the state resets to \c kIdle; the character stays at its
-/// last validated position. A character that exists but is not moving is a
+/// A moving agent stops: \c MovementInterrupted{kCancelled} is
+/// published and the state resets to \c kIdle; the agent stays at its
+/// last validated position. An agent that exists but is not moving is a
 /// **successful no-op** (the \c openDoor-on-open-door precedent —
 /// idempotent-cancel ergonomics; no event). Fails (no state change) for
-/// invalid/foreign tokens and for live non-character entities.
+/// invalid/foreign tokens and for live non-agent entities.
 ///
 /// Authorised callers beyond the executor's own kStop: the order channel
 /// (SIM-028) — \c StayPut's hold, and the replace path's immediate
@@ -271,28 +280,31 @@ Status startMovement(WorldState &world, CharacterId id,
 /// walk is then re-routed from the live position by the new plan).
 ///
 /// \return \c Status::kOk on success; \c Status::kFailure otherwise.
-Status cancelMovement(WorldState &world, CharacterId id);
+Status cancelMovement(WorldState &world, AgentId id);
 
-/// \brief The character's movement state, or \c nullptr.
+/// \brief The agent's movement state, or \c nullptr.
 ///
 /// Null for invalid, stale, foreign or garbage tokens (same safety posture
 /// as \c findCharacter — never throws, never UB) and for live
-/// non-character entities. Non-null for **every** character, moving or
+/// non-agent entities. Non-null for **every** agent, moving or
 /// idle (R1): \c status answers "is it moving?".
 const MovementState *findMovement(const WorldState &world,
-                                  CharacterId id) noexcept;
+                                  AgentId id) noexcept;
 
 /// \brief The per-step movement system: the ticket's "MovementSystem".
 ///
 /// A \c SimTask (\c void(WorldState&)) the caller registers with the
 /// \c Scheduler; the update sequence across systems is SIM-016's. Per
 /// step, every **moving** agent is processed in ascending token order
-/// (explicit sort — determinism, D8): the elapsed simulation time becomes
+/// (explicit sort — determinism, D8; SIM-043: characters and threats
+/// merge into one sorted walk, so door crossings serialise across kinds):
+/// the elapsed simulation time becomes
 /// a movement budget (\c kDefaultMovementSpeed × elapsed), a pre-check
 /// catches positions that left their leg's room (external relocation,
 /// recompile staleness — re-plan, arrive, or give up), and legs and
-/// crossings are consumed against the budget — positions written only
-/// through \c setLocation, doors opened and restored at crossings,
+/// crossings are consumed against the budget — positions written through
+/// the kind-scoped write path (a threat via \c setThreatLocation, a
+/// character via \c setLocation), doors opened and restored at crossings,
 /// arrivals and interruptions published as events.
 ///
 /// A step without time advancement moves nobody and fires nothing. The

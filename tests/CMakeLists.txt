@@ -30,6 +30,7 @@ add_executable(barricade_tests
   test_threat_perception.cpp
   test_threat_knowledge.cpp
   test_threat_objectives.cpp
+  test_threat_planning.cpp
   test_attributes.cpp
   test_attribute_modifiers.cpp
   test_personality.cpp

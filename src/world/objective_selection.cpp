@@ -37,7 +37,7 @@ constexpr std::size_t kNoIncumbent = static_cast<std::size_t>(-1);
 /// in insertion order — the manager's documented determinism facts) — the
 /// sweep-diff snapshot. Deterministic and cascade-immune by construction
 /// (the diff is over id sets, not entries).
-std::vector<ObjectiveId> heldIds(const WorldState &world, CharacterId agent) {
+std::vector<ObjectiveId> heldIds(const WorldState &world, AgentId agent) {
   std::vector<ObjectiveId> ids;
   const ObjectiveSet *set = world.objectives().findSet(world, agent);
   if (set == nullptr) {
@@ -66,7 +66,7 @@ std::vector<ObjectiveId> heldIds(const WorldState &world, CharacterId agent) {
 /// miss — the value is passed into the choosing path by owner ruling;
 /// SIM-037's affinity arithmetic reads it (a neutral value pulls 0, so
 /// every miss stays bit-identical).
-Relationship relationshipTowardTarget(const WorldState &world, CharacterId agent,
+Relationship relationshipTowardTarget(const WorldState &world, AgentId agent,
                                       const ObjectiveTarget &target) {
   if (const EntityTarget *entity = std::get_if<EntityTarget>(&target)) {
     if (const Relationship *rel = findRelationship(world, agent,
@@ -264,7 +264,7 @@ SelectionDecision selectObjective(const ObjectiveCandidateSet &set,
   return decision;
 }
 
-SelectionCommitResult commitSelection(WorldState &world, CharacterId agent,
+SelectionCommitResult commitSelection(WorldState &world, AgentId agent,
                                       const SelectionDecision &decision) {
   // The paths, fixed by reason (§3.7). Every failure mode — a manager
   // rejection or a malformed record — maps to kFailed with NO event
@@ -355,7 +355,7 @@ SelectionCommitResult commitSelection(WorldState &world, CharacterId agent,
 }
 
 SelectionDiagnostics runDecisionSelectionTraced(
-    WorldState &world, CharacterId agent, const EvaluationTerms &evalTerms,
+    WorldState &world, AgentId agent, const EvaluationTerms &evalTerms,
     const SelectionTerms &selTerms) {
   // The chain, in fixed order (proposal §3.7): the sweep runs FIRST so
   // collection snapshots what remains (SIM-021's collect-then-end
@@ -464,7 +464,7 @@ SelectionDiagnostics runDecisionSelectionTraced(
   return diagnostics;
 }
 
-SelectionDecision runDecisionSelection(WorldState &world, CharacterId agent,
+SelectionDecision runDecisionSelection(WorldState &world, AgentId agent,
                                        const EvaluationTerms &evalTerms,
                                        const SelectionTerms &selTerms) {
   // SIM-029: delegation — the chain lives in the traced form; this entry

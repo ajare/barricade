@@ -102,9 +102,10 @@ the planner and the executor hold no kind lists of their own.
 
 The nullable overload — `conditionPermitsAction(const PhysicalCondition*,
 ActionKind)` — answers false for a missing component (the house
-fail-closed posture). In M3 every character is spawned with the component;
-the overload exists for SIM-039's threats (until they attach one) and for
-garbage tokens.
+fail-closed posture). Both agent kinds are spawned with the component — every
+character in M3, and every threat since SIM-043 (Q1-A: `spawnThreat` attaches
+`PhysicalCondition::healthy()`); the overload exists for garbage tokens and
+the general fail-closed answer for an absent component.
 
 ## What actions do to the body: the effect table
 
@@ -141,21 +142,22 @@ table lands.
 ## The mutation path: `applyConditionDelta`
 
 ```cpp
-Status applyConditionDelta(WorldState &world, CharacterId id,
+Status applyConditionDelta(WorldState &world, AgentId id,
                            PhysicalDimension dimension,
                            ConditionValue delta);
 ```
 
-The **only write path**. Validate-first (live character, component present
-— the `setLocation` shape: nothing is mutated until every check passes),
-then clamp through `PhysicalCondition::withDelta` and write atomically. A
+The **only write path**. Validate-first (live agent of any kind, component
+present — the `setLocation` shape: nothing is mutated until every check
+passes), then clamp through `PhysicalCondition::withDelta` and write
+atomically. A
 delta over the cap lands at the cap, under the floor at the floor:
 clamping is the semantics, never rejection. The clamping is
 overflow-safe — the comparison is against the distance to the bound, never
 against `value + delta`.
 
 **Event semantics**: `PhysicalConditionChanged` is published only when the
-value actually moved. A delta clamped at a boundary the character already
+value actually moved. A delta clamped at a boundary the agent already
 sits at (health 100, +5) applies, returns `Status::kOk` and publishes
 **nothing** — the event's name is a promise that something changed. A
 two-axis change is two operations, two events. The payload is
@@ -185,10 +187,12 @@ const PhysicalCondition *findPhysicalCondition(const WorldState &world,
 The `findMovement` shape (runtime component resolution), not the
 `findAttributeSet` shape (definition resolution) — condition is runtime
 state. Null at every step: invalid, stale, foreign or garbage tokens, dead
-entities, live entities without a `CharacterState` (the kind guard) or
-without the component. The parameter is `EntityId` per the `findAgent`
-precedent: a `CharacterId` converts implicitly, and future agent kinds
-resolve through the same signature — no signature change.
+entities, live entities that are not agents (the `findAgent` guard — widened
+from `CharacterState` in SIM-043) or agents without the component. Threats
+resolve their healthy condition (SIM-043 Q1-A — `spawnThreat` attaches it).
+The parameter is `EntityId` per the `findAgent`
+precedent: a `CharacterId` or `ThreatId` converts implicitly, and future
+agent kinds resolve through the same signature — no signature change.
 
 ## The integration: one contact with the rule per side
 
@@ -264,9 +268,11 @@ identical state and event stream. No RNG, no clock.
 
 ## Boundaries
 
-- **SIM-039 (threats)**: threats are agents the rule may be asked about —
-  they need the component attached at spawn, or an explicit exemption
-  (the fail-closed rule refuses them until they have one).
+- **SIM-039/043 (threats)**: resolved by SIM-043 Q1-A — `spawnThreat`
+  attaches a healthy `PhysicalCondition` at spawn, and the resolver /
+  write-path guards widened to `findAgent`, so a threat tires from moving
+  under the **same one rule** (no exemption branch; the rule and its
+  thresholds are untouched). Attacks and collapse remain SIM-044.
 - **SIM-044 (attacks)**: the first damage producer — attacks route through
   `applyConditionDelta`, and SIM-044 owns collapse.
 - **SIM-051 (injuries/treatment)**: injuries enrich the rule's input

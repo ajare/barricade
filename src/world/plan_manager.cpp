@@ -46,33 +46,18 @@ const ObjectiveEntry *holdingFor(const WorldState &world,
   return world.objectives().find(world, objectiveId);
 }
 
-/// \brief Narrow an objective owner to \c CharacterId for the plan layer.
-///
-/// SIM-042 widened the instance owner to \c AgentId; the plan layer is
-/// the **character** decision chain (SIM-025/026) and its API stays
-/// \c CharacterId-typed until SIM-043 brings threat planning. The cast
-/// is sound at every call site by construction: each is reached only
-/// after the per-agent holding check passed — the holding's owner
-/// equals the caller's character — so the owner value is a character
-/// token. The \c raw() read is the ids.hpp contract's deliberate domain
-/// exit (an owner comparison elsewhere in this TU leans on the implicit
-/// CharacterId → AgentId upcast instead — both directions of the same
-/// lattice, no third domain).
-CharacterId planOwnerCharacter(AgentId owner) noexcept {
-  return CharacterId(owner.raw());
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
 // engage — the creation contract (D4)
 // ---------------------------------------------------------------------------
 
-PlanEngageResult PlanManager::engage(WorldState &world, CharacterId agent,
+PlanEngageResult PlanManager::engage(WorldState &world, AgentId agent,
                                      const Plan &plan) {
-  // 1. Agent — a live character (the interpretOrder/insertObjective
-  // precedent: a doomed engage consumes no state).
-  if (findCharacter(world, agent) == nullptr) {
+  // 1. Agent — a live agent of any kind (SIM-043 widened the guard from
+  // characters to agents; the interpretOrder/insertObjective precedent:
+  // a doomed engage consumes no state).
+  if (findAgent(world, agent) == nullptr) {
     return PlanEngageResult::kUnknownAgent;
   }
   // 2. Plan identity — the objective id is real, and every step's
@@ -166,7 +151,7 @@ PlanAdvanceResult PlanManager::advanceStep(WorldState &world,
   if (plan.currentStep >= plan.plan.steps.size()) {
     plan.state = PlanState::kCompleted;
     world.events().publish(PlanCompleted{
-        objectiveId, planOwnerCharacter(entry->instance.owner)});
+        objectiveId, entry->instance.owner});
     return PlanAdvanceResult::kCompleted;
   }
   return PlanAdvanceResult::kAdvanced;
@@ -188,7 +173,7 @@ PlanCompleteResult PlanManager::completePlan(WorldState &world,
   }
   it->second.state = PlanState::kCompleted;
   world.events().publish(
-      PlanCompleted{objectiveId, planOwnerCharacter(entry->instance.owner)});
+      PlanCompleted{objectiveId, entry->instance.owner});
   return PlanCompleteResult::kCompleted;
 }
 
@@ -214,7 +199,7 @@ PlanInterruptResult PlanManager::interruptPlan(WorldState &world,
   // ActionInterruptionPolicy's business (SIM-027's enforcement).
   it->second.state = PlanState::kInterrupted;
   world.events().publish(PlanInterrupted{
-      objectiveId, planOwnerCharacter(entry->instance.owner), reason});
+      objectiveId, entry->instance.owner, reason});
   return PlanInterruptResult::kInterrupted;
 }
 
@@ -234,7 +219,7 @@ PlanResumeResult PlanManager::resumePlan(WorldState &world,
   // destruction path or a hidden replanning path).
   it->second.state = PlanState::kEngaged;
   world.events().publish(
-      PlanResumed{objectiveId, planOwnerCharacter(entry->instance.owner)});
+      PlanResumed{objectiveId, entry->instance.owner});
   return PlanResumeResult::kResumed;
 }
 
@@ -264,7 +249,7 @@ PlanFailResult PlanManager::failPlan(WorldState &world,
   // 1. The plan fact, recorded first (cause before effect).
   plan.state = PlanState::kFailed;
   world.events().publish(
-      PlanFailed{objectiveId, planOwnerCharacter(entry->instance.owner),
+      PlanFailed{objectiveId, entry->instance.owner,
                  failure.reason, failure.noPlan, failure.invalidContext});
 
   // 2. The persistence differential — the bridge exists exactly once.
@@ -328,7 +313,7 @@ PlanReplanResult PlanManager::replan(WorldState &world,
   // shipped default caps, bit-for-bit).
   const PlanningContext context{world,
                                 world.environment().navigation(),
-                                planOwnerCharacter(entry->instance.owner),
+                                entry->instance.owner,
                                 entry->instance.definition.type,
                                 entry->instance.target,
                                 objectiveId,
@@ -348,7 +333,7 @@ PlanReplanResult PlanManager::replan(WorldState &world,
       // engagement does: PlanReplanned (when a plan existed) then
       // PlanEngaged; an empty plan completes at once (D10).
       const PlanEngageResult engaged =
-          engage(world, planOwnerCharacter(entry->instance.owner),
+          engage(world, entry->instance.owner,
                  *result.plan);
       // Unreachable rejection: engage's checks are a strict superset of
       // replan's guards — the holding filter guarantees a live agent, the
@@ -424,7 +409,7 @@ ManagedPlan *PlanManager::find(WorldState &world,
 // ---------------------------------------------------------------------------
 
 PlanValidityCheck checkPlanValidity(const WorldState &world,
-                                    CharacterId agent,
+                                    AgentId agent,
                                     const ManagedPlan &plan) {
   PlanValidityCheck out;
 

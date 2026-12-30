@@ -209,17 +209,13 @@ TEST_CASE("spawnThreat: valid room/position yields a live threat", "[threat]") {
   REQUIRE(knowledge->knownRooms.empty());
 
   // The idle MovementState (SIM-012 R1 — always present, never detached).
-  // findMovement is character-kind-guarded (movement.cpp), so the component
-  // itself is read through the documented enttRegistry() seam; SIM-043 owns
-  // the threat-driven movement path.
-  const MovementState *movement = fx.world.entities()
-                                      .enttRegistry()
-                                      .try_get<MovementState>(enttHandle(id));
+  // SIM-043: findMovement is agent-scoped (the merged movement walk), so
+  // the public query resolves the threat's movement state directly — no
+  // entt seam needed — and it is idle at spawn; the threat-driven movement
+  // path (SIM-043) drives it from here.
+  const MovementState *movement = findMovement(fx.world, id);
   REQUIRE(movement != nullptr);
   REQUIRE(movement->status == MovementStatus::kIdle);
-  // The character movement path must NOT act on a threat (same raw value,
-  // character kind guard): findMovement answers null for a threat entity.
-  REQUIRE(findMovement(fx.world, CharacterId(id.raw())) == nullptr);
 }
 
 TEST_CASE("spawnThreat: invalid inputs are rejected with no state change",
@@ -588,7 +584,7 @@ TEST_CASE("Defaults: ThreatProperties is all-false / neutral until authored",
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Resolver posture: character-family resolvers fail closed on "
-          "threats",
+          "threats except condition (SIM-043 Q1-A)",
           "[threat]") {
   Fixture fx;
 
@@ -599,13 +595,18 @@ TEST_CASE("Resolver posture: character-family resolvers fail closed on "
   REQUIRE(spawnCharacter(fx.world, fx.guard, fx.roomA, Vec2{2.0f, 2.0f},
                          character) == Status::kOk);
 
-  // Threats carry no PersonalityState, PhysicalCondition, PsychologyState or
-  // RelationshipMap (threat.hpp "Component set at spawn") and the
-  // fail-closed resolvers answer null — for threats that lack the component
-  // AND for the kind guard; either way the answer is null, never UB.
-  // (ThreatId upcasts to EntityId implicitly — SIM-001.)
+  // SIM-043 Q1-A: a threat now carries a healthy PhysicalCondition
+  // (spawnThreat attaches it — the condition gate's landing), so
+  // findPhysicalCondition resolves it. The remaining character-family
+  // components (PersonalityState, PsychologyState, RelationshipMap) are
+  // still absent and the fail-closed resolvers answer null — for threats
+  // that lack the component AND for the kind guard; either way the answer
+  // is null, never UB. (ThreatId upcasts to EntityId implicitly — SIM-001.)
   REQUIRE(findPersonalityDefinition(fx.world, threat) == nullptr);
-  REQUIRE(findPhysicalCondition(fx.world, threat) == nullptr);
+  const PhysicalCondition *threatCondition =
+      findPhysicalCondition(fx.world, threat);
+  REQUIRE(threatCondition != nullptr);
+  REQUIRE(*threatCondition == PhysicalCondition::healthy());
   REQUIRE(findPsychologyState(fx.world, threat) == nullptr);
   REQUIRE(findRelationshipMap(fx.world, threat) == nullptr);
 

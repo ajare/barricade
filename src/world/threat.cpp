@@ -15,6 +15,7 @@
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/perception.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -117,12 +118,22 @@ Status spawnThreat(WorldState &world, AgentDefinitionId definition,
   // with no attach-side change; the ticket's new surface is read-side
   // (recentHearings, knowledge.hpp — SIM-041 D1/D2).
   world.entities().enttRegistry().emplace<KnowledgeBase>(entity);
-  // The character-family runtime components (PhysicalCondition,
-  // PsychologyState, RelationshipMap) are deliberately absent: their
-  // modules' write paths are character-kind-guarded and no M4 ticket
-  // requires them on a threat (threat.hpp "Component set at spawn"). The
-  // fail-closed resolvers answer null for them until a ticket extends a
-  // guard (SIM-044's threat-damage decision is the named revisit).
+  // SIM-043 (Q1-A / D7-A): the healthy PhysicalCondition is attached here
+  // and never detached — the same component and the same healthy() shape
+  // spawnCharacter uses. This is the condition gate's landing: with the
+  // component present, the single fail-closed rule (conditionPermitsAction)
+  // decides for threats exactly as it does for characters — threats tire
+  // under exertion and refuse gated kinds at the same thresholds. No
+  // exemption overload was added (the nullable contract stays fail-closed;
+  // D7-B was not taken).
+  world.entities().enttRegistry().emplace<PhysicalCondition>(
+      entity, PhysicalCondition::healthy());
+  // The remaining character-family runtime components (PsychologyState,
+  // RelationshipMap) are deliberately absent: their modules' write paths
+  // are character-kind-guarded and no ticket requires them on a threat
+  // (threat.hpp "Component set at spawn"). The fail-closed resolvers
+  // answer null for them until a ticket extends a guard (SIM-044's
+  // threat-damage decision is the named revisit).
 
   // ThreatId <- EntityId: the raw values are identical, but the conversion
   // must be explicit — only the ThreatId -> EntityId upcast exists

@@ -123,20 +123,24 @@ bool isDoorOfRoom(const WorldState &world, RoomId room, const DoorRef &ref) {
 // The authoritative evaluation — live state instead of SimState
 // ---------------------------------------------------------------------------
 
-bool holdsPredicate(const WorldState &world, CharacterId agent,
+bool holdsPredicate(const WorldState &world, AgentId agent,
                     const Predicate &pred) {
   return std::visit(
       [&](const auto &p) -> bool {
         using T = std::decay_t<decltype(p)>;
         if constexpr (std::is_same_v<T, InRoomPredicate>) {
-          const CharacterState *cs = findCharacter(world, agent);
-          return cs != nullptr && cs->agent.room == p.room;
+          // Agent-scoped (SIM-043): the room read is findAgent's —
+          // characters' composed and threats' standalone AgentState
+          // alike.
+          const AgentState *agentState = findAgent(world, agent);
+          return agentState != nullptr && agentState->room == p.room;
         } else if constexpr (std::is_same_v<T, MovingPredicate>) {
           const MovementState *ms = findMovement(world, agent);
           return ms != nullptr && ms->status == MovementStatus::kMoving;
         } else if constexpr (std::is_same_v<T, AtDoorPredicate>) {
-          const CharacterState *cs = findCharacter(world, agent);
-          return cs != nullptr && isDoorOfRoom(world, cs->agent.room, p.door);
+          const AgentState *agentState = findAgent(world, agent);
+          return agentState != nullptr &&
+                 isDoorOfRoom(world, agentState->room, p.door);
         } else if constexpr (std::is_same_v<T, DoorPassablePredicate>) {
           return doorPassableAt(world, p.door);
         } else if constexpr (std::is_same_v<T, DoorBlockedPredicate>) {

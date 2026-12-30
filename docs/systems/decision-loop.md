@@ -18,7 +18,8 @@ Two free functions, no components, no state of their own:
 
 - **`runDecisionLoop(WorldState&)`** — the **tenth canonical system**
   ([turn-resolution.md](turn-resolution.md)'s order): the per-turn walk
-  over live characters, in ascending token order (the SIM-012 rule,
+  over live **agents** — characters and threats merged into one
+  `AgentId` list (SIM-043), in ascending token order (the SIM-012 rule,
   explicit sort), running each agent's unit of work.
 - **`installDecisionLoop(WorldState&)`** — the loop's thin bus
   handlers: the orphan reclamation pair (SIM-026) and, since SIM-029,
@@ -55,6 +56,14 @@ Per agent, in order:
    plans stay inert. Every row is recorded (SIM-029): the outcome, the
    validity verdict when the engaged row ran the check, and the replan
    result when it replanned, as one `kPlanReconciliation` diagnostic.
+
+   > **Recording is character-keyed (SIM-043).** The `kHold`, `kSelection`
+   > and `kPlanReconciliation` appends and the diagnostics subscriptions are
+   > kind-guarded, so a **threat's** unit of work runs selection +
+   > reconciliation **unrecorded** — the diagnostics store stays
+   > character-only (SIM-042 D6's first-consumer rule; SIM-066 is the named
+   > ticket if a threat why-log demand lands). The selection/reconciliation
+   > *behaviour* is identical for both kinds; only the recording is guarded.
 
 ## The reconciliation matrix
 
@@ -224,9 +233,17 @@ state and event streams — pinned by `tests/test_decision_loop.cpp`.
 
 ## Boundaries
 
-- **Character-scoped** (the movement system's scope rule): threat
-  decisioning (SIM-039/043) plans through the same context with their own
-  knowledge — generalising the walk is that ticket's first step.
+- **Agent-scoped since SIM-043** (the walk was character-scoped before):
+  the per-turn walk merges the `CharacterState` and `ThreatState` views into
+  one token-ordered `AgentId` list, so a threat's unit of work (selection +
+  reconciliation) runs through the same context with the threat's own
+  knowledge. The **diagnostics store stays character-keyed** (SIM-042 D6's
+  first-consumer rule): a threat's unit of work runs **unrecorded** — the
+  `appendHold`/`appendSelection`/`appendPlanReconciliation` calls and the
+  `PlanFailed`/`ActionInterrupted`/`ActionFailed` subscriptions are
+  kind-guarded, and `characterForDiagnostics` narrows an `AgentId` to a
+  `CharacterId` (guarded) for the record. SIM-066 is the named ticket if a
+  threat why-log demand lands.
 - **No give-up vocabulary, no cooldowns, no auto-suspension, no demotion
   API, no follow order kind** (deferred — the fail-closed visit in
   [orders.md](orders.md) is the extensibility guard).
@@ -237,9 +254,12 @@ state and event streams — pinned by `tests/test_decision_loop.cpp`.
 
 ## References
 
-- Ticket: SIM-028 (the integration)
-- Proposal and decisions: `docs/proposals/sim-028-integration.md`
-- Tests: `tests/test_decision_loop.cpp` (tag `[decision-loop]`)
+- Ticket: SIM-028 (the integration); SIM-043 (the agent-scope walk)
+- Proposal and decisions: `docs/proposals/sim-028-integration.md`,
+  `docs/proposals/sim-043-threat-planning-and-movement.md`
+- Tests: `tests/test_decision_loop.cpp` (tag `[decision-loop]`),
+  `tests/test_threat_planning.cpp` (tag `[threat-planning]` — the threat
+  side of the walk)
 - Related: [orders.md](orders.md) (the intentions the loop executes),
   [objectives.md](objectives.md) (the holdings the loop reconciles),
   [planning.md](planning.md) (the plans the loop replans and completes),

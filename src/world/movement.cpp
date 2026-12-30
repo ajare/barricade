@@ -1,7 +1,10 @@
 // SIM-012: Movement implementation — the request API, the plan builder
 // (waypoint geometry included), the per-step update loop and the R3
-// recovery procedures (replan / give-up). See movement.hpp for the model
-// and the guarantees; docs/systems/movement.md for the high-level picture.
+// recovery procedures (replan / give-up). SIM-043 widened the agent domain
+// (the request API takes AgentId; the walk merges both kinds in one token
+// order; the position write path is kind-scoped). See movement.hpp for the
+// model and the guarantees; docs/systems/movement.md for the high-level
+// picture.
 
 #include "barricade/world/movement.hpp"
 
@@ -12,6 +15,7 @@
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/room.hpp"
+#include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
@@ -285,18 +289,36 @@ void resetToIdle(MovementState &state) noexcept {
 }
 
 /// \brief Arrival: publish the terminal event, reset to idle.
-void arrive(WorldState &world, CharacterId id, MovementState &state,
+void arrive(WorldState &world, AgentId id, MovementState &state,
             RoomId destination) {
   world.events().publish(MovementCompleted{id, destination});
   resetToIdle(state);
 }
 
 /// \brief Interruption (any reason): publish the terminal event, reset to
-/// idle. The character stays at its last validated position.
-void interrupt(WorldState &world, CharacterId id, MovementState &state,
+/// idle. The agent stays at its last validated position.
+void interrupt(WorldState &world, AgentId id, MovementState &state,
                MovementInterruptReason reason) {
   world.events().publish(MovementInterrupted{id, reason});
   resetToIdle(state);
+}
+
+/// \brief The kind-scoped position write (SIM-043 — SIM-039 D7's decision:
+/// generalise, not a threat arm). A threat writes through
+/// \c setThreatLocation, a character through \c setLocation — each module
+/// keeps its own strict-interior validation as a private rule (the
+/// threat.hpp/movement.md precedent). The walk admits only the two kinds,
+/// so the dispatch is total over it; an unforeseen kind would fall to
+/// \c setLocation and fail fail-closed (its guard rejects it).
+Status writeAgentPosition(WorldState &world, AgentId id, RoomId room,
+                          const Vec2 &position) {
+  // The kind check is findThreat's own component lookup (ThreatState
+  // presence); re-tagging the token is the ids.hpp contract's deliberate
+  // raw() read, sound here because the lookup — not the tag — decides.
+  if (findThreat(world, ThreatId(id.raw())) != nullptr) {
+    return setThreatLocation(world, ThreatId(id.raw()), room, position);
+  }
+  return setLocation(world, CharacterId(id.raw()), room, position);
 }
 
 /// \brief The R3 recovery procedure: re-plan to the same destination.
@@ -304,7 +326,7 @@ void interrupt(WorldState &world, CharacterId id, MovementState &state,
 /// Triggered by a genuinely blocked crossing (door locked or missing at
 /// resolution) or a failed pre-check. The destination is fixed (the goal
 /// is never changed — D4 as revised): a fresh findPath from the
-/// character's **current** room to the same destination, validated and
+/// agent's **current** room to the same destination, validated and
 /// built exactly like a fresh request, with execution continuing from the
 /// current position (remaining budget included; re-planning consumes no
 /// time — lastUpdateAt is untouched).
@@ -312,9 +334,9 @@ void interrupt(WorldState &world, CharacterId id, MovementState &state,
 /// \return true when a new plan is committed and the movement continues;
 ///   false when the movement ended — the goal was reached (arrival) or no
 ///   route exists / the route cannot be built (give up, kNoRoute).
-bool replan(WorldState &world, CharacterId id,
-            const CharacterState &character, MovementState &state) {
-  const RoomId from = character.agent.room;
+bool replan(WorldState &world, AgentId id, const AgentState &agent,
+            MovementState &state) {
+  const RoomId from = agent.room;
   const RoomId destination = state.destination;
 
   if (from == destination) {
@@ -334,7 +356,7 @@ bool replan(WorldState &world, CharacterId id,
   }
 
   MovementState plan;
-  if (!buildPlan(world, from, character.agent.position, route, plan)) {
+  if (!buildPlan(world, from, agent.position, route, plan)) {
     // The new route cannot be built (geometry fail-safe): give up.
     interrupt(world, id, state, MovementInterruptReason::kNoRoute);
     return false;
@@ -357,16 +379,19 @@ bool replan(WorldState &world, CharacterId id,
 ///
 /// See movement.hpp's updateMovement contract and proposal §3.4 for the
 /// loop's shape and the properties it guarantees.
-void processAgent(WorldState &world, CharacterId id) {
+void processAgent(WorldState &world, AgentId id) {
   entt::entity entity{};
   if (!EntityRegistry::tokenToEntt(id, entity)) {
     return; // Unreachable: the token came from the registry this step.
   }
   auto &registry = world.entities().enttRegistry();
-  CharacterState *character = registry.try_get<CharacterState>(entity);
+  // Agent-scoped (SIM-043): the kind guard is agent-shape — findAgent
+  // resolves characters' composed and threats' standalone AgentState
+  // alike (the same field both kinds carry).
+  const AgentState *agent = findAgent(world, id);
   MovementState *state = registry.try_get<MovementState>(entity);
-  if (character == nullptr || state == nullptr) {
-    return; // Not a character, or the state vanished: nothing to do.
+  if (agent == nullptr || state == nullptr) {
+    return; // Not an agent, or the state vanished: nothing to do.
   }
   if (state->status != MovementStatus::kMoving) {
     return; // Idle (or superseded within the step): nothing to consume.
@@ -405,13 +430,13 @@ void processAgent(WorldState &world, CharacterId id) {
   // position must still be strictly inside the current leg's room.
   {
     const MovementLeg &leg = state->legs[state->legIndex];
-    if (!isStrictlyInside(world, leg.room, character->agent.position)) {
-      if (character->agent.room == state->destination) {
+    if (!isStrictlyInside(world, leg.room, agent->position)) {
+      if (agent->room == state->destination) {
         // Goal reached however the agent got here.
         arrive(world, id, *state, state->destination);
         return;
       }
-      if (!replan(world, id, *character, *state)) {
+      if (!replan(world, id, *agent, *state)) {
         return; // Ended: gave up (or arrived through the re-plan).
       }
       // New plan committed: fall through into the budget loop with it.
@@ -439,8 +464,8 @@ void processAgent(WorldState &world, CharacterId id) {
       // (deterministic; M1 = one segment).
       const float walked = legLength - state->distanceRemaining;
       const Vec2 next = pointAtDistance(currentLeg.waypoints, walked + consume);
-      const Vec2 from = character->agent.position;
-      if (setLocation(world, id, currentLeg.room, next) != Status::kOk) {
+      const Vec2 from = agent->position;
+      if (writeAgentPosition(world, id, currentLeg.room, next) != Status::kOk) {
         // The write would leave the room's interior (concave clip, D2).
         // Terminal, NO re-plan: unchanged geometry reproduces the same
         // leg deterministically, so a re-plan could only fail the same
@@ -484,7 +509,7 @@ void processAgent(WorldState &world, CharacterId id) {
       // Genuinely blocked (R3): re-plan to the same destination. A
       // failed re-plan ends the movement (gave up, or arrived through
       // the re-plan); either way the state is idle and the loop stops.
-      if (!replan(world, id, *character, *state)) {
+      if (!replan(world, id, *agent, *state)) {
         return;
       }
       continue; // New plan committed: the loop resumes on it.
@@ -514,8 +539,8 @@ void processAgent(WorldState &world, CharacterId id) {
         (state->legIndex + 1 < state->legs.size())
             ? state->legs[state->legIndex + 1].waypoints.front()
             : state->arrivalPoint;
-    const Vec2 from = character->agent.position;
-    if (setLocation(world, id, crossing.to, flipTo) != Status::kOk) {
+    const Vec2 from = agent->position;
+    if (writeAgentPosition(world, id, crossing.to, flipTo) != Status::kOk) {
       if (opened) {
         world.environment().closeDoorByIndex(crossing.doorIndex);
       }
@@ -567,33 +592,34 @@ float movementSpeed(float agilityFraction) noexcept {
 // Controlled operations
 // ---------------------------------------------------------------------------
 
-Status startMovement(WorldState &world, CharacterId id,
+Status startMovement(WorldState &world, AgentId id,
                      std::vector<NavigationEdge> route) {
   // Validate first: nothing is mutated until every check passes — no
   // events, no component change, the existing movement (if any)
-  // untouched (the spawnCharacter posture).
-  const CharacterState *character = findCharacter(world, id);
-  if (character == nullptr) {
+  // untouched (the spawnCharacter posture). The guard is agent-shape
+  // (SIM-043): findAgent resolves characters' composed and threats'
+  // standalone AgentState alike.
+  const AgentState *agent = findAgent(world, id);
+  if (agent == nullptr) {
     return Status::kFailure;
   }
   if (route.empty()) {
     return Status::kFailure;
   }
-  if (route.back().to == character->agent.room) {
+  if (route.back().to == agent->room) {
     return Status::kFailure; // "Already there" is not a request (D5).
   }
 
   MovementState plan;
-  if (!buildPlan(world, character->agent.room, character->agent.position,
-                 route, plan)) {
+  if (!buildPlan(world, agent->room, agent->position, route, plan)) {
     return Status::kFailure;
   }
 
-  // All validated: commit. The state is always present on characters
+  // All validated: commit. The state is always present on agents
   // (R1); a miss is a foreign/corrupt entity and fails fail-safe.
   entt::entity entity{};
   if (!EntityRegistry::tokenToEntt(id, entity)) {
-    return Status::kFailure; // Unreachable: findCharacter resolved it.
+    return Status::kFailure; // Unreachable: findAgent resolved it.
   }
   MovementState *state =
       world.entities().enttRegistry().try_get<MovementState>(entity);
@@ -613,32 +639,31 @@ Status startMovement(WorldState &world, CharacterId id,
   return Status::kOk;
 }
 
-Status cancelMovement(WorldState &world, CharacterId id) {
-  const CharacterState *character = findCharacter(world, id);
-  if (character == nullptr) {
-    return Status::kFailure; // Invalid/foreign token or non-character.
+Status cancelMovement(WorldState &world, AgentId id) {
+  if (findAgent(world, id) == nullptr) {
+    return Status::kFailure; // Invalid/foreign token or non-agent.
   }
   entt::entity entity{};
   if (!EntityRegistry::tokenToEntt(id, entity)) {
-    return Status::kFailure; // Unreachable: findCharacter resolved it.
+    return Status::kFailure; // Unreachable: findAgent resolved it.
   }
   MovementState *state =
       world.entities().enttRegistry().try_get<MovementState>(entity);
   if (state == nullptr) {
-    return Status::kFailure; // Unreachable for characters (R1).
+    return Status::kFailure; // Unreachable for agents (R1).
   }
   if (state->status == MovementStatus::kMoving) {
     world.events().publish(
         MovementInterrupted{id, MovementInterruptReason::kCancelled});
   }
-  // Idempotent: a character that exists but is not moving is a
+  // Idempotent: an agent that exists but is not moving is a
   // successful no-op (the openDoor-on-open-door precedent).
   resetToIdle(*state);
   return Status::kOk;
 }
 
 const MovementState *findMovement(const WorldState &world,
-                                  CharacterId id) noexcept {
+                                  AgentId id) noexcept {
   if (!world.entities().valid(id)) {
     return nullptr;
   }
@@ -646,13 +671,13 @@ const MovementState *findMovement(const WorldState &world,
   if (!EntityRegistry::tokenToEntt(id, entity)) {
     return nullptr;
   }
-  const auto &registry = world.entities().enttRegistry();
-  // Character-scoped: a live non-character entity carries no
-  // CharacterState (the same kind guard setLocation uses).
-  if (registry.try_get<CharacterState>(entity) == nullptr) {
+  // Agent-scoped (SIM-043): the kind guard is agent-shape — findAgent
+  // resolves characters' composed and threats' standalone AgentState
+  // alike; a live non-agent entity (no AgentState) fails fail-safe.
+  if (findAgent(world, id) == nullptr) {
     return nullptr;
   }
-  return registry.try_get<MovementState>(entity);
+  return world.entities().enttRegistry().try_get<MovementState>(entity);
 }
 
 // ---------------------------------------------------------------------------
@@ -662,21 +687,37 @@ const MovementState *findMovement(const WorldState &world,
 void updateMovement(WorldState &world) {
   auto &registry = world.entities().enttRegistry();
 
-  // Collect the moving agents and sort by token (D8): entt's iteration
-  // order depends on create/destroy history, and multi-agent updates —
-  // and their event order — must be deterministic by construction.
-  std::vector<CharacterId> moving;
-  auto view = registry.view<CharacterState, MovementState>();
-  for (const entt::entity entity : view) {
-    if (registry.get<MovementState>(entity).status ==
-        MovementStatus::kMoving) {
-      moving.push_back(
-          CharacterId(EntityRegistry::tokenFromEntt(entity).raw()));
+  // Collect the moving agents and sort by token (D8; SIM-043): entt's
+  // iteration order depends on create/destroy history, and multi-agent
+  // updates — and their event order — must be deterministic by
+  // construction. The two kind views merge into ONE sorted walk
+  // (characters and threats interleave by token — door crossings
+  // serialise across kinds, the movement.md token-order argument
+  // extended).
+  std::vector<AgentId> moving;
+  {
+    auto view = registry.view<CharacterState, MovementState>();
+    for (const entt::entity entity : view) {
+      if (registry.get<MovementState>(entity).status ==
+          MovementStatus::kMoving) {
+        moving.push_back(
+            AgentId(EntityRegistry::tokenFromEntt(entity).raw()));
+      }
+    }
+  }
+  {
+    auto view = registry.view<ThreatState, MovementState>();
+    for (const entt::entity entity : view) {
+      if (registry.get<MovementState>(entity).status ==
+          MovementStatus::kMoving) {
+        moving.push_back(
+            AgentId(EntityRegistry::tokenFromEntt(entity).raw()));
+      }
     }
   }
   std::sort(moving.begin(), moving.end());
 
-  for (const CharacterId id : moving) {
+  for (const AgentId id : moving) {
     processAgent(world, id);
   }
 }

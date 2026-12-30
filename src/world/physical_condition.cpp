@@ -1,6 +1,8 @@
 // SIM-032: Physical condition implementation. See physical_condition.hpp
 // for the single-home design (the rule, the execution question, the
 // mutation path), the mid-route ruling and the module's boundaries.
+// SIM-043 (Q1-A): the mutation path and the resolver are agent-scoped —
+// threats attach a healthy condition at spawn and tire like characters.
 
 #include "barricade/world/physical_condition.hpp"
 
@@ -28,20 +30,21 @@ const PhysicalCondition *findPhysicalCondition(const WorldState &world,
   if (!EntityRegistry::tokenToEntt(id, entity)) {
     return nullptr;
   }
-  const auto &registry = world.entities().enttRegistry();
-  // Character-scoped: a live non-character entity carries no
-  // CharacterState (the same kind guard findMovement uses).
-  if (registry.try_get<CharacterState>(entity) == nullptr) {
+  // Agent-scoped (SIM-043): the kind guard is agent-shape — findAgent
+  // resolves characters' composed and threats' standalone AgentState
+  // alike. A live non-agent entity carries no AgentState and fails
+  // fail-safe.
+  if (findAgent(world, id) == nullptr) {
     return nullptr;
   }
-  return registry.try_get<PhysicalCondition>(entity);
+  return world.entities().enttRegistry().try_get<PhysicalCondition>(entity);
 }
 
 // ---------------------------------------------------------------------------
 // The mutation path
 // ---------------------------------------------------------------------------
 
-Status applyConditionDelta(WorldState &world, CharacterId id,
+Status applyConditionDelta(WorldState &world, AgentId id,
                            PhysicalDimension dimension,
                            ConditionValue delta) {
   // Validate first (the setLocation shape): token, kind guard, component —
@@ -54,20 +57,22 @@ Status applyConditionDelta(WorldState &world, CharacterId id,
   if (!EntityRegistry::tokenToEntt(id, entity)) {
     return Status::kFailure;
   }
-  auto &registry = world.entities().enttRegistry();
-  if (registry.try_get<CharacterState>(entity) == nullptr) {
+  // Agent-scoped (SIM-043 Q1-A): live agent of any kind — characters'
+  // composed and threats' standalone AgentState alike.
+  if (findAgent(world, id) == nullptr) {
     return Status::kFailure;
   }
-  PhysicalCondition *condition = registry.try_get<PhysicalCondition>(entity);
+  PhysicalCondition *condition =
+      world.entities().enttRegistry().try_get<PhysicalCondition>(entity);
   if (condition == nullptr) {
-    return Status::kFailure;
+    return Status::kFailure; // Unreachable for spawned agents (SIM-043).
   }
 
   const ConditionValue before = condition->get(dimension);
   const PhysicalCondition updated = condition->withDelta(dimension, delta);
   const ConditionValue after = updated.get(dimension);
   if (before == after) {
-    // The delta landed at a boundary the character already sits at (or is
+    // The delta landed at a boundary the agent already sits at (or is
     // zero): the clamping rule ran, nothing changed, nothing announced —
     // the event's name is a promise that something moved.
     return Status::kOk;
@@ -78,7 +83,7 @@ Status applyConditionDelta(WorldState &world, CharacterId id,
   return Status::kOk;
 }
 
-Status applyActionConditionEffects(WorldState &world, CharacterId id,
+Status applyActionConditionEffects(WorldState &world, AgentId id,
                                    ActionKind kind) {
   // SIM-036 D8: strength scales exertion at this single mutation path —
   // the executor's two call sites need no change, because they already

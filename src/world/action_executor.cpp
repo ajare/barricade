@@ -29,6 +29,7 @@
 #include "barricade/world/movement.hpp"
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/predicate_eval.hpp"
+#include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
@@ -46,18 +47,29 @@ namespace {
 // Enumeration (the objective_generation / movement precedent)
 // ---------------------------------------------------------------------------
 
-/// Every live character as a \c CharacterId, in ascending order.
+/// Every live agent as an \c AgentId, in ascending order (SIM-043: the
+/// merged walk — characters and threats interleave by token, the
+/// movement.md token-order argument extended to execution).
 ///
 /// The SIM-012 determinism rule: entt's iteration order depends on the
 /// create/destroy history, so every walk that could ever become observable
-/// sorts explicitly. \c CharacterState is the character-ness marker — every
-/// character carries it (spawn-attached), so this walk cannot silently widen.
-std::vector<CharacterId> liveCharacters(const WorldState &world) {
+/// sorts explicitly. The two kind views merge: both kinds carry their
+/// kind marker (\c CharacterState / \c ThreatState, spawn-attached), so
+/// this walk cannot silently widen to an unmarked kind.
+std::vector<AgentId> liveAgents(const WorldState &world) {
   const auto &registry = world.entities().enttRegistry();
-  std::vector<CharacterId> out;
-  auto view = registry.view<CharacterState>();
-  for (const entt::entity entity : view) {
-    out.push_back(CharacterId(EntityRegistry::tokenFromEntt(entity).raw()));
+  std::vector<AgentId> out;
+  {
+    auto view = registry.view<CharacterState>();
+    for (const entt::entity entity : view) {
+      out.push_back(AgentId(EntityRegistry::tokenFromEntt(entity).raw()));
+    }
+  }
+  {
+    auto view = registry.view<ThreatState>();
+    for (const entt::entity entity : view) {
+      out.push_back(AgentId(EntityRegistry::tokenFromEntt(entity).raw()));
+    }
   }
   std::sort(out.begin(), out.end());
   return out;
@@ -89,7 +101,7 @@ ActionInterruptionPolicy policyOf(ActionKind kind) noexcept {
 // The current step (D3, D5)
 // ---------------------------------------------------------------------------
 
-/// \brief A character's resolved current step: the objective whose plan is
+/// \brief An agent's resolved current step: the objective whose plan is
 /// running, the step index, and the step (copied — the plan may be
 /// re-fetched, the copy is what the start pipeline works on).
 struct CurrentStep {
@@ -98,16 +110,16 @@ struct CurrentStep {
   PlannedAction step;
 };
 
-/// \brief Resolve the character's current step (D3).
+/// \brief Resolve the agent's current step (D3).
 ///
 /// The primary slot → \c kActive → the managed plan is \c kEngaged with
 /// steps remaining. Everything else (no primary, suspended, no plan,
 /// interrupted / failed / completed) resolves to no current step: the
-/// character does nothing this turn. Secondaries are never read (D3 — the
+/// agent does nothing this turn. Secondaries are never read (D3 — the
 /// rule is structural).
 std::optional<CurrentStep> resolveCurrentStep(const WorldState &world,
-                                              CharacterId character) {
-  const ObjectiveSet *set = world.objectives().findSet(world, character);
+                                              AgentId agent) {
+  const ObjectiveSet *set = world.objectives().findSet(world, agent);
   if (set == nullptr || !set->primary.has_value()) {
     return std::nullopt;
   }
@@ -133,14 +145,14 @@ std::optional<CurrentStep> resolveCurrentStep(const WorldState &world,
 // Satisfaction (D5 step 1, D7's table)
 // ---------------------------------------------------------------------------
 
-/// \brief Is the step's goal already true for this character?
+/// \brief Is the step's goal already true for this agent?
 ///
 /// The per-kind satisfaction check (§3.6's table): a satisfied step is
 /// skipped via \c advanceStep with **no action events** (nothing was run).
 /// The door kinds require the door to resolve (a no-door address is neither
 /// satisfied nor startable — the door-resolution step fails it closed). A
 /// malformed parameter is not satisfied (the later steps fail it closed).
-bool isSatisfied(const WorldState &world, CharacterId character,
+bool isSatisfied(const WorldState &world, AgentId agent,
                  const PlannedAction &step, ActionKind kind) {
   switch (kind) {
   case ActionKind::kMove: {
@@ -148,8 +160,10 @@ bool isSatisfied(const WorldState &world, CharacterId character,
     if (param == nullptr) {
       return false;
     }
-    const CharacterState *agent = findCharacter(world, character);
-    return agent != nullptr && agent->agent.room == param->room;
+    // Agent-scoped (SIM-043): the room read is findAgent's — characters'
+    // composed and threats' standalone AgentState alike.
+    const AgentState *agentState = findAgent(world, agent);
+    return agentState != nullptr && agentState->room == param->room;
   }
   case ActionKind::kOpenDoor: {
     const DoorParameter *param = std::get_if<DoorParameter>(&step.parameter);
@@ -180,15 +194,15 @@ bool isSatisfied(const WorldState &world, CharacterId character,
     // step's goal is true. An unknown target is not satisfied (the
     // kKnowsAgent precondition fails it closed).
     const KnownEntity *known =
-        findKnownEntity(world, character, param->entity);
+        findKnownEntity(world, agent, param->entity);
     if (known == nullptr) {
       return false;
     }
-    const CharacterState *agent = findCharacter(world, character);
-    return agent != nullptr && agent->agent.room == known->lastKnownRoom;
+    const AgentState *agentState = findAgent(world, agent);
+    return agentState != nullptr && agentState->room == known->lastKnownRoom;
   }
   case ActionKind::kStop: {
-    const MovementState *movement = findMovement(world, character);
+    const MovementState *movement = findMovement(world, agent);
     return movement != nullptr && movement->status == MovementStatus::kIdle;
   }
   case ActionKind::kCount:
@@ -209,14 +223,15 @@ bool isSatisfied(const WorldState &world, CharacterId character,
 /// route is the edge list \c startMovement consumes (the door decisions
 /// travel with it). False when the endpoints do not resolve or no route
 /// exists (the caller fails the step \c kNoRoute).
-bool computeRoute(const WorldState &world, CharacterId character,
+bool computeRoute(const WorldState &world, AgentId agent,
                   const PlannedAction &step, ActionKind kind,
                   std::vector<NavigationEdge> &outRoute) {
-  const CharacterState *agent = findCharacter(world, character);
-  if (agent == nullptr) {
+  // Agent-scoped (SIM-043): the start room is findAgent's.
+  const AgentState *agentState = findAgent(world, agent);
+  if (agentState == nullptr) {
     return false;
   }
-  const RoomId from = agent->agent.room;
+  const RoomId from = agentState->room;
   RoomId to;
   if (kind == ActionKind::kMove) {
     const RoomParameter *param = std::get_if<RoomParameter>(&step.parameter);
@@ -230,7 +245,7 @@ bool computeRoute(const WorldState &world, CharacterId character,
       return false;
     }
     const KnownEntity *known =
-        findKnownEntity(world, character, param->entity);
+        findKnownEntity(world, agent, param->entity);
     if (known == nullptr) {
       return false; // Unknown target: the kKnowsAgent precondition fails it.
     }
@@ -279,14 +294,14 @@ void writeProgressFromPlan(WorldState &world, ObjectiveId objective) {
 // ---------------------------------------------------------------------------
 
 const ActionInstance *ActionExecutor::find(const WorldState &world,
-                                           CharacterId character) const
+                                           AgentId agent) const
     noexcept {
-  // Dead-owner invisibility: a dead character's record is invisible here
+  // Dead-owner invisibility: a dead agent's record is invisible here
   // (the reasoned sweep clears it, never silently).
-  if (findCharacter(world, character) == nullptr) {
+  if (findAgent(world, agent) == nullptr) {
     return nullptr;
   }
-  const auto it = records_.find(character);
+  const auto it = records_.find(agent);
   if (it == records_.end()) {
     return nullptr;
   }
@@ -294,13 +309,13 @@ const ActionInstance *ActionExecutor::find(const WorldState &world,
 }
 
 ActionInterruptResult ActionExecutor::interruptAction(WorldState &world,
-                                                      CharacterId character) {
-  // Fixed check order (character → record → policy); the rejections change
+                                                      AgentId agent) {
+  // Fixed check order (agent → record → policy); the rejections change
   // nothing and publish nothing.
-  if (findCharacter(world, character) == nullptr) {
+  if (findAgent(world, agent) == nullptr) {
     return ActionInterruptResult::kUnknownCharacter;
   }
-  const auto it = records_.find(character);
+  const auto it = records_.find(agent);
   if (it == records_.end()) {
     return ActionInterruptResult::kNoAction;
   }
@@ -313,7 +328,7 @@ ActionInterruptResult ActionExecutor::interruptAction(WorldState &world,
   // untouched (the caller composes the plan-level response).
   const ActionId action = it->second.action;
   records_.erase(it);
-  world.events().publish(ActionInterrupted{action, character,
+  world.events().publish(ActionInterrupted{action, agent,
                                            ActionInterruptReason::kExplicit});
   return ActionInterruptResult::kInterrupted;
 }
@@ -322,8 +337,8 @@ ActionInterruptResult ActionExecutor::interruptAction(WorldState &world,
 // ActionExecutor: the handler-facing stamps (friend: installActionExecutor)
 // ---------------------------------------------------------------------------
 
-void ActionExecutor::stampArrived(CharacterId character) noexcept {
-  const auto it = records_.find(character);
+void ActionExecutor::stampArrived(AgentId agent) noexcept {
+  const auto it = records_.find(agent);
   if (it == records_.end() || !isDelegatedKind(it->second.kind)) {
     return; // No record, or a non-delegated record ignores movement events.
   }
@@ -340,10 +355,10 @@ void ActionExecutor::stampArrived(CharacterId character) noexcept {
   it->second.arrived = true;
 }
 
-void ActionExecutor::stampMovementEnded(CharacterId character,
+void ActionExecutor::stampMovementEnded(AgentId agent,
                                         MovementInterruptReason reason)
     noexcept {
-  const auto it = records_.find(character);
+  const auto it = records_.find(agent);
   if (it == records_.end() || !isDelegatedKind(it->second.kind)) {
     return;
   }
@@ -358,7 +373,7 @@ void ActionExecutor::stampMovementEnded(CharacterId character,
 }
 
 void ActionExecutor::stampPlanReplaced(ObjectiveId objective) noexcept {
-  for (auto &[character, record] : records_) {
+  for (auto &[agent, record] : records_) {
     if (record.objective == objective) {
       record.planReplaced = true;
     }
@@ -369,22 +384,22 @@ void ActionExecutor::stampPlanReplaced(ObjectiveId objective) noexcept {
 // ActionExecutor: the endings (friend: updateActions)
 // ---------------------------------------------------------------------------
 
-void ActionExecutor::finishComplete(WorldState &world, CharacterId character,
+void ActionExecutor::finishComplete(WorldState &world, AgentId agent,
                                     const ActionInstance &record,
                                     bool bridgeToPlan) {
   const ActionId action = record.action;
   const ObjectiveId objective = record.objective;
   const ActionKind kind = record.kind; // Copy: the record is erased below.
-  records_.erase(character); // State first: the record is gone before the
+  records_.erase(agent); // State first: the record is gone before the
                              // event describes it (the house order).
-  world.events().publish(ActionCompleted{action, character});
+  world.events().publish(ActionCompleted{action, agent});
   // SIM-032: the action's exertion lands at completion — the per-kind
   // table (physical_condition.hpp), applied after ActionCompleted (the
   // completion is recorded, then its bodily consequence) and before the
   // plan bridge. Empty table entries (wait, stop) are no-ops. The record
-  // guaranteed a live character with the component, so the call cannot
+  // guaranteed a live agent with the component, so the call cannot
   // fail validation.
-  static_cast<void>(applyActionConditionEffects(world, character, kind));
+  static_cast<void>(applyActionConditionEffects(world, agent, kind));
   if (bridgeToPlan) {
     // The action event precedes the plan-layer event (ordering rule);
     // advanceStep's guard no-ops for a non-engaged plan (index preserved).
@@ -394,25 +409,25 @@ void ActionExecutor::finishComplete(WorldState &world, CharacterId character,
 }
 
 void ActionExecutor::finishInterrupted(WorldState &world,
-                                       CharacterId character,
+                                       AgentId agent,
                                        const ActionInstance &record,
                                        ActionInterruptReason reason) {
   const ActionId action = record.action;
-  records_.erase(character);
-  world.events().publish(ActionInterrupted{action, character, reason});
+  records_.erase(agent);
+  world.events().publish(ActionInterrupted{action, agent, reason});
   // No plan-layer call: an interruption does not touch the plan — the
   // caller composes the plan-level response (SIM-028).
 }
 
-void ActionExecutor::finishFailed(WorldState &world, CharacterId character,
+void ActionExecutor::finishFailed(WorldState &world, AgentId agent,
                                   const ActionInstance &record,
                                   ActionFailureReason reason,
                                   bool bridgeToPlan) {
   const ActionId action = record.action;
   const ObjectiveId objective = record.objective;
-  records_.erase(character);
+  records_.erase(agent);
   // ActionFailed precedes the plan-layer event (cause before effect).
-  world.events().publish(ActionFailed{action, character, reason});
+  world.events().publish(ActionFailed{action, agent, reason});
   if (bridgeToPlan) {
     // The failure bridge (SIM-026 D5): kExecutionFailed carries no
     // sub-reason (the action's diagnostics ride its own records); the
@@ -425,7 +440,7 @@ void ActionExecutor::finishFailed(WorldState &world, CharacterId character,
 }
 
 void ActionExecutor::tryCompleteTimed(WorldState &world,
-                                      CharacterId character,
+                                      AgentId agent,
                                       const ActionInstance &record,
                                       bool bridgeToPlan) {
   const SimDuration elapsed = world.now() - record.startedAt;
@@ -441,7 +456,7 @@ void ActionExecutor::tryCompleteTimed(WorldState &world,
     if (param == nullptr) {
       // Malformed (out of contract): the door kind's parameter is not a
       // DoorParameter. Fail closed.
-      finishFailed(world, character, record,
+      finishFailed(world, agent, record,
                    ActionFailureReason::kPreconditionFailed, bridgeToPlan);
       return;
     }
@@ -453,22 +468,22 @@ void ActionExecutor::tryCompleteTimed(WorldState &world,
                                             param->door.edgeIndex,
                                             param->door.t);
     if (transition != Status::kOk) {
-      finishFailed(world, character, record,
+      finishFailed(world, agent, record,
                    ActionFailureReason::kDoorTransitionRejected, bridgeToPlan);
       return;
     }
   }
-  finishComplete(world, character, record, bridgeToPlan);
+  finishComplete(world, agent, record, bridgeToPlan);
 }
 
 // ---------------------------------------------------------------------------
 // ActionExecutor: the consume path (D4, D8, D9)
 // ---------------------------------------------------------------------------
 
-void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
-  const auto it = records_.find(character);
+void ActionExecutor::consumeRecord(WorldState &world, AgentId agent) {
+  const auto it = records_.find(agent);
   if (it == records_.end()) {
-    return; // Defensive: transitionCharacter guarantees a record here.
+    return; // Defensive: transitionAgent guarantees a record here.
   }
   const ActionInstance &record = it->second;
 
@@ -477,7 +492,7 @@ void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
   // orphaned plan is invisible) — the objective ended or the owner died.
   const ManagedPlan *plan = world.plans().find(world, record.objective);
   if (plan == nullptr) {
-    finishInterrupted(world, character, record,
+    finishInterrupted(world, agent, record,
                       ActionInterruptReason::kObjectiveEnded);
     return;
   }
@@ -491,9 +506,9 @@ void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
   // (the plan is gone — advancing would advance the replacement).
   if (record.planReplaced) {
     if (uninterruptible) {
-      tryCompleteTimed(world, character, record, /*bridgeToPlan=*/false);
+      tryCompleteTimed(world, agent, record, /*bridgeToPlan=*/false);
     } else {
-      finishInterrupted(world, character, record,
+      finishInterrupted(world, agent, record,
                         ActionInterruptReason::kPlanReplaced);
     }
     return;
@@ -505,9 +520,9 @@ void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
     if (uninterruptible) {
       // Run to completion; advanceStep guards to kEngaged (no-ops), so the
       // index is preserved for a later resume.
-      tryCompleteTimed(world, character, record, /*bridgeToPlan=*/true);
+      tryCompleteTimed(world, agent, record, /*bridgeToPlan=*/true);
     } else {
-      finishInterrupted(world, character, record,
+      finishInterrupted(world, agent, record,
                         ActionInterruptReason::kPlanInterrupted);
     }
     return;
@@ -518,7 +533,7 @@ void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
   // does not cover it; clear the record with the closest reason and no plan
   // call (the plan layer already recorded its own ending).
   if (plan->state != PlanState::kEngaged) {
-    finishInterrupted(world, character, record,
+    finishInterrupted(world, agent, record,
                       ActionInterruptReason::kPlanInterrupted);
     return;
   }
@@ -529,18 +544,18 @@ void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
       // Arrival: the movement system already wrote the room and position
       // (the +kInRoom resolution point is movement's); the executor consumes
       // the step and completes.
-      finishComplete(world, character, record, /*bridgeToPlan=*/true);
+      finishComplete(world, agent, record, /*bridgeToPlan=*/true);
     } else if (record.ended) {
       if (record.endingReason == MovementInterruptReason::kNoRoute ||
           record.endingReason == MovementInterruptReason::kPathInvalid) {
         // Give-up: the step's goal is unreachable and the sequence broke.
-        finishFailed(world, character, record,
+        finishFailed(world, agent, record,
                      ActionFailureReason::kMovementInterrupted,
                      /*bridgeToPlan=*/true);
       } else {
         // kCancelled / kSuperseded — external takeover (today still the
         // order channel's). The plan is NOT at fault; it is untouched.
-        finishInterrupted(world, character, record,
+        finishInterrupted(world, agent, record,
                           ActionInterruptReason::kCancelled);
       }
     }
@@ -549,16 +564,16 @@ void ActionExecutor::consumeRecord(WorldState &world, CharacterId character) {
   }
 
   // Timed kind (wait, openDoor, closeDoor): the duration consumption.
-  tryCompleteTimed(world, character, record, /*bridgeToPlan=*/true);
+  tryCompleteTimed(world, agent, record, /*bridgeToPlan=*/true);
 }
 
 // ---------------------------------------------------------------------------
 // ActionExecutor: the start pipeline (D5)
 // ---------------------------------------------------------------------------
 
-void ActionExecutor::startNext(WorldState &world, CharacterId character) {
+void ActionExecutor::startNext(WorldState &world, AgentId agent) {
   const std::optional<CurrentStep> current =
-      resolveCurrentStep(world, character);
+      resolveCurrentStep(world, agent);
   if (!current.has_value()) {
     return; // Nothing to pursue this turn.
   }
@@ -571,7 +586,7 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
   const ActionDefinition *def = world.actions().get(step.action);
   if (def == nullptr) {
     world.events().publish(
-        ActionFailed{step.action, character,
+        ActionFailed{step.action, agent,
                      ActionFailureReason::kPreconditionFailed});
     world.plans().failPlan(
         world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
@@ -581,7 +596,7 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
 
   // (1) Satisfaction check: the goal already true → skip via advanceStep,
   // no action events. (The resume reconciliation falls out of it — D10.)
-  if (isSatisfied(world, character, step, kind)) {
+  if (isSatisfied(world, agent, step, kind)) {
     world.plans().advanceStep(world, objective);
     writeProgressFromPlan(world, objective);
     return;
@@ -597,7 +612,7 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
                          param->door.t)
              .has_value()) {
       world.events().publish(
-          ActionFailed{step.action, character,
+          ActionFailed{step.action, agent,
                        ActionFailureReason::kPreconditionFailed});
       world.plans().failPlan(
           world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
@@ -613,9 +628,9 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
        kActionPreconditions[static_cast<std::size_t>(kind)]) {
     const std::optional<Predicate> grounded = groundPredicate(pk, step.parameter);
     if (!grounded.has_value() ||
-        !holdsPredicate(world, character, *grounded)) {
+        !holdsPredicate(world, agent, *grounded)) {
       world.events().publish(
-          ActionFailed{step.action, character,
+          ActionFailed{step.action, agent,
                        ActionFailureReason::kPreconditionFailed});
       world.plans().failPlan(
           world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
@@ -630,9 +645,9 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
   // same bridge as a precondition failure: the condition changed since the
   // plan was made — the mid-route bite (SIM-032 proposal §3.7: the leg in
   // flight ran to completion; this is the next boundary).
-  if (!actionPossibleNow(world, character, kind)) {
+  if (!actionPossibleNow(world, agent, kind)) {
     world.events().publish(
-        ActionFailed{step.action, character,
+        ActionFailed{step.action, agent,
                      ActionFailureReason::kPreconditionFailed});
     world.plans().failPlan(
         world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
@@ -643,9 +658,9 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
   // R5 names; the edge list startMovement consumes.
   std::vector<NavigationEdge> route;
   if (isDelegatedKind(kind) &&
-      !computeRoute(world, character, step, kind, route)) {
+      !computeRoute(world, agent, step, kind, route)) {
     world.events().publish(
-        ActionFailed{step.action, character, ActionFailureReason::kNoRoute});
+        ActionFailed{step.action, agent, ActionFailureReason::kNoRoute});
     world.plans().failPlan(
         world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
     return;
@@ -656,14 +671,14 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
   // then the plan advances. No record lingers — the action started and
   // completed within this update.
   if (kind == ActionKind::kStop) {
-    world.events().publish(ActionStarted{step.action, character});
-    cancelMovement(world, character); // Publishes kCancelled iff moving (the
+    world.events().publish(ActionStarted{step.action, agent});
+    cancelMovement(world, agent); // Publishes kCancelled iff moving (the
                                       // satisfaction check guaranteed moving).
-    world.events().publish(ActionCompleted{step.action, character});
+    world.events().publish(ActionCompleted{step.action, agent});
     // SIM-032: kStop's table entry is empty today; the call keeps every
     // completion path uniform (a no-op until the table says otherwise),
     // in the same relative order as finishComplete.
-    static_cast<void>(applyActionConditionEffects(world, character, kind));
+    static_cast<void>(applyActionConditionEffects(world, agent, kind));
     world.plans().advanceStep(world, objective);
     writeProgressFromPlan(world, objective);
     return;
@@ -674,10 +689,10 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
   // validate-first rejection fails the step closed (a failed start leaves no
   // record).
   if (isDelegatedKind(kind)) {
-    const Status started = startMovement(world, character, route);
+    const Status started = startMovement(world, agent, route);
     if (started != Status::kOk) {
       world.events().publish(
-          ActionFailed{step.action, character, ActionFailureReason::kNoRoute});
+          ActionFailed{step.action, agent, ActionFailureReason::kNoRoute});
       world.plans().failPlan(
           world, objective, PlanFailure{PlanFailureReason::kExecutionFailed});
       return;
@@ -696,8 +711,8 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
   record.startedAt = world.now();
   record.duration = def->estimatedDuration;
   record.delegated = isDelegatedKind(kind);
-  records_[character] = record;
-  world.events().publish(ActionStarted{step.action, character});
+  records_[agent] = record;
+  world.events().publish(ActionStarted{step.action, agent});
 }
 
 // ---------------------------------------------------------------------------
@@ -707,14 +722,14 @@ void ActionExecutor::startNext(WorldState &world, CharacterId character) {
 void ActionExecutor::sweepDeadRecords(WorldState &world) {
   // Phase A: a dead owner's record is cleared through the reasoned path,
   // never silently (the guarantee §3.15). The erase uses the returned
-  // iterator (safe mid-iteration); the event carries the dead character's
+  // iterator (safe mid-iteration); the event carries the dead agent's
   // id as data (an event payload is a snapshot, never a live token).
   for (auto it = records_.begin(); it != records_.end();) {
-    if (findCharacter(world, it->first) == nullptr) {
+    if (findAgent(world, it->first) == nullptr) {
       const ActionId action = it->second.action;
-      const CharacterId character = it->first;
+      const AgentId agent = it->first;
       it = records_.erase(it);
-      world.events().publish(ActionInterrupted{action, character,
+      world.events().publish(ActionInterrupted{action, agent,
                                                ActionInterruptReason::kObjectiveEnded});
     } else {
       ++it;
@@ -722,21 +737,21 @@ void ActionExecutor::sweepDeadRecords(WorldState &world) {
   }
 }
 
-void ActionExecutor::transitionCharacter(WorldState &world,
-                                         CharacterId character) {
+void ActionExecutor::transitionAgent(WorldState &world,
+                                         AgentId agent) {
   // The completed-plan progress housekeeping first (D13): an empty plan
   // that completed at engage carries 1.0 (its 0/0 has no formula).
-  syncCompletedProgress(world, character);
-  if (records_.find(character) != records_.end()) {
-    consumeRecord(world, character);
+  syncCompletedProgress(world, agent);
+  if (records_.find(agent) != records_.end()) {
+    consumeRecord(world, agent);
   } else {
-    startNext(world, character);
+    startNext(world, agent);
   }
 }
 
 void ActionExecutor::syncCompletedProgress(WorldState &world,
-                                           CharacterId character) {
-  const ObjectiveSet *set = world.objectives().findSet(world, character);
+                                           AgentId agent) {
+  const ObjectiveSet *set = world.objectives().findSet(world, agent);
   if (set == nullptr || !set->primary.has_value()) {
     return;
   }
@@ -763,11 +778,11 @@ void updateActions(WorldState &world) {
   ActionExecutor &executor = world.executions();
   // Phase A: clear the dead owners' records (the reasoned path).
   executor.sweepDeadRecords(world);
-  // Phase B: every live character, ascending token order, one transition
-  // each (the SIM-012 rule; at most one transition per character per turn —
+  // Phase B: every live agent, ascending token order, one transition
+  // each (the SIM-012 rule; at most one transition per agent per turn —
   // D4).
-  for (const CharacterId character : liveCharacters(world)) {
-    executor.transitionCharacter(world, character);
+  for (const AgentId agent : liveAgents(world)) {
+    executor.transitionAgent(world, agent);
   }
 }
 

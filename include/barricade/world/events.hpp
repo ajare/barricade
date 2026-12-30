@@ -67,19 +67,24 @@ struct EntityDestroyed {
   EntityId entity; ///< The entity that ceased to exist.
 };
 
-/// \brief A character changed position.
+/// \brief An agent changed position (SIM-012; SIM-043 widened the payload
+/// to the agent domain — threats move through the same system). The struct
+/// name keeps its SIM-012 spelling: recorded naming debt — the rename lands
+/// with the first threat-facing display surface (SIM-040's deferral
+/// precedent).
 struct CharacterMoved {
-  CharacterId character; ///< Who moved.
+  AgentId character; ///< Who moved (any agent kind).
   Vec2 from;             ///< Position before the move.
   Vec2 to;               ///< Position after the move.
 };
 
-/// \brief A character entered a room.
+/// \brief An agent entered a room (SIM-012; payload widened in SIM-043 —
+/// the struct name is the same recorded naming debt as \c CharacterMoved).
 ///
 /// Rooms are environment data, not entities (SIM-002 scope rule); \c RoomId
 /// is the room's identity type and nothing more.
 struct CharacterEnteredRoom {
-  CharacterId character; ///< Who entered.
+  AgentId character; ///< Who entered (any agent kind).
   RoomId room;           ///< The room entered.
 };
 
@@ -88,14 +93,14 @@ struct CharacterEnteredRoom {
 /// delivered event always describes a made record).
 struct ActionStarted {
   ActionId action;   ///< The action that started.
-  CharacterId actor; ///< Who started it.
+  AgentId actor;     ///< Who started it.
 };
 
 /// \brief An action completed (SIM-027 publishes it: the record cleared,
 /// the step consumed through \c PlanManager::advanceStep).
 struct ActionCompleted {
   ActionId action;   ///< The action that completed.
-  CharacterId actor; ///< Who completed it.
+  AgentId actor;     ///< Who completed it.
 };
 
 /// \brief An action's pursuit ended before completion (SIM-027).
@@ -106,7 +111,7 @@ struct ActionCompleted {
 /// never cancels movement it does not provably own.
 struct ActionInterrupted {
   ActionId action;               ///< The action that was interrupted.
-  CharacterId actor;             ///< Who ran it.
+  AgentId actor;                 ///< Who ran it.
   ActionInterruptReason reason;  ///< Why the pursuit ended.
 };
 
@@ -119,7 +124,7 @@ struct ActionInterrupted {
 /// event published before this one.
 struct ActionFailed {
   ActionId action;              ///< The action that failed.
-  CharacterId actor;            ///< Who ran it.
+  AgentId actor;                ///< Who ran it.
   ActionFailureReason reason;   ///< Why it failed.
 };
 
@@ -139,23 +144,26 @@ struct ThreatDetected {
   CharacterId observer; ///< The character that was spotted.
 };
 
-/// \brief A character completed its movement (SIM-012).
+/// \brief An agent completed its movement (SIM-012; payload widened to the
+/// agent domain in SIM-043).
 struct MovementCompleted {
-  CharacterId character; ///< Who arrived.
+  AgentId character; ///< Who arrived (any agent kind).
   RoomId destination;    ///< The room reached (payload snapshot).
 };
 
-/// \brief A character's movement ended before arrival (SIM-012).
+/// \brief An agent's movement ended before arrival (SIM-012; payload
+/// widened in SIM-043).
 struct MovementInterrupted {
-  CharacterId character;          ///< Who stopped.
+  AgentId character;          ///< Who stopped (any agent kind).
   MovementInterruptReason reason; ///< Why (movement.hpp).
 };
 
-/// \brief A character's movement re-planned its route mid-execution
-/// (SIM-012, R3). The movement **continues**: the original route became
-/// infeasible and a new route to the same destination is now executing.
+/// \brief An agent's movement re-planned its route mid-execution
+/// (SIM-012, R3; payload widened in SIM-043). The movement **continues**:
+/// the original route became infeasible and a new route to the same
+/// destination is now executing.
 struct MovementReplanned {
-  CharacterId character; ///< Who re-planned.
+  AgentId character; ///< Who re-planned (any agent kind).
   RoomId destination;    ///< The unchanged destination (snapshot).
 };
 
@@ -276,7 +284,7 @@ struct ObjectiveSelected {
 /// lookup (the \c ActionStarted shape).
 struct PlanEngaged {
   ObjectiveId objective; ///< The objective the plan was planned for.
-  CharacterId agent;     ///< Whose plan it is (the objective's owner).
+  AgentId agent;         ///< Whose plan it is (the objective's owner).
 };
 
 /// \brief A plan was interrupted (SIM-026).
@@ -288,7 +296,7 @@ struct PlanEngaged {
 /// (SIM-026 D9). The reason rides the event and is stored nowhere else.
 struct PlanInterrupted {
   ObjectiveId objective;       ///< The objective whose plan was interrupted.
-  CharacterId agent;           ///< Whose plan it is.
+  AgentId agent;               ///< Whose plan it is.
   PlanInterruptReason reason;  ///< Why (plan.hpp).
 };
 
@@ -300,7 +308,7 @@ struct PlanInterrupted {
 /// the caller composes \c checkPlanValidity around its own resume policy.
 struct PlanResumed {
   ObjectiveId objective; ///< The objective whose plan was resumed.
-  CharacterId agent;     ///< Whose plan it is.
+  AgentId agent;         ///< Whose plan it is.
 };
 
 /// \brief A plan was completed (SIM-026).
@@ -314,7 +322,7 @@ struct PlanResumed {
 /// never automatic.
 struct PlanCompleted {
   ObjectiveId objective; ///< The objective whose plan completed.
-  CharacterId agent;     ///< Whose plan it is.
+  AgentId agent;         ///< Whose plan it is.
 };
 
 /// \brief A plan failed (SIM-026).
@@ -337,7 +345,7 @@ struct PlanCompleted {
 /// not abandoned anything by itself.
 struct PlanFailed {
   ObjectiveId objective;           ///< The objective whose plan failed.
-  CharacterId agent;               ///< Whose plan it is.
+  AgentId agent;                   ///< Whose plan it is.
   PlanFailureReason reason;        ///< Why (plan.hpp).
   NoPlanReason noPlan;             ///< Planner's reason, meaningful iff
                                    ///< \c kPlannerNoPlan (plan.hpp).
@@ -357,13 +365,15 @@ struct PlanFailed {
 /// around this record.
 struct PlanReplanned {
   ObjectiveId objective; ///< The objective whose plan was replaced.
-  CharacterId agent;     ///< Whose plan it is.
+  AgentId agent;         ///< Whose plan it is.
 };
 
-/// \brief A character's physical condition changed (SIM-032).
+/// \brief An agent's physical condition changed (SIM-032; SIM-043 Q1-A
+/// widened the mutation path to threats — the payload was always
+/// \c EntityId).
 ///
 /// Published by the mutation path (\c applyConditionDelta) — one per delta
-/// that actually moved a value; a delta clamped at a boundary the character
+/// that actually moved a value; a delta clamped at a boundary the agent
 /// already sits at publishes nothing (the event's name is a promise that
 /// something changed). The payload is cause-agnostic: an action's exertion,
 /// an attack's damage (SIM-044) and a scenario author's adjustment are

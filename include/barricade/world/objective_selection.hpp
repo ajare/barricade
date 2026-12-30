@@ -400,7 +400,7 @@ SelectionDecision selectObjective(const ObjectiveCandidateSet &set,
 /// \param agent whose holdings the decision applies to
 /// \param decision the decision to apply (from \c selectObjective, or a
 ///   value-constructed equivalent)
-SelectionCommitResult commitSelection(WorldState &world, CharacterId agent,
+SelectionCommitResult commitSelection(WorldState &world, AgentId agent,
                                       const SelectionDecision &decision);
 
 /// \brief Run the chain — sweep → collect → score → select → commit.
@@ -431,7 +431,7 @@ SelectionCommitResult commitSelection(WorldState &world, CharacterId agent,
 /// \note SIM-029: this entry delegates to \c runDecisionSelectionTraced and
 /// takes its \c .decision — the chain lives in one place; the behaviour is
 /// bit-identical (the shipped selection tests pin it untouched).
-SelectionDecision runDecisionSelection(WorldState &world, CharacterId agent,
+SelectionDecision runDecisionSelection(WorldState &world, AgentId agent,
                                        const EvaluationTerms &evalTerms =
                                            kDefaultEvaluationTerms,
                                        const SelectionTerms &selTerms =
@@ -482,7 +482,7 @@ struct SelectionDiagnostics;
 /// \param selTerms the selection terms (default:
 ///   \c kDefaultSelectionTerms)
 SelectionDiagnostics runDecisionSelectionTraced(WorldState &world,
-                                                CharacterId agent,
+                                                AgentId agent,
                                                 const EvaluationTerms &evalTerms =
                                                     kDefaultEvaluationTerms,
                                                 const SelectionTerms &selTerms =

@@ -57,18 +57,21 @@
 /// the idle \c MovementState (SIM-012 R1 — always present, never detached),
 /// the \c Senses mapped from the authored \c ThreatSenses (SIM-040 D6 —
 /// fail-closed per sense; a threat that authors no senses gets the empty
-/// component, attached and detecting nothing) and the empty \c KnowledgeBase
+/// component, attached and detecting nothing), the empty \c KnowledgeBase
 /// (SIM-014 — always present, never detached; filled from spawn by the
 /// shipped handlers, and SIM-041's read-side query — \c recentHearings —
-/// surfaces its heard disturbances). The
-/// character-family runtime components (\c PhysicalCondition, \c
-/// PsychologyState, \c RelationshipMap) are **not** attached: their modules'
-/// write paths are character-kind-guarded, and no M4 ticket requires them on
-/// a threat — the fail-closed resolvers (physical_condition.hpp, psychology,
-/// relationship) already answer null for agents without the component
-/// ("SIM-039's threats are the first entity kind that could lack it"). A
-/// threat that becomes damageable (a SIM-044 decision) extends its guard and
-/// attaches condition then.
+/// surfaces its heard disturbances) and the healthy \c PhysicalCondition
+/// (SIM-043 Q1-A — the same component and \c healthy() shape
+/// spawnCharacter attaches; the condition gate's landing: with the
+/// component present the single fail-closed rule decides for threats
+/// exactly as for characters, and threats tire under exertion). The
+/// remaining character-family runtime components (\c PsychologyState, \c
+/// RelationshipMap) are **not** attached: their modules' write paths are
+/// character-kind-guarded, and no ticket requires them on a threat — the
+/// fail-closed resolvers (psychology, relationship) answer null for agents
+/// without the component. A threat that becomes damageable (a SIM-044
+/// decision) extends the damage guards then; the condition itself already
+/// ships.
 ///
 /// \par Behaviour
 /// State types are inert data. Spawning, location mutation and queries are
@@ -84,9 +87,12 @@
 /// KnowledgeBase fills and prunes; a threat that detects a character also
 /// emits \c ThreatDetected — SIM-040 D8; the \c Observation record shape
 /// was built with threats in mind — its observer/observed are \c EntityId's
-/// "that survive threats and world objects without change"). Every *acting*
-/// system (decision loop, movement, psychology) stays character-guarded
-/// until SIM-043+; detection remains detection (SIM-040 D9/D10).
+/// "that survive threats and world objects without change"). As of SIM-043
+/// the *acting* systems are agent-scoped too (movement, planning,
+/// execution and the decision loop walk every agent kind), so a threat with
+/// authored capabilities plans and acts through the same chain as a
+/// character; psychology remains character-guarded until its ticket.
+/// Detection remains detection (SIM-040 D9/D10).
 
 #include "barricade/core/ids.hpp"
 #include "barricade/core/status.hpp"
@@ -115,9 +121,12 @@ class WorldState; ///< Free functions below take it by reference only.
 ///
 /// - \c canAttack — SIM-044 (attack resolution and damage);
 /// - \c canHide — SIM-045 (concealment);
-/// - \c canRetreat — SIM-043/044 (the retreat action and its trigger
-///   state; SIM-042 declined the retreat rule — no knowledge input
-///   distinguishes retreat from pursuit, sim-042 proposal D3.4);
+/// - \c canRetreat — SIM-044 (the retreat action and its trigger state;
+///   SIM-042 declined the retreat rule — no knowledge input distinguishes
+///   retreat from pursuit, sim-042 proposal D3.4 — and SIM-043's Q2
+///   ruling deferred the whole behaviour to SIM-044: with attacks
+///   (SIM-044) there is no trigger input yet, and shipping the vocabulary
+///   now would be the first dormant flag in the codebase);
 /// - \c canSearch — SIM-042/043 (searching last-known locations — SIM-042
 ///   ships the generation rule's reader; SIM-043 the action. SIM-041
 ///   shipped the knowledge inputs the search reads);
@@ -131,7 +140,7 @@ class WorldState; ///< Free functions below take it by reference only.
 struct ThreatCapabilities {
   bool canAttack = false;   ///< The threat may attack (SIM-044).
   bool canHide = false;     ///< The threat may conceal itself (SIM-045).
-  bool canRetreat = false;  ///< The threat may retreat (SIM-043/044).
+  bool canRetreat = false;  ///< The threat may retreat (SIM-044).
   bool canSearch = false;   ///< The threat may search (SIM-042/043).
   bool canGuard = false;    ///< The threat may guard a location (SIM-042).
 };

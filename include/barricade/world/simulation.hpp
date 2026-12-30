@@ -166,10 +166,11 @@
 /// \c addSystem posture — the list is not a set), and \c updatePerception
 /// run twice per turn would publish twice. No variable time slices, no
 /// agent initiative, no per-turn action scripting (the M1 turn model is
-/// fixed-step and uniform). The decision loop is character-scoped this
-/// milestone (the movement system's scope rule): threat decisioning
-/// (SIM-039/043) generalises the walk as its first step. See
-/// docs/systems/turn-resolution.md and docs/systems/decision-loop.md.
+/// fixed-step and uniform). As of SIM-043 the decision loop and the other
+/// acting systems walk **every agent kind** (characters and threats merge
+/// into the one token-ordered walk); the canonical order is unchanged — no
+/// new system. See docs/systems/turn-resolution.md and
+/// docs/systems/decision-loop.md.
 
 namespace barricade {
 
@@ -179,18 +180,18 @@ class Scheduler; ///< The installer below takes it by reference only.
 ///
 /// Calls \c Scheduler::addSystem for \c updateMovement, \c updateActions, \c
 /// updatePerception, \c resolveObservations, \c updateKnowledge, \c updateFear,
-/// \c updateGroupFear, \c generatePersonalObjectives and \c runDecisionLoop, in
-/// that order — which, by SIM-004's registration-order semantics, *is* the
-/// canonical order: movement completes before any observation is sampled, the
-/// action executor runs against the finalized movement facts, perception
-/// samples the final world, \c resolveObservations installs this turn's
-/// observations as belief, the knowledge prune runs, fear recovers, group
-/// influence propagates, generation reads this turn's resolution and commits,
-/// the decision loop selects, plans and reconciles against the finalized
-/// facts, and the turn's remaining events resolve (phase 5), where the action
-/// executor's handlers stamp the in-flight records and the decision loop's
-/// handlers discard orphaned plans. See the file-level documentation for the
-/// fairness argument.
+/// \c updateGroupFear, \c generatePersonalObjectives, \c
+/// generateThreatObjectives and \c runDecisionLoop, in that order — which, by
+/// SIM-004's registration-order semantics, *is* the canonical order: movement
+/// completes before any observation is sampled, the action executor runs
+/// against the finalized movement facts, perception samples the final world,
+/// \c resolveObservations installs this turn's observations as belief, the
+/// knowledge prune runs, fear recovers, group influence propagates, generation
+/// reads this turn's resolution and commits, the decision loop selects, plans
+/// and reconciles against the finalized facts, and the turn's remaining events
+/// resolve (phase 5), where the action executor's handlers stamp the in-flight
+/// records and the decision loop's handlers discard orphaned plans. See the
+/// file-level documentation for the fairness argument.
 ///
 /// The function registers systems and nothing else: it does not call \c
 /// installKnowledge, \c installActionExecutor or \c installDecisionLoop

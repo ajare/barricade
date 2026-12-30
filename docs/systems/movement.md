@@ -6,9 +6,20 @@ for the Movement term). Navigation answers *which rooms can be reached and
 at what cost*; movement answers *how an agent actually gets there* — legs
 inside rooms, doorway crossings, arrival, interruption. It sits on top of
 the navigation graph ([navigation.md](navigation.md)) and the door layer
-([doors.md](doors.md)), and it writes character positions through
-`setLocation` only — the obligation
-[characters.md](characters.md) records is discharged here.
+([doors.md](doors.md)), and it writes agent positions through the kind-
+dispatched location setter — the obligation [characters.md](characters.md)
+records is discharged here.
+
+> **Agent scope (SIM-043).** This document is written from the SIM-012
+> character baseline. SIM-043 generalised the system to **every agent kind**:
+> `updateMovement`'s walk collects the `CharacterState` **and** `ThreatState`
+> views into one token-ordered `AgentId` list, and `startMovement` /
+> `cancelMovement` / `findMovement` take `AgentId` (a `CharacterId` or
+> `ThreatId` upcasts implicitly — SIM-001). The position write dispatches by
+> kind (`writeAgentPosition`: `setThreatLocation` for a threat, `setLocation`
+> otherwise). Everything below reads as "character" unless it says otherwise;
+> the same text holds for a threat. See
+> [threats.md](threats.md) *(Planning and movement)*.
 
 ## The idea
 
@@ -18,7 +29,7 @@ A character's movement is a `MovementState` entt component:
 
 - `status` — `kIdle` / `kMoving`. The component is attached at spawn and
   **never detached** (R1); status carries idleness, so `findMovement`
-  returns non-null for every live character.
+  returns non-null for every live agent (character or threat — SIM-043).
 - `path` / `destination` — the room chain being executed and its goal.
   Movement never selects or changes the goal (R5): routes arrive fully
   chosen, door choices included.
@@ -42,7 +53,7 @@ The request surface:
 |---|---|
 | `startMovement(world, id, route)` | Validated request. `route` is a chain of `NavigationEdge`s — the exact edge chain `findPath`'s edge overload returned (R5). Validate-once: every room exists, every hop is a real graph edge, the chain starts at the character's room, the destination differs from it, and every waypoint lands strictly inside its room. On success any current movement is superseded (`MovementInterrupted{kSuperseded}`) and the new plan is committed. On failure: nothing changes, no event fires. |
 | `cancelMovement(world, id)` | Explicit stop: `MovementInterrupted{kCancelled}`, plan cleared, status `kIdle`. Idempotent — a second cancel is a no-op returning `kOk`. |
-| `findMovement(world, id)` | Fail-safe query: non-null for every valid character token; `nullptr` for invalid/stale/foreign tokens and non-characters. Never throws. |
+| `findMovement(world, id)` | Fail-safe query: non-null for every valid **agent** token (character or threat — SIM-043); `nullptr` for invalid/stale/foreign tokens and non-agents. Never throws. |
 | `updateMovement(world)` | The per-step system (the ticket's "MovementSystem"), registered as a `SimTask` beside the other systems. |
 
 ## Plan geometry
@@ -203,7 +214,8 @@ is geometry, not speed, and stays a constant. See
 - Ticket: [#12 — SIM-012](https://github.com/ajare/barricade/issues/12)
 - Proposal: `docs/proposals/sim-012-movement-system.md`,
   `docs/proposals/sim-036-attribute-modifiers.md` (the agility-scaled
-  budget, D9)
+  budget, D9), `docs/proposals/sim-043-threat-planning-and-movement.md`
+  (the agent-scope generalisation)
 - Tests: `tests/test_movement.cpp` (tag `[movement]`),
   `tests/test_attribute_modifiers.cpp` (the speed arithmetic and arrival
   timing),

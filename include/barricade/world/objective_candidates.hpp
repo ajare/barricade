@@ -226,7 +226,7 @@ static_assert(std::is_aggregate_v<CollectionResult>,
 /// filter walk lives in one place; the behaviour is bit-identical (the
 /// shipped collection tests pin it untouched).
 ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
-                                                 CharacterId agent);
+                                                 AgentId agent);
 
 /// \brief Assemble \c agent's evaluation set **and record what the filters
 /// excluded** — the SIM-029 diagnostic half.
@@ -244,7 +244,7 @@ ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
 /// \param world the world state — read-only
 /// \param agent whose evaluation set to assemble
 CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
-                                                    CharacterId agent);
+                                                    AgentId agent);
 
 /// \brief End \c agent's invalid holdings — the sweep, the mutating half.
 ///
@@ -287,6 +287,6 @@ CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
 /// \param world the world state — mutated only through the manager's
 ///   wrappers (each ending publishes \c ObjectiveAbandoned there)
 /// \param agent whose holdings to sweep
-void sweepInvalidObjectives(WorldState &world, CharacterId agent);
+void sweepInvalidObjectives(WorldState &world, AgentId agent);
 
 } // namespace barricade

@@ -21,6 +21,7 @@
 #include "barricade/world/objective_selection.hpp"
 #include "barricade/world/plan.hpp"
 #include "barricade/world/plan_manager.hpp"
+#include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <entt/entity/registry.hpp>
@@ -36,31 +37,62 @@ namespace {
 // Enumeration (the objective_generation / action_executor precedent)
 // ---------------------------------------------------------------------------
 
-/// Every live character as a \c CharacterId, in ascending order.
+/// Every live agent as an \c AgentId, in ascending order (SIM-043: the
+/// merged walk — characters and threats interleave by token).
 ///
 /// The SIM-012 determinism rule: entt's iteration order depends on the
 /// create/destroy history, so every walk that could ever become observable
-/// sorts explicitly. \c CharacterState is the character-ness marker — every
-/// character carries it (spawn-attached), so this walk cannot silently
-/// widen. (The action_executor's local copy is eight lines; it stays local
-/// rather than shared — the helper is a convention, not an API.)
-std::vector<CharacterId> liveCharacters(const WorldState &world) {
+/// sorts explicitly. The two kind views merge: both kinds carry their
+/// kind marker (\c CharacterState / \c ThreatState, spawn-attached), so
+/// this walk cannot silently widen to an unmarked kind. (The
+/// action_executor's local copy is ten lines; it stays local rather than
+/// shared — the helper is a convention, not an API.)
+std::vector<AgentId> liveAgents(const WorldState &world) {
   const auto &registry = world.entities().enttRegistry();
-  std::vector<CharacterId> out;
-  auto view = registry.view<CharacterState>();
-  for (const entt::entity entity : view) {
-    out.push_back(CharacterId(EntityRegistry::tokenFromEntt(entity).raw()));
+  std::vector<AgentId> out;
+  {
+    auto view = registry.view<CharacterState>();
+    for (const entt::entity entity : view) {
+      out.push_back(AgentId(EntityRegistry::tokenFromEntt(entity).raw()));
+    }
+  }
+  {
+    auto view = registry.view<ThreatState>();
+    for (const entt::entity entity : view) {
+      out.push_back(AgentId(EntityRegistry::tokenFromEntt(entity).raw()));
+    }
   }
   std::sort(out.begin(), out.end());
   return out;
 }
 
-/// True iff the character has an in-flight action record (the executor's
+/// True iff the agent has an in-flight action record (the executor's
 /// one slot). SIM-027 §3.10's rule: prefer not to replan while an action
 /// is in flight — the reconsideration policy has the record at hand; the
 /// executor's guard is the safety net, not the policy.
-bool hasInFlightRecord(const WorldState &world, CharacterId agent) {
+bool hasInFlightRecord(const WorldState &world, AgentId agent) {
   return world.executions().find(world, agent) != nullptr;
+}
+
+/// The diagnostics store's character-domain narrowing (SIM-043 D5): the
+/// store stays character-keyed (SIM-042 D6 stands — first-consumer rule;
+/// no threat why-log surface exists), so the loop's record appends and the
+/// outcome subscriptions record **iff the agent is a character**. The kind
+/// check makes the narrowing sound by construction — resolved at record time
+/// by a real liveness check, not by a blind cast that assumes the agent is a
+/// character. \c nullopt means "not a character": the caller records
+/// nothing (the threat unit of work runs unrecorded).
+std::optional<CharacterId> characterForDiagnostics(const WorldState &world,
+                                                   AgentId agent) {
+  // The raw() read is the ids.hpp contract's deliberate domain exit; the
+  // narrowing is sound because findCharacter's own CharacterState lookup
+  // is the guard — a non-character's token answers null and records
+  // nothing (D5: the kind check resolves the narrowing at record time).
+  const CharacterId narrowed(agent.raw());
+  if (findCharacter(world, narrowed) == nullptr) {
+    return std::nullopt;
+  }
+  return narrowed;
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +109,7 @@ bool hasInFlightRecord(const WorldState &world, CharacterId agent) {
 /// statuses; every row either composes a shipped manager call or does
 /// nothing.
 PlanReconciliationRecord reconcilePrimary(WorldState &world,
-                                          CharacterId agent) {
+                                          AgentId agent) {
   const ObjectiveSet *set = world.objectives().findSet(world, agent);
   if (set == nullptr || !set->primary.has_value()) {
     // No holdings — nothing to reconcile.
@@ -197,14 +229,17 @@ void runDecisionLoop(WorldState &world) {
   // The canonical per-agent unit of work (D3): selection (the shipped
   // chain — sweep → collect → score → select → commit, atomic; the
   // decision's record is its events) followed by reconciliation (the
-  // matrix), with SIM-029's recording layered on: every agent the loop
+  // matrix), with SIM-029's recording layered on: every character the loop
   // visits produces exactly one kSelection or kHold record, and every
   // reconciliation row produces one kPlanReconciliation record (the
   // outcome records — plan failure, action interruption/failure — arrive
-  // event-derived in phase 5, D6). Ascending token order (the SIM-012
-  // rule); cross-agent isolation is structural — no agent's unit of work
+  // event-derived in phase 5, D6). SIM-043 (D5): the walk covers every
+  // agent kind — threats run selection and reconciliation **unrecorded**
+  // (the diagnostics store stays character-keyed; the appends are
+  // kind-guarded). Ascending token order (the SIM-012 rule); cross-agent
+  // isolation is structural — no agent's unit of work
   // reads another's holdings, pool entries, plans or knowledge.
-  for (const CharacterId agent : liveCharacters(world)) {
+  for (const AgentId agent : liveAgents(world)) {
     // The hold (D9): a suspended primary is set aside, and the agent is
     // out of the loop's reconsideration while it stands. The selection
     // chain filters suspended entries out of its collection — with the
@@ -231,18 +266,30 @@ void runDecisionLoop(WorldState &world) {
     // to (a terminal holding is the manager's to reclaim, not a hold).
     if (set != nullptr && set->primary.has_value() &&
         set->primary->instance.status == ObjectiveStatus::kSuspended) {
-      world.diagnostics().appendHold(
-          agent, world.now(),
-          HoldRecord{set->primary->instance.id});
+      // The hold check itself is kind-agnostic (a threat has no order
+      // channel, so nothing suspends it — the check is vacuous for
+      // threats, D5); the record is character-only (D5).
+      if (const std::optional<CharacterId> recorded =
+              characterForDiagnostics(world, agent)) {
+        world.diagnostics().appendHold(
+            *recorded, world.now(),
+            HoldRecord{set->primary->instance.id});
+      }
       continue;
     }
     const SelectionDiagnostics pipeline =
         runDecisionSelectionTraced(world, agent);
-    world.diagnostics().appendSelection(agent, world.now(), pipeline);
+    if (const std::optional<CharacterId> recorded =
+            characterForDiagnostics(world, agent)) {
+      world.diagnostics().appendSelection(*recorded, world.now(), pipeline);
+    }
     const PlanReconciliationRecord reconciliation =
         reconcilePrimary(world, agent);
-    world.diagnostics().appendPlanReconciliation(agent, world.now(),
-                                                 reconciliation);
+    if (const std::optional<CharacterId> recorded =
+            characterForDiagnostics(world, agent)) {
+      world.diagnostics().appendPlanReconciliation(
+          *recorded, world.now(), reconciliation);
+    }
   }
 }
 
@@ -268,24 +315,38 @@ void installDecisionLoop(WorldState &world) {
   // records (the ordering is recorded in decision_diagnostics.hpp, not
   // hidden). The records mirror the payloads by value — this file includes
   // events.hpp; the diagnostics header deliberately does not.
+  // SIM-043 (D5): the payloads' agent/actor fields are \c AgentId's; the
+  // store stays character-keyed, so each subscription records **iff the
+  // event's agent is a character** (the same guarded narrowing the loop's
+  // appends use). A threat's plan failure or action ending publishes its
+  // events (the chain's records) but appends nothing here.
   world.events().subscribe<PlanFailed>(
       [](const PlanFailed &event, WorldState &target) {
-        target.diagnostics().appendPlanFailure(
-            event.agent, target.now(),
-            PlanFailureRecord{event.objective, event.reason, event.noPlan,
-                              event.invalidContext});
+        if (const std::optional<CharacterId> recorded =
+                characterForDiagnostics(target, event.agent)) {
+          target.diagnostics().appendPlanFailure(
+              *recorded, target.now(),
+              PlanFailureRecord{event.objective, event.reason, event.noPlan,
+                                event.invalidContext});
+        }
       });
   world.events().subscribe<ActionInterrupted>(
       [](const ActionInterrupted &event, WorldState &target) {
-        target.diagnostics().appendActionInterrupted(
-            event.actor, target.now(),
-            ActionInterruptRecord{event.action, event.reason});
+        if (const std::optional<CharacterId> recorded =
+                characterForDiagnostics(target, event.actor)) {
+          target.diagnostics().appendActionInterrupted(
+              *recorded, target.now(),
+              ActionInterruptRecord{event.action, event.reason});
+        }
       });
   world.events().subscribe<ActionFailed>(
       [](const ActionFailed &event, WorldState &target) {
-        target.diagnostics().appendActionFailed(
-            event.actor, target.now(),
-            ActionFailedRecord{event.action, event.reason});
+        if (const std::optional<CharacterId> recorded =
+                characterForDiagnostics(target, event.actor)) {
+          target.diagnostics().appendActionFailed(
+              *recorded, target.now(),
+              ActionFailedRecord{event.action, event.reason});
+        }
       });
 }
 

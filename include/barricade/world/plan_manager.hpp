@@ -68,8 +68,9 @@
 // self-invokes `replan`, never watches, never auto-composes with the
 // objective lifecycle. No diagnostics records (SIM-029): the events and
 // closed reason codes are stable keys; writing records from them is that
-// ticket's. Threat planning waits for its first consumer (`engage` takes
-// a `CharacterId`, as `PlanningContext` does — SIM-025 §5.1).
+// ticket's. SIM-043 completed the agent domain here: `engage` and
+// `checkPlanValidity` take an `AgentId` (as `PlanningContext` does), and
+// the plan layer no longer narrows owners to characters.
 //
 // \par Include rules (the graph D1 made legal)
 // This header includes `plan.hpp` (the vocabulary), `ids.hpp` and
@@ -179,8 +180,9 @@ enum class PlanEngageResult {
                             ///< engage — D10; a replacement publishes
                             ///< \c PlanReplanned first).
   kUnknownAgent,            ///< The agent does not resolve to a live
-                            ///< character (the \c interpretOrder /
-                            ///< \c insertObjective precedent).
+                            ///< agent (the \c interpretOrder /
+                            ///< \c insertObjective precedent; SIM-043
+                            ///< widened the guard to agents).
   kInvalidPlan,             ///< The plan's \c objectiveId is the invalid
                             ///< sentinel, or a step's \c ActionId does not
                             ///< resolve in the registry (identity only —
@@ -357,7 +359,7 @@ struct PlanValidityCheck {
 /// is checked, a belief that merely *aged* is not), and no termination
 /// (invalidity identified here ends nothing).
 PlanValidityCheck checkPlanValidity(const WorldState &world,
-                                    CharacterId agent,
+                                    AgentId agent,
                                     const ManagedPlan &plan);
 
 // ---------------------------------------------------------------------------
@@ -408,9 +410,9 @@ public:
   ///
   /// Fixed check order (first failure wins; nothing stored or published
   /// before the checks pass):
-  /// 1. **Agent** — \c findCharacter resolves a live character (the
+  /// 1. **Agent** — \c findAgent resolves a live agent (the
   ///    \c interpretOrder / \c insertObjective precedent: an agent
-  ///    operation never acts on an invalid, stale or non-character token).
+  ///    operation never acts on an invalid, stale or non-agent token).
   /// 2. **Plan identity** — \c plan.objectiveId is not the invalid
   ///    sentinel; every step's \c ActionId resolves in the world's action
   ///    registry. *Identity, not semantics*: preconditions and effects are
@@ -444,7 +446,7 @@ public:
   /// \param agent whose agent engages the plan (must be the objective's
   ///   owner)
   /// \param plan the planner's product (SIM-025's value; held by value)
-  PlanEngageResult engage(WorldState &world, CharacterId agent,
+  PlanEngageResult engage(WorldState &world, AgentId agent,
                           const Plan &plan);
 
   /// \brief Advance the current action index by one — the executor's

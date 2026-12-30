@@ -82,7 +82,7 @@ void considerSweepSlot(const WorldState &world,
 } // namespace
 
 ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
-                                                 CharacterId agent) {
+                                                 AgentId agent) {
   // SIM-029: the plain entry delegates — one filter walk, two outputs. The
   // set half is bit-identical to the pre-delegation implementation (the
   // shipped collection tests pin it untouched).
@@ -90,7 +90,7 @@ ObjectiveCandidateSet collectObjectiveCandidates(const WorldState &world,
 }
 
 CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
-                                                    CharacterId agent) {
+                                                    AgentId agent) {
   CollectionResult result;
   ObjectiveCandidateSet &set = result.set;
 
@@ -133,7 +133,7 @@ CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
   return result;
 }
 
-void sweepInvalidObjectives(WorldState &world, CharacterId agent) {
+void sweepInvalidObjectives(WorldState &world, AgentId agent) {
   // Pass 1: collect the invalid ids, slot order (deterministic). findSet is
   // owner-liveness filtered: null for invalid, dead or foreign agents, and
   // for a live agent holding nothing — all no-ops here.

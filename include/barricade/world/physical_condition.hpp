@@ -376,9 +376,10 @@ conditionPermitsAction(PhysicalCondition condition,
 /// \brief The rule over a possibly-absent component: fail-closed.
 ///
 /// A missing component answers false (the house posture — an agent whose
-/// condition cannot be resolved cannot be proven able). In M3 every
-/// character is spawned with the component, so this overload exists for
-/// SIM-039's threats (until they attach one) and for garbage tokens.
+/// condition cannot be resolved cannot be proven able). Both agent kinds
+/// are spawned with the component since SIM-043 (Q1-A), so this overload
+/// exists for garbage/invalid tokens and for hypothetical agent kinds
+/// spawned without it.
 constexpr bool conditionPermitsAction(const PhysicalCondition *condition,
                                       ActionKind kind) noexcept {
   return condition != nullptr && conditionPermitsAction(*condition, kind);
@@ -450,29 +451,31 @@ static_assert(std::size(kActionConditionEffects) == kActionKindCount,
 /// The \c findMovement shape (runtime component resolution), not the
 /// \c findAttributeSet shape (definition resolution) — condition is
 /// runtime state. Null at every step: invalid, stale, foreign or garbage
-/// tokens; dead entities; live entities without a \c CharacterState (the
-/// kind guard) or without the component (unreachable for spawned
-/// characters — SIM-039's threats are the first entity kind that could
-/// lack it). Never throws, never UB (the \c findCharacter/\c findAgent
-/// safety posture).
+/// tokens; dead entities; live entities without an \c AgentState (the
+/// agent-shape kind guard — findAgent resolves characters' composed and
+/// threats' standalone \c AgentState alike, SIM-043) or without the
+/// component (unreachable for spawned agents since SIM-043 Q1-A attaches
+/// a healthy condition at both spawn paths). Never throws, never UB (the
+/// \c findCharacter/\c findAgent safety posture).
 ///
-/// The parameter is \c EntityId per the \c findAgent precedent: a
-/// \c CharacterId converts implicitly (SIM-001 upcast), and future agent
-/// kinds resolve through the same signature — no signature change.
+/// The parameter is \c EntityId per the \c findAgent precedent: every id
+/// type converts implicitly (SIM-001 upcast) — no signature change across
+/// agent kinds.
 const PhysicalCondition *findPhysicalCondition(const WorldState &world,
                                                EntityId id) noexcept;
 
 /// \brief Apply a signed delta to one condition dimension — the only write
 ///   path.
 ///
-/// Validate-first (live character, component present — the
+/// Validate-first (live agent of any kind — SIM-043 Q1-A widened the
+/// guard from characters to agents —, component present; the
 /// \c setLocation shape, all checks reads, nothing mutated until every
 /// check passes), then clamp through \c PhysicalCondition::withDelta and
 /// write atomically. A delta over the cap lands at the cap, under the
 /// floor at the floor: clamping is the semantics, never rejection.
 ///
 /// **Event semantics**: \c PhysicalConditionChanged is published only when
-/// the value actually moved — a delta clamped at a boundary the character
+/// the value actually moved — a delta clamped at a boundary the agent
 /// already sits at (health 100, +5) applies, returns \c Status::kOk and
 /// publishes **nothing** (the event's name is a promise that something
 /// changed). A two-axis change is two operations, two events.
@@ -484,7 +487,7 @@ const PhysicalCondition *findPhysicalCondition(const WorldState &world,
 /// \return \c Status::kOk on success (including a clamped no-op);
 ///   \c Status::kFailure on any invalid input, with no state change and no
 ///   event.
-Status applyConditionDelta(WorldState &world, CharacterId id,
+Status applyConditionDelta(WorldState &world, AgentId id,
                            PhysicalDimension dimension,
                            ConditionValue delta);
 
@@ -497,19 +500,21 @@ Status applyConditionDelta(WorldState &world, CharacterId id,
 /// completion only — failed and interrupted steps apply nothing.
 ///
 /// \return \c Status::kOk unless a delta's validation fails (unreachable
-///   for a live character with the component — the record the executor
+///   for a live agent with the component — the record the executor
 ///   completes from guarantees both).
-Status applyActionConditionEffects(WorldState &world, CharacterId id,
+Status applyActionConditionEffects(WorldState &world, AgentId id,
                                    ActionKind kind);
 
-/// \brief THE execution question: can this character do this action right
+/// \brief THE execution question: can this agent do this action right
 ///   now?
 ///
 /// The executor's single contact with condition at step start. Resolves
 /// the live component through \c findPhysicalCondition and delegates to
 /// the rule — fail-closed: a missing component answers false (the
 /// nullable overload), so an agent whose condition cannot be resolved
-/// cannot be proven able. The executor maps a false answer to
+/// cannot be proven able. Since SIM-043 Q1-A every spawned agent kind
+/// carries the component, so the rule — not the exemption — decides for
+/// characters and threats alike. The executor maps a false answer to
 /// \c ActionFailed{ActionFailureReason::kPreconditionFailed} — the
 /// existing reason, which does not identify *which* precondition (the
 /// same granularity every other precondition has; a dedicated member is

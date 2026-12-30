@@ -57,7 +57,7 @@ physical constraints", made structural:
 |---|---|
 | `world` | physical constraints + the planner's own state |
 | `nav` | route/cost source — `NavigationGraph::build(world.environment())`, shared |
-| `planner` | whose knowledge gates the plan (`CharacterId`: `findMovement`, the `kMoving` lens, takes one; a `CharacterId` upcasts to `EntityId` for every knowledge/agent query) |
+| `planner` | whose knowledge gates the plan (`AgentId` — SIM-043 widened it from `CharacterId`, resolving SIM-025 §5.1's reservation: `findMovement` and the `kMoving` lens take one, and an `AgentId` upcasts to `EntityId` for every knowledge/agent query; a `CharacterId`/`ThreatId` upcasts to the `AgentId` implicitly, SIM-001) |
 | `objectiveType` / `target` | the goal-mapping key and its payload (held **by value** — a reference member would dangle whenever a concrete payload is passed where `const ObjectiveTarget&` is taken, the conversion's temporary dying with the constructing statement; value semantics also fix the goal at construction, plan principle 9's snapshot) |
 | `objectiveId` | pass-through for SIM-026's association and replay |
 | `bounds` | `maxSteps` / `maxStates` termination caps — the plan manager supplies `planningBoundsFor(intelligence)`: the shipped default caps {32, 4096} at or above neutral, shrinking `maxSteps` (floor 1) below it (SIM-036 D7) |

@@ -96,9 +96,10 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    world-wide personal run. Reads each threat's own definition, own
   //    state, own fresh beliefs and own holdings only; writes only to that
   //    threat's set and its own pool entry (the scoped reset — never the
-  //    whole pool). The threat decision chain is not shipped yet (SIM-043),
-  //    so committed threat objectives are inert until then — an inert gap,
-  //    not a stub (sim-042 proposal D6).
+  //    whole pool). SIM-043 ships the threat decision chain, so committed
+  //    threat objectives are no longer inert: the decision loop (system 10)
+  //    selects, plans and reconciles them through the same agent-scoped
+  //    chain as characters.
   scheduler.addSystem(generateThreatObjectives);
   // 10. Decision loop tenth (SIM-028): the integration — the per-agent unit
   //    of work (selection + reconciliation) that connects the whole M2

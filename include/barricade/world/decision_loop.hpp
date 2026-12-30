@@ -7,10 +7,13 @@
 /// \par What this is
 /// The integration ticket's public surface: two free functions. \c
 /// runDecisionLoop is the tenth canonical system (simulation.hpp's order)
-/// — the per-turn walk over live characters that runs each agent's unit of
+/// — the per-turn walk over live **agents** (SIM-043: characters and
+/// threats merge into one sorted walk) that runs each agent's unit of
 /// work: selection (\c runDecisionSelectionTraced — the shipped SIM-023
 /// chain plus SIM-029's record) followed by reconciliation (the matrix
-/// below). \c installDecisionLoop subscribes the loop's thin bus handlers
+/// below). The diagnostics records are character-only (SIM-043 D5 — the
+/// store stays character-keyed; a threat's unit of work runs unrecorded).
+/// \c installDecisionLoop subscribes the loop's thin bus handlers
 /// — the orphan-reclamation discards (D8) and, since SIM-029, the three
 /// diagnostics subscriptions (below) — once per world, before the first
 /// resolve (the \c installActionExecutor precondition).
@@ -147,10 +150,12 @@ class WorldState; ///< Free functions below take it by reference only.
 
 /// \brief Run the decision phase: selection + reconciliation, per agent.
 ///
-/// The tenth canonical system (simulation.hpp). Walks the live characters
-/// in ascending token order and runs each agent's unit of work: \c
+/// The tenth canonical system (simulation.hpp). Walks the live **agents**
+/// in ascending token order (SIM-043: the merged walk — characters and
+/// threats interleave by token) and runs each agent's unit of work: \c
 /// runDecisionSelectionTraced (the shipped selection chain, default terms,
-/// plus SIM-029's record — appended to the agent's diagnostics ring)
+/// plus SIM-029's record — appended to the agent's diagnostics ring, which
+/// stays character-keyed: SIM-043 D5, a threat's run records nothing)
 /// followed by the reconciliation matrix (the file documentation), whose
 /// row is recorded the same way. Writes only decision state — objectives,
 /// plans and enqueued events — plus the diagnostics records (write-only

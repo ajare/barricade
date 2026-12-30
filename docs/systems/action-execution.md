@@ -63,10 +63,11 @@ precedent — `is_aggregate` / `is_trivially_copyable` asserted): the action
 id, objective id and step index being run, the kind (dispatch-key snapshot),
 the grounded parameter (copy), `startedAt` (the world's clock — the duration
 baseline), the duration, the delegation marker, and the **movement-outcome
-stamp** for delegated kinds. The character is the storage key
-(`std::map<CharacterId, ActionInstance>`), so the record carries no actor
-field — one slot per character (D2), and `(ActionId, CharacterId)` is
-unambiguous (no `ActionInstanceId` — D2's ruling).
+stamp** for delegated kinds. The agent is the storage key
+(`std::map<AgentId, ActionInstance>` — widened `CharacterId`→`AgentId` in
+SIM-043), so the record carries no actor field — one slot per agent (D2),
+and `(ActionId, AgentId)` is unambiguous (no `ActionInstanceId` — D2's
+ruling). `CharacterId` and `ThreatId` upcast to the key implicitly (SIM-001).
 
 The stamp fields are written only by `installActionExecutor`'s subscriptions
 and consumed only by `updateActions`; all judgement stays in `updateActions`
@@ -338,7 +339,8 @@ consumer; this ticket spends it via a new shared surface,
 ## Determinism
 
 Ascending token order; fixed check orders (first failure wins); ordered
-`std::map` storage keyed by `CharacterId`; no RNG; no clock reads beyond the
+`std::map` storage keyed by `AgentId` (SIM-043 — the merged `liveAgents`
+walk); no RNG; no clock reads beyond the
 world's simulation time; handler stamps are order-independent; the one-turn
 lag is uniform. The same setup plus the same operation journal yields identical
 state and an identical event stream (pinned by the `[action-execution]`
@@ -353,12 +355,17 @@ suite's twin-world determinism test).
 - **No self-invoked policy** — no auto-replan, no auto-suspend;
   `interruptAction` is caller-driven. The reconsideration policy (replan /
   abandon on failure) is SIM-028's.
-- **No `ActionInstanceId`** — one slot per character (D2) makes
-  `(ActionId, CharacterId)` unambiguous.
+- **No `ActionInstanceId`** — one slot per agent (D2) makes
+  `(ActionId, AgentId)` unambiguous.
 - **No full follow-tracking** — `kFollow` walks to the target's known room at
   step start; full tracking is SIM-028's decision loop (D12).
-- **No threat execution, no resource actions** — dated to SIM-039 / SIM-052
-  and friends (§3.16's recipes).
+- **No resource actions** — dated to SIM-052 and friends (§3.16's recipes).
+  Threat execution **landed with SIM-043**: the record map is keyed by
+  `AgentId`, the walk is the merged `liveAgents` list, and `transitionAgent`
+  / `sweepDeadRecords` are agent-scoped — a threat's delegated kinds
+  (`kMove`, `kFollow`) execute through this same executor. What is still
+  absent is threat-*specific* action vocabulary (attacks SIM-044, hiding
+  SIM-045), not the execution path.
 - **Order wiring** landed with SIM-028 (no longer absent):
   `interpretOrder` commits intentions (objectives), never routes — the
   route belongs to the move action, and the decision loop executes what
