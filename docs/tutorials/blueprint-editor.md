@@ -1,11 +1,11 @@
 # Blueprint editor tutorial: from empty canvas to a regression-tested scenario
 
 This tutorial walks through the blueprint editor end to end: you draw a small
-three-room map, put doors in its walls, author two contrasting characters,
-place and seed them, run and walk turns, watch the decision layer work,
-**play a loaded scenario in the play window** — stepping turns, issuing
-objectives mid-play, watching the verdicts — and finish by exporting a
-scenario that joins the CTest regression suite. It covers **every feature
+three-room map, put doors in its walls, author two contrasting characters
+**and a threat**, place and seed them, run and walk turns, watch the decision
+layer work, **play a loaded scenario in the play window** — stepping turns,
+issuing objectives mid-play, watching the verdicts — and finish by exporting
+a scenario that joins the CTest regression suite. It covers **every feature
 currently implemented** in the editor.
 
 Each step states its **purpose** (why you are doing it) and then **how** (the
@@ -127,7 +127,9 @@ You should see a success message and exit code 0.
   (switch the viewport between the two views).
 - **Toolbar (Blueprint panel):** **Add room** (a 5×5 square centred in
   view), **Apply & compile**, **Fit**, **Place agent** (toggles, reads
-  **Place agent: ON** when armed), **Step turn** (one canonical turn),
+  **Place agent: ON** when armed) with a **kind picker** beside it —
+  **Agent** (the default) or **Threat** (SIM-106: places from the selected
+  threat definition instead), **Step turn** (one canonical turn),
   **Play Scenario** (opens the play window — enabled only with a
   file-backed scenario; Part 12).
 - **Panels** (all dockable; drag/float freely):
@@ -151,7 +153,9 @@ You should see a success message and exit code 0.
     (tabbed with the simulation views).
   - **State** — the selected agent's live M3 state (tabbed with the
     simulation views).
-  - **Characters** — authored character definitions (tabbed with the
+  - **Characters + Threats** — authored character definitions and (below a
+    separator) threat definitions — both pools the Place agent tool places
+    from, by the toolbar's kind picker (SIM-106; tabbed with the
     simulation views).
   - **Objectives** — the selected agent's objective holdings and the
     authoring form (tabbed with the simulation views; authoring happens
@@ -170,7 +174,7 @@ You should see a success message and exit code 0.
 | Left-click a room *(Definition view)* | select it |
 | Left-click near a wall *(Runtime view)* | select the wall |
 | Left-click an agent *(any view, any mode)* | select it (click again to deselect) — takes priority over door/room/wall clicks |
-| Left-click *(Place agent mode)* | place an agent in the room under the cursor |
+| Left-click *(Place agent mode)* | place an agent in the room under the cursor — the toolbar's kind picker chooses Agent or Threat (SIM-106) |
 | Right-click an edge | insert a vertex at the click point |
 | Right-click a vertex | remove it (refused below 3 vertices) |
 | Right-drag | pan |
@@ -1242,9 +1246,134 @@ was. Reopening **Play Scenario** builds a fresh, deterministic run.
 
 ---
 
-## Part 13 — Headless validation in CI
+## Part 13 — Threats: author, place, run, watch (SIM-106)
 
-### Step 13.1 — Use `--check`
+Threats are the second agent kind: they author, place, run and read like
+characters, with their own definition pool, their own senses and objective
+generation, and their own honest reads where the character systems do not
+apply (no psychology, no relationship holding, no diagnostics until
+SIM-066). This part walks the whole arc on the map you have been building.
+
+### Step 13.1 — Author a threat definition
+
+**Purpose.** Threat definitions live in the same **Characters + Threats**
+panel as characters, below the separator: name, the same seven attributes
+(0–100), five capabilities (can attack / hide / retreat / search / guard),
+the threat's senses (vision + range, hearing + range), eight objective
+priority scales (one per objective type — the *avoid area* slot is never
+authored or exported), and the attack (damage 0–100, accuracy 0–1).
+
+**How.** In the panel's **Threat definitions** section, click **Add threat
+definition**: a `threat-1` appears, selected, with the neutral draft loaded.
+Set a name (say `stalker`), raise a couple of attributes, tick **can
+attack**, set **vision** on with a range of 8, leave hearing off, and give
+the attack a damage of 20 and an accuracy of 0.7. Every edit writes through
+to the session immediately (the same keep-and-flag posture as characters:
+a refusal rides in the status bar, never a silent clamp).
+
+**You should see.** The definition listed with its use count (0 placed so
+far). **Delete** stays disabled while anything references it — remove or
+re-place the agents first, exactly like character definitions.
+
+### Step 13.2 — Place a threat
+
+**Purpose.** The Place agent tool places both kinds: the toolbar's kind
+picker chooses. A threat placement references the selected threat
+definition (there is no shared fallback — threats have no Observer
+equivalent).
+
+**How.** Select `stalker` in the Threat definitions section, set the
+toolbar's kind picker to **Threat**, click **Place agent**, and click
+inside a room.
+
+**You should see.** A **violet diamond** at the click point (characters stay
+circles), labelled `threat-1`. The Agents list in the Perception panel shows
+it with a `, threat` tag. Selecting it opens the Inspector with the kind in
+the header ("Threat 1"), and the definition picker offers the threat pool
+only.
+
+### Step 13.3 — Read a threat's state honestly
+
+**Purpose.** Threats carry condition and knowledge like any agent, but not
+psychology, not relationships as holder, not diagnostics yet. Every read
+says so rather than dressing up a zero.
+
+**How.** Select the threat and look around:
+
+- **State panel** — the header carries the kind tag; **Psychology** reads
+  "threats have no psychology"; **Condition** works (health/fatigue and the
+  action gates); a **Concealment** node appears once the agent carries the
+  component (the kHide action's write — SIM-045); **Authored** reads the
+  threat definition's attributes, capabilities, senses and attack.
+- **Inspector** — the **Seed** subtree has no fear slider ("Fear: n/a
+  (threats have no psychology)"); health and fatigue seed like any agent's.
+  **Relationships** refuses the holder side ("threats do not hold
+  relationships — characters only"), while the *target* picker accepts any
+  spawned agent, threats included.
+- **Perception panel** — the seed-vs-live readout splits on kind (threats:
+  health/fatigue only); knowledge reads the threat's own knowledge base
+  (detections write into it).
+
+### Step 13.4 — Run a turn with a threat
+
+**Purpose.** Threats run the same canonical turn: their objectives generate
+from their own definition (the world-scoped threat generator), their
+senses drive detection, and the M4 events ride the turn log.
+
+**How.** With the threat placed (and a character nearby to detect), click
+**Step turn** a few times. In the **Decision** panel, select the threat:
+the pipeline stages work through its own token — Collect pools its
+generated objectives, Score reads its condition (the context line reads
+"fear n/a (threat)"), the planner plans for it, and the follow picker and
+target pickers accept threats as targets.
+
+**You should see.** In the turn log: `ThreatDetected` ("stalker-1 detected
+scout-1"), and once it can reach and attack: `AttackResolved` (hit/miss +
+damage); searches resolve with their outcome (`found`, `missed`, or
+`no concealed contender`). The threat's **Why-log** node says honestly that
+threats record no diagnostics — the store is character-keyed until SIM-066.
+
+### Step 13.5 — Threats and the scenario round-trip
+
+**Purpose.** Threats persist through scenarios: the format's threats slot
+(SIM-105) carries the threat types and the threat instances, and the editor
+authors and exports both.
+
+**How.** With a scenario held (load one or author from scratch — the format
+requires at least one character even in a threat-bearing scenario), open the
+**Scenario** panel: a **Threat types** node lists the document's threats
+(attributes, capabilities, senses, attack), and the **Instances** node tags
+threat instances "[threat, threat]" with health/fatigue seeds only. In the
+assertion authoring UI, threat instances appear in the instance picker with
+a `(threat)` tag.
+
+**You should see.** **Save Scenario** exports the threats slot; a threat
+instance without authored objectives omits the `objectives` key (the format
+refuses an empty array). One honest refusal to know about: a `noPlan`
+assertion against a threat is refused by the session — the diagnostics are
+character-keyed until SIM-066 — and the status bar carries it.
+
+### Step 13.6 — Watch threats in the play window
+
+**Purpose.** The play window shows threats like any agent — violet diamond,
+read-only card — with the run's own honesty.
+
+**How.** Open **Play Scenario** with a threat-bearing scenario loaded (the
+shipped `tests/scenarios/threat-move.json` is the reference) and step turns.
+
+**You should see.** The threat on the play map as a violet diamond (a
+concealed agent carries the thin concealment ring, in the editor and the
+play pane alike); its card tagged "[threat]" with no "needs objective"
+badge and a read-only issue note ("threat - autonomous; objectives come
+from its definition and generation") — threats take no issued objectives in
+the play window. The follow picker and target pickers list threats with
+"(threat)" tags, and the action log formats the M4 events.
+
+---
+
+## Part 14 — Headless validation in CI
+
+### Step 14.1 — Use `--check`
 
 **Purpose.** `blueprint_editor --check FILE.json` validates a blueprint
 headlessly (never touches the windowing stack — safe on CI and under
@@ -1266,7 +1395,7 @@ shows it rather than refusing to open.
 
 ---
 
-## Part 14 — Limits and gotchas
+## Part 15 — Limits and gotchas
 
 **Purpose.** So you don't mistake a design decision for a bug.
 
@@ -1274,11 +1403,12 @@ shows it rather than refusing to open.
 
 - **No undo/redo.** Edits are immediate; the only safety net is keep-and-flag
   plus the file's lossless round-trip.
-- **Session state is transient.** Placed agents, character definitions, seeds,
-  relationships and turns are never written into the blueprint file. New/Open
-  reset them. The only way to persist authored content is a **scenario**
-  (File → Save Scenario), and its gates require a loaded scenario, an open
-  blueprint file, and a clean buffer.
+- **Session state is transient.** Placed agents (characters and threats
+  alike), character and threat definitions, seeds, relationships and turns
+  are never written into the blueprint file. New/Open reset them. The only
+  way to persist authored content is a **scenario** (File → Save Scenario),
+  and its gates require a loaded scenario, an open blueprint file, and a
+  clean buffer.
 - **No auto-play.** The world advances only on **Step turn** (or the Turn
   panel's phase walks, a scenario's Run to turn limit, or the play
   window's **Next turn**).
@@ -1296,6 +1426,12 @@ shows it rather than refusing to open.
   routes; the Decision panel reads the M2 chain and drives the staged probe,
   but nothing acts on a committed decision beyond what the turn's decision
   loop does.
+- **Threat reads are kind-honest.** Threats have no psychology (no fear
+  seed, no psychology read), hold no relationships, and record no
+  diagnostics until SIM-066 — every such surface says so instead of
+  dressing up a zero. Threats take no issued objectives in the play window
+  (they are autonomous; the card says so). The *avoid area* priority slot
+  is never authored or exported.
 - **ASCII + middle dot only** in rendered panel strings — the embedded font
   covers ASCII + Latin-1, so a glyph outside that range would render as the
   fallback character.
@@ -1308,8 +1444,8 @@ shows it rather than refusing to open.
 
 ## Appendix A — Quick reference
 
-**Toolbar:** `Add room` · `Apply & compile` · `Fit` · `Place agent` ·
-`Step turn` · `Play Scenario`
+**Toolbar:** `Add room` · `Apply & compile` · `Fit` · `Place agent` (kind
+picker: `Agent` / `Threat`) · `Step turn` · `Play Scenario`
 
 **Play window:** `Next turn` · `Restart` · `Close`; per-card issue form:
 `Add objective` → `Type` / target / `Priority` → `Issue` / `Cancel`
@@ -1319,7 +1455,7 @@ Blueprint` / `Open Scenario` / `Save Scenario` · View → `Grid` / `Snap to
 grid` / `Grid size` / `Runtime view`
 
 **Panels:** Blueprint · Viewport · Inspector · Paths · Perception · Decision ·
-Turn · Scenario · State · Characters · Objectives · Status
+Turn · Scenario · State · Characters + Threats · Objectives · Status
 
 **Objective types (Decision config):** move to location · follow · stay ·
 investigate · avoid area
@@ -1341,7 +1477,13 @@ dependency (0–100, directed)
 4 System update · 5 Event resolve
 
 **Phase-4 systems (registration order):** Movement · Actions · Perception ·
-Beliefs · Knowledge · Fear · Group fear · Objectives · Decision loop
+Beliefs · Knowledge · Fear · Group fear · Objectives · Threat objectives ·
+Decision loop
+
+**Threat definition (SIM-106):** name · seven attributes (0–100) ·
+capabilities (attack / hide / retreat / search / guard) · senses (vision +
+range, hearing + range) · eight objective priority scales (avoid area never
+authored) · attack (damage 0–100, accuracy 0–1)
 
 ## Appendix B — File formats at a glance
 
@@ -1367,6 +1509,10 @@ editor saves:
 **Scenario (`barricade.scenario` v1)** — the self-contained test: blueprint
 reference (relative to the scenario file's directory), seed, turn limit,
 `characters[]` (attributes + personality), `instances[]` (room, position,
-seeded state, objectives) and `assertions[]` (instance + objective + expect).
-See [docs/systems/scenarios.md](../systems/scenarios.md) for the full schema;
-`tests/scenarios/*.json` are worked examples.
+seeded state, objectives), `assertions[]` (instance + objective + expect)
+and the optional `threats[]` slot (SIM-105: threat types and threat
+instances — health/fatigue seeds only; a threat instance without authored
+objectives omits the `objectives` key). See
+[docs/systems/scenarios.md](../systems/scenarios.md) for the full schema;
+`tests/scenarios/*.json` are worked examples (`threat-move.json` carries
+threats).

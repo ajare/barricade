@@ -359,6 +359,8 @@ const char *scenarioObjectiveTypeName(scenario::ObjectiveKind kind) {
     return "stay";
   case scenario::ObjectiveKind::kInvestigate:
     return "investigate";
+  case scenario::ObjectiveKind::kHide:
+    return "hide";
   }
   // The loader never emits one (the closed D2 vocabulary). The
   // belt-and-braces answer is conspicuous ("?", as the panel's own
@@ -437,11 +439,64 @@ bool saveScenarioFile(const std::string &path,
   }
   scenarioNode["characters"] = std::move(charactersNode);
 
+  // threats[] (SIM-106): the threat analogue of the block above — every
+  // field written out (the loader requires all six: name, attributes,
+  // capabilities, senses, priorityScales, attack). Full explicitness
+  // (D8): no hidden defaults for the loader to reject. The priority
+  // scales are the document's own map — the eight executable names (the
+  // loader refuses the avoidArea scale by name, so a loaded document
+  // never carries it, and the export of a session never authors one:
+  // the session's kAvoidArea slot stays home).
+  json threatsNode = json::array();
+  for (const scenario::ThreatType &threat : document.threats) {
+    json threatNode;
+    threatNode["name"] = threat.name;
+    json attributesNode;
+    attributesNode["bravery"] = threat.attributes.bravery;
+    attributesNode["intelligence"] = threat.attributes.intelligence;
+    attributesNode["awareness"] = threat.attributes.awareness;
+    attributesNode["strength"] = threat.attributes.strength;
+    attributesNode["agility"] = threat.attributes.agility;
+    attributesNode["stealth"] = threat.attributes.stealth;
+    attributesNode["leadership"] = threat.attributes.leadership;
+    threatNode["attributes"] = std::move(attributesNode);
+    json capabilitiesNode;
+    capabilitiesNode["canAttack"] = threat.capabilities.canAttack;
+    capabilitiesNode["canHide"] = threat.capabilities.canHide;
+    capabilitiesNode["canRetreat"] = threat.capabilities.canRetreat;
+    capabilitiesNode["canSearch"] = threat.capabilities.canSearch;
+    capabilitiesNode["canGuard"] = threat.capabilities.canGuard;
+    threatNode["capabilities"] = std::move(capabilitiesNode);
+    json sensesNode;
+    sensesNode["vision"] = threat.senses.vision;
+    sensesNode["visionRange"] = threat.senses.visionRange;
+    sensesNode["hearing"] = threat.senses.hearing;
+    sensesNode["hearingRange"] = threat.senses.hearingRange;
+    threatNode["senses"] = std::move(sensesNode);
+    // The map converts straight to a JSON object (nlohmann's std::map
+    // support) — key order is the map's own, and the loader does not
+    // care about order.
+    threatNode["priorityScales"] = threat.priorityScales;
+    json attackNode;
+    attackNode["damage"] = threat.attack.damage;
+    attackNode["accuracy"] = threat.attack.accuracy;
+    threatNode["attack"] = std::move(attackNode);
+    threatsNode.push_back(std::move(threatNode));
+  }
+  scenarioNode["threats"] = std::move(threatsNode);
+
   json instancesNode = json::array();
   for (const scenario::Instance &instance : document.instances) {
     json instanceNode;
     instanceNode["name"] = instance.name;
-    instanceNode["character"] = instance.character;
+    // The type reference (SIM-105/106): the kind's key — the document
+    // guarantees exactly one of the two (the loader enforces the pairing),
+    // and the writer emits the key the instance actually names.
+    if (!instance.threat.empty()) {
+      instanceNode["threat"] = instance.threat;
+    } else {
+      instanceNode["character"] = instance.character;
+    }
     instanceNode["room"] = instance.room;
     // Write floats as doubles at full precision so a reload reproduces the
     // session's positions exactly (the blueprint save's rule).
@@ -449,9 +504,18 @@ bool saveScenarioFile(const std::string &path,
         json::array({static_cast<double>(instance.x),
                      static_cast<double>(instance.y)});
     json stateNode;
-    stateNode["fear"] = instance.state.fear;
-    stateNode["health"] = instance.state.health;
-    stateNode["fatigue"] = instance.state.fatigue;
+    if (!instance.threat.empty()) {
+      // A threat's state carries health and fatigue only (SIM-105/106):
+      // the loader refuses a "fear" key on threat instances (threats carry
+      // no PsychologyState — the key could never be applied), so the
+      // writer never emits one.
+      stateNode["health"] = instance.state.health;
+      stateNode["fatigue"] = instance.state.fatigue;
+    } else {
+      stateNode["fear"] = instance.state.fear;
+      stateNode["health"] = instance.state.health;
+      stateNode["fatigue"] = instance.state.fatigue;
+    }
     instanceNode["state"] = std::move(stateNode);
     json objectivesNode = json::array();
     for (const scenario::Objective &objective : instance.objectives) {
@@ -483,11 +547,21 @@ bool saveScenarioFile(const std::string &path,
         break;
       }
       case scenario::TargetKind::kNone:
-        break; // stay: no target key.
+        break; // stay/hide: no target key.
       }
       objectivesNode.push_back(std::move(objectiveNode));
     }
-    instanceNode["objectives"] = std::move(objectivesNode);
+    // The key's presence (SIM-105/106): a character instance always carries
+    // the key (the loader requires ≥1 objective for characters — an empty
+    // array is the rejection signal for invalid content, and the session's
+    // export refuses such a placement before it ever reaches the writer).
+    // A threat instance carries its objectives optionally: an empty list
+    // omits the key entirely — the loader refuses an empty array for either
+    // kind, and a threat with no authored objectives is legal content (the
+    // threat self-generates; the format's optional-field path).
+    if (!instance.objectives.empty() || instance.threat.empty()) {
+      instanceNode["objectives"] = std::move(objectivesNode);
+    }
     instancesNode.push_back(std::move(instanceNode));
   }
   scenarioNode["instances"] = std::move(instancesNode);

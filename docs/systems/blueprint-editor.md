@@ -327,6 +327,80 @@ call shape, and the Place-agent tool's choice when nothing is selected)
 spawns from it, bit-identically. The Perception panel's agent list shows
 each agent's definition name beside its label.
 
+### Authored threat definitions and threats across the editor (SIM-106)
+
+Threats are the second agent kind, and the editor supports them end to
+end: authorable, placeable, runnable and visible. The session layer owns
+the threat pool with the same lifecycle as characters —
+`SimSession::addThreatDefinition` / `updateThreatDefinition` /
+`removeThreatDefinition` (validate-once, refuse-while-in-use with use
+counts, tombstoned slots so indices never shift) — and a threat
+definition carries the engine's threat shape: name, the seven attributes,
+five capabilities (can attack / hide / retreat / search / guard), the
+senses (vision + range, hearing + range), eight objective priority scales
+(one per objective type — the *avoid area* slot is never authored or
+exported; the format refuses it by name), and the attack (damage,
+accuracy). There is **no shared fallback definition**: a threat placement
+without a threat definition refuses honestly, because threats have no
+Observer equivalent.
+
+**Authoring.** The **Characters + Threats** panel carries a **Threat
+definitions** section below the character list: selection + draft sync
+(the owner-stamp discipline), the full editor (name, attributes, the five
+capability checkboxes, senses with ranges, the eight priority scales,
+damage and accuracy), write-through via `updateThreatDefinition` with an
+honest refusal message, and delete disabled while in use. The toolbar's
+**Place agent** tool grew a kind picker (**Agent** / **Threat**): in threat
+mode the click places from the selected threat definition (refusing with
+"select a threat definition first" when none is selected), labelled
+`threat-N`. The Characters panel's list rows and the Perception panel's
+Agents list tag threats; the Inspector's header reads "Threat N".
+
+**Reads are kind-honest.** Threats carry no `PsychologyState` and hold no
+relationships, and the diagnostics store is character-keyed until SIM-066
+— every such surface says so instead of dressing up a zero: the seed
+editor has no fear slider ("Fear: n/a (threats have no psychology)"),
+`seedState` refuses non-zero fear on threats, the relationship holder
+message reads "(threats do not hold relationships - characters only;
+...)", the relationship *target* picker is widened to spawned agents of
+both kinds, the State panel's psychology/authored nodes branch on kind,
+the why-log reads "(threats record no diagnostics - the store is
+character-keyed until SIM-066)", and the decision probe's context line
+reads "fear n/a (threat) · health … · fatigue …" (the resolver's own
+fail-safe: the absent fear axis reads 0). Condition, knowledge, movement
+and the AgentState all work for threats — they are agents.
+
+**Runs.** Threat placements spec like any placement (the default "stay"
+objective rides the spec, spec-only until the re-apply issues it); the
+Objectives panel authors threat objectives through the same form; the
+Decision panel's pipeline (Collect / Score / Select / Commit, generation,
+the planner) runs through the threat's own token — generation is the
+world-scoped threat generator the session installs. The turn log formats
+the M4 events: `ThreatDetected` ("X detected Y"), `AttackResolved`
+(hit/miss + damage), `SearchResolved` (found / missed / no concealed
+contender).
+
+**The play window.** Threat cards carry a "[threat]" tag, skip the "needs
+objective" badge, and their issue form is read-only ("threat - autonomous;
+objectives come from its definition and generation") — the Q3-A ruling:
+threat cards take no issued objectives. The follow picker, the decision
+follow target and the play card's follow target all accept threats (tagged
+"(threat)"). The map pane draws threat diamonds through the shared
+map-draw helper, and the action log formats the M4 events.
+
+**Scenario round-trip.** Threat definitions and instances ride the
+scenario format's threats slot (SIM-105): the editor's scenario authoring
+loads and exports them, the Scenario panel's **Threat types** node renders
+the document's threats, and the instances node tags threat instances with
+health/fatigue seeds only. A threat instance without authored objectives
+omits the `objectives` key (the format refuses an empty array). The format
+still requires at least one character even in a threat-bearing scenario —
+the loader's floor and the exporter mirror it. The assertion authoring UI
+offers threat instances (tagged "(threat)"); one refusal is honest by
+design: a `noPlan` assertion against a threat is refused by the session —
+the diagnostics are character-keyed until SIM-066 — and the status bar
+carries the refusal.
+
 ### Starting runtime state (SIM-075)
 
 Each placement carries an authored **starting runtime state** — fear,
@@ -482,13 +556,19 @@ mode — selection is inspection, not mutation, so it is never gated; only
 
 Agents draw as labelled dots in **both** views (world-space overlays), at
 their **live** positions — turns move the dots through doors and rooms.
-A spawned agent's dot **tints with its fear fraction** (SIM-079): calm is
+**Threats draw as violet diamonds, characters as circles (SIM-106)** — the
+shared map-draw helper's kind branch, so the editor viewport and the play
+window's map pane read the same way. A spawned *character's* dot **tints
+with its fear fraction** (SIM-079): calm is
 the dot's existing green, rising through amber to alarm — queried per
 frame through SIM-077's `agentPsychology` helper, never re-derived, so
-fear 0 renders the dot exactly as today. The selected dot stays white
+fear 0 renders the dot exactly as today. (Threats carry no psychology:
+their diamond carries no tint.) The selected dot stays white
 (the selection cue outranks the tint; the State panel reads the selected
 agent's fear exactly) and a flagged agent stays red — it has no live state
-to tint from. The selected agent shows a translucent perception circle
+to tint from. A **hidden** agent (SIM-045's `ConcealmentState`, either
+kind) carries a thin outer ring — the detection gate's own state, visible
+at a glance. The selected agent shows a translucent perception circle
 centred on its live position — its **effective range against a
 neutral-stealth target** (SIM-080: the session helper
 `agentEffectivePerceptionRange` over `effectivePerceptionRange`, the
@@ -501,8 +581,13 @@ perception green, the plan magenta and the path cyan — so the group-fear
 story (SIM-034) reads spatially: the distance half of `updateGroupFear`'s
 influence rule, the same-room half not drawn** (the circle is the footprint
 of the rule, shown whether or not the selected agent currently carries
-fear). Each observation of the latest turn draws a sight-line from
-observer to observed.
+fear). A selected **threat** shows its definition's **vision-range circle
+in the threat's violet** instead (SIM-106) — no group-fear circle (threats
+carry no fear to influence), and no hearing circle (the detection gate
+reads vision, so a hearing range has no spatial rule yet). Each observation
+of the latest turn draws a sight-line from
+observer to observed — threats are observation endpoints like any other
+agent (SIM-106), so the detection story draws through the same map.
 A dockable **Perception** panel lists the agents (select, with a
 spec-vs-live and movement-status readout; the per-agent editing — name,
 character, seed, relationships — and **Delete selected agent** live in the
@@ -1140,6 +1225,16 @@ same keep-and-flag fact the map's red dot carries, with the placement's
 error on the card. The column is a readout: nothing replaces or removes
 during play — its one verb is the inline issue form below (SIM-101).
 
+**Threat cards (SIM-106).** A threat's card carries a "[threat]" tag in
+the header, skips the "needs objective" badge (threats are autonomous —
+the badge would demand an objective the player must not supply), and its
+issue form is a read-only note ("threat - autonomous; objectives come
+from its definition and generation"). Identity reads through `findAgent`
+(the token-agnostic read — threats are agents), Attributes through the
+threat definition pool, and the Psychology line reads "(threats have no
+psychology)". The follow picker and target pickers list threats with
+"(threat)" tags.
+
 **The selection link.** The map pane's pick (SIM-099) highlights the
 matching card — a band in the style's own header colour behind the label —
 and scrolls it into view (a one-shot request the column consumes when it
@@ -1315,7 +1410,9 @@ agent did, turn by turn (`turn 2   agent-0: open door started`).
   collector's catalogue), movement (`MovementCompleted` /
   `MovementInterrupted`), room entry (`CharacterEnteredRoom`), the
   objective lifecycle (started / suspended / resumed / completed /
-  abandoned / selected) and `PlanFailed`. The M3 state deltas
+  abandoned / selected), `PlanFailed`, and the M4 threat events (SIM-106:
+  `ThreatDetected` / `AttackResolved` / `SearchResolved` — the formatter
+  renders them like any other family). The M3 state deltas
   (`PsychologyChanged` / `PhysicalConditionChanged` /
   `RelationshipChanged`) stay out — they are state changes, not actions;
   the Turn panel's log keeps them.
@@ -1368,8 +1465,9 @@ assertions and the seed/turn-limit inputs; tabbed with the simulation views),
 **State** (the selected agent's live M3 state — psychology, condition,
 relationships, authored properties; tabbed with the simulation views;
 inspection only, never gated),
-**Characters** (authored character definitions — the cast Place agent places
-from; tabbed with the simulation views),
+**Characters + Threats** (authored character definitions and — below a
+separator — threat definitions, SIM-106: the cast the Place agent tool
+places from, by its kind picker; tabbed with the simulation views),
 **Objectives** (the selected agent's objective holdings and the authoring
 form — add and remove, driven by the selection; tabbed with the simulation
 views; not gated on compiling — the specs land at the next compile, and
@@ -1430,8 +1528,11 @@ otherwise leave a vertex following the mouse with no button held.
 ### Toolbar
 
 **Add room** (5×5 square centred in view) · **Apply & compile** · **Fit** ·
-**Place agent** (toggle the click-to-place tool; it places the **Characters**
-panel's selected definition, or the shared Observer when none is selected) ·
+**Place agent** (toggle the click-to-place tool; it places the **Characters +
+Threats** panel's selected definition of the toolbar's **kind** — **Agent**
+(the default: the character pool's selection, or the shared Observer when
+none is selected) or **Threat** (the threat pool's selection; no selection
+refuses honestly — threats have no shared fallback), SIM-106) ·
 **Step turn** (run one
 canonical turn — the scheduler's full lifecycle, resolved; it *completes an
 in-progress Turn-panel walk* rather than starting a second driver on the

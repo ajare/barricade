@@ -4167,6 +4167,10 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
     REQUIRE(parsed.ok());
     const scenario::ScenarioDocument &document = parsed.document;
 
+    // SIM-106: threat scenarios load like any other — the session reflects
+    // both type pools and both instance kinds (the SIM-105 refusal is
+    // lifted; the parity test below pins the reflection).
+
     EditBuffer buffer;
     const FileLoadResult blueprint =
         loadBlueprintFile(document.blueprintPath, buffer);
@@ -4189,6 +4193,48 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
     REQUIRE_FALSE(session.compiled());
     REQUIRE(session.characterDefinitions().size() ==
             document.characters.size());
+    // SIM-106: the threat pool reflects the document's threats[] the same
+    // way (session order, the loader's duplicate-name rule already
+    // enforced).
+    REQUIRE(session.threatDefinitions().size() == document.threats.size());
+    for (std::size_t t = 0; t < document.threats.size(); ++t) {
+      const scenario::ThreatType &type = document.threats[t];
+      const ThreatDefinitionSpec &spec = session.threatDefinitions()[t];
+      REQUIRE(spec.name == type.name);
+      REQUIRE(spec.capabilities.canAttack == type.capabilities.canAttack);
+      REQUIRE(spec.capabilities.canHide == type.capabilities.canHide);
+      REQUIRE(spec.capabilities.canRetreat == type.capabilities.canRetreat);
+      REQUIRE(spec.capabilities.canSearch == type.capabilities.canSearch);
+      REQUIRE(spec.capabilities.canGuard == type.capabilities.canGuard);
+      REQUIRE(spec.senses.vision == type.senses.vision);
+      REQUIRE(spec.senses.visionRange ==
+              Approx(static_cast<float>(type.senses.visionRange)));
+      REQUIRE(spec.senses.hearing == type.senses.hearing);
+      REQUIRE(spec.senses.hearingRange ==
+              Approx(static_cast<float>(type.senses.hearingRange)));
+      REQUIRE(spec.attack.damage == type.attack.damage);
+      REQUIRE(spec.attack.accuracy ==
+              Approx(static_cast<float>(type.attack.accuracy)));
+      // The priority scales: the document's map lands on the engine's
+      // per-type array (the eight executable names; the kAvoidArea slot
+      // stays neutral — the format refuses that scale by name).
+      const std::map<std::string, ObjectiveType> scaleNames = {
+          {"moveToLocation", ObjectiveType::kMoveToLocation},
+          {"follow", ObjectiveType::kFollow},
+          {"stay", ObjectiveType::kStay},
+          {"investigate", ObjectiveType::kInvestigate},
+          {"attack", ObjectiveType::kAttack},
+          {"retreat", ObjectiveType::kRetreat},
+          {"hide", ObjectiveType::kHide},
+          {"searchArea", ObjectiveType::kSearchArea}};
+      for (const auto &[name, scale] : type.priorityScales) {
+        REQUIRE(scaleNames.count(name) == 1);
+        REQUIRE(spec.priorityScale[static_cast<std::size_t>(scaleNames.at(name))] ==
+                Approx(static_cast<float>(scale)));
+      }
+      REQUIRE(spec.priorityScale[static_cast<std::size_t>(
+          ObjectiveType::kAvoidArea)] == Approx(1.0f));
+    }
     REQUIRE(session.placements().size() == document.instances.size());
     for (std::size_t i = 0; i < document.instances.size(); ++i) {
       const scenario::Instance &instance = document.instances[i];
@@ -4197,10 +4243,24 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
       REQUIRE(placement.roomName == instance.room);
       REQUIRE_FALSE(placement.spawned);
       REQUIRE(placement.objectiveError.empty());
-      REQUIRE(placement.definition < session.characterDefinitions().size());
-      REQUIRE(session.characterDefinitions()[placement.definition].name ==
-              instance.character);
-      REQUIRE(placement.seed.fear == instance.state.fear);
+      // SIM-106: the kind branch — each instance reflects into its own
+      // type pool (the loader enforces exactly one kind key per instance).
+      if (instance.threat.empty()) {
+        REQUIRE_FALSE(placement.isThreat);
+        REQUIRE(placement.definition < session.characterDefinitions().size());
+        REQUIRE(session.characterDefinitions()[placement.definition].name ==
+                instance.character);
+        REQUIRE(placement.seed.fear == instance.state.fear);
+      } else {
+        REQUIRE(placement.isThreat);
+        REQUIRE(placement.definition < session.threatDefinitions().size());
+        REQUIRE(session.threatDefinitions()[placement.definition].name ==
+                instance.threat);
+        // A threat's seed carries health and fatigue only — the format
+        // refuses the fear key on threat instances, so the field is zero
+        // by contract and the reflection says so.
+        REQUIRE(placement.seed.fear == 0);
+      }
       REQUIRE(placement.seed.health == instance.state.health);
       REQUIRE(placement.seed.fatigue == instance.state.fatigue);
       REQUIRE(placement.objectives.size() == instance.objectives.size());
@@ -4237,18 +4297,28 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
       REQUIRE(placement.bufferRoom < session.report().roomIds.size());
       REQUIRE(session.report().roomIds[placement.bufferRoom].valid());
 
-      // The live agent stands where the scenario places it.
-      const AgentState *state =
-          findAgent(*session.world(), placement.character);
+      // The live agent stands where the scenario places it — the kind's
+      // token (SIM-106: both kinds carry an AgentState; the find resolves
+      // ThreatState through the same query).
+      const EntityId agentToken = placement.isThreat
+                                      ? static_cast<EntityId>(placement.threat)
+                                      : static_cast<EntityId>(placement.character);
+      const AgentState *state = findAgent(*session.world(), agentToken);
       REQUIRE(state != nullptr);
       REQUIRE(state->room == session.report().roomIds[placement.bufferRoom]);
       REQUIRE(state->position.x == Approx(instance.x));
       REQUIRE(state->position.y == Approx(instance.y));
 
-      // The seeded state is live (SIM-075's surface).
-      const auto psychology = session.agentPsychology(i);
-      REQUIRE(psychology.has_value());
-      REQUIRE(psychology->fear == instance.state.fear);
+      // The seeded state is live (SIM-075's surface) — kind-aware: the
+      // condition seeds both kinds; the psychology seeds characters only
+      // (a threat has no PsychologyState, and the honest read is nullopt).
+      if (placement.isThreat) {
+        REQUIRE_FALSE(session.agentPsychology(i).has_value());
+      } else {
+        const auto psychology = session.agentPsychology(i);
+        REQUIRE(psychology.has_value());
+        REQUIRE(psychology->fear == instance.state.fear);
+      }
       const auto condition = session.agentCondition(i);
       REQUIRE(condition.has_value());
       REQUIRE(condition->health == instance.state.health);
@@ -4256,7 +4326,12 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
 
       // The authored properties resolved through the definition chain
       // (kAllAttributes / kPersonalityTraitCount declaration order — the
-      // document's field order mirrors both).
+      // document's field order mirrors both) — characters only (SIM-106:
+      // a threat's authored properties read through its definition spec;
+      // the world-side readout does not exist for the kind).
+      if (placement.isThreat) {
+        REQUIRE_FALSE(session.agentAuthoredProperties(i).has_value());
+      } else {
       const auto authored = session.agentAuthoredProperties(i);
       REQUIRE(authored.has_value());
       const scenario::CharacterType *type = nullptr;
@@ -4288,11 +4363,20 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
       for (std::size_t t = 0; t < kPersonalityTraitCount; ++t) {
         REQUIRE(authored->personality[t] == expectedTraits[t]);
       }
+      } // characters only (SIM-106).
 
       // The objectives are held, with the format's target mapping, the
       // player source and the runner's priority (the runner's issuance
-      // pattern, end to end).
+      // pattern, end to end). A threat instance with no authored objectives
+      // holds no set at apply time (SIM-106): nothing was ever issued —
+      // the threat walker fills the candidate pool, not the set, and the
+      // decision loop's commits land at runtime. The honest answer is
+      // nullptr, and there is nothing to match below.
       const ObjectiveSet *set = session.holdings(i);
+      if (instance.objectives.empty()) {
+        REQUIRE(set == nullptr);
+        continue;
+      }
       REQUIRE(set != nullptr);
       REQUIRE(set->heldCount() == instance.objectives.size());
       std::vector<const ObjectiveEntry *> held = heldEntries(*set);
@@ -4325,10 +4409,17 @@ TEST_CASE("scenario: the shipped scenarios load with the runner's cast, "
             break;
           }
           case scenario::TargetKind::kInstance: {
-            CharacterId followed = invalidId<CharacterId>();
+            // SIM-106: the follow target resolves across kinds — the
+            // agent-domain token of the named instance, whichever kind it
+            // is (the session's label map carries both).
+            AgentId followed = invalidId<AgentId>();
             for (const AgentPlacement &p : session.placements()) {
               if (p.label == objective.target.instance && p.spawned) {
-                followed = p.character;
+                if (p.isThreat) {
+                  followed = p.threat; // ThreatId → AgentId.
+                } else {
+                  followed = p.character;
+                }
                 break; // First match — the house resolution rule.
               }
             }
@@ -4710,6 +4801,14 @@ TEST_CASE("scenario: the shipped scenarios run to the limit with the "
     // The runner's own run — the CLI's recipe (SIM-038), the ground truth.
     const scenario::LoadResult parsed = scenario::loadScenarioFile(path);
     REQUIRE(parsed.ok());
+
+    // SIM-106: threat scenarios run the full parity path like any other —
+    // the session reflects both kinds and steps them through the same
+    // canonical system recipe (installSimulationSystems), so the
+    // bit-identical verdict comparison covers threat-move.json too (the
+    // SIM-105 refusal pin is lifted; the reflection battery above pins the
+    // cast side).
+
     const scenario::RunResult runner = scenario::runScenario(parsed.document);
     REQUIRE(runner.ok());
     REQUIRE(runner.allPassed()); // The shipped scenarios hold (SIM-088).
@@ -4741,6 +4840,73 @@ TEST_CASE("scenario: the shipped scenarios run to the limit with the "
       REQUIRE(mine.detail == theirs.detail);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// SIM-105: the threats slot — runner surface. A threat scenario runs
+// end-to-end through the runner (spawn, plan, movement, completion) and is
+// reproducible from its seed: two runs of the same document give
+// bit-identical verdicts. The session's side of the contract — refusing the
+// load until SIM-106 reflects threats — is pinned in the shipped-parity test
+// above; this case pins the runner half.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("scenario: the runner runs a threat scenario reproducibly",
+          "[editor]") {
+  const std::filesystem::path path =
+      std::filesystem::path(BARRICADE_SCENARIO_DIR) / "threat-move.json";
+
+  // Two independent loads and runs of the same file: the verdicts are
+  // bit-identical, field for field (the reproducibility record).
+  scenario::RunResult first;
+  scenario::RunResult second;
+  {
+    const scenario::LoadResult parsed = scenario::loadScenarioFile(path.string());
+    REQUIRE(parsed.ok());
+    first = scenario::runScenario(parsed.document);
+  }
+  {
+    const scenario::LoadResult parsed = scenario::loadScenarioFile(path.string());
+    REQUIRE(parsed.ok());
+    second = scenario::runScenario(parsed.document);
+  }
+  REQUIRE(first.ok());
+  REQUIRE(second.ok());
+  REQUIRE(first.allPassed());
+  REQUIRE(first.assertions.size() == second.assertions.size());
+  for (std::size_t i = 0; i < first.assertions.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(first.assertions[i].instance == second.assertions[i].instance);
+    REQUIRE(first.assertions[i].objective == second.assertions[i].objective);
+    REQUIRE(first.assertions[i].expect == second.assertions[i].expect);
+    REQUIRE(first.assertions[i].passed == second.assertions[i].passed);
+    REQUIRE(first.assertions[i].detail == second.assertions[i].detail);
+  }
+  // The fixture's threat actually ran: its authored objective completed.
+  REQUIRE(first.assertions.size() == 1);
+  REQUIRE(first.assertions[0].instance == "stalker-1");
+  REQUIRE(first.assertions[0].passed);
+
+  // Cross-kind follow target: a character given a threat to follow resolves
+  // through the agent-domain target pool — the run completes with no setup
+  // error and the fixture's verdict stands. Completion semantics are not
+  // asserted here; target resolution is what this pins.
+  const scenario::LoadResult parsed = scenario::loadScenarioFile(path.string());
+  REQUIRE(parsed.ok());
+  scenario::ScenarioDocument document = parsed.document;
+  scenario::Objective chase;
+  chase.label = "chase";
+  chase.type = scenario::ObjectiveKind::kFollow;
+  chase.target.kind = scenario::TargetKind::kInstance;
+  chase.target.instance = "stalker-2"; // The idle threat in the east room.
+  document.instances[0].objectives.push_back(chase); // scout-1.
+  const scenario::RunResult withFollow = scenario::runScenario(document);
+  REQUIRE(withFollow.ok());
+  for (const std::string &error : withFollow.errors) {
+    CAPTURE(error);
+    CHECK(error.find("unknown follow target") == std::string::npos);
+  }
+  REQUIRE(withFollow.allPassed());
 }
 
 TEST_CASE("scenario: a rejected verdict — a personal objective committed "
@@ -5005,6 +5171,39 @@ void requireSameScenarioDocument(const scenario::ScenarioDocument &a,
     REQUIRE(a.characters[i].personality.emotionalStability ==
             b.characters[i].personality.emotionalStability);
   }
+  // SIM-106: the threat pool compares field by field like the character
+  // pool (every field the writer emits — full explicitness, D8).
+  REQUIRE(a.threats.size() == b.threats.size());
+  for (std::size_t i = 0; i < a.threats.size(); ++i) {
+    CAPTURE(i);
+    const scenario::ThreatType &ta = a.threats[i];
+    const scenario::ThreatType &tb = b.threats[i];
+    REQUIRE(ta.name == tb.name);
+    REQUIRE(ta.attributes.bravery == tb.attributes.bravery);
+    REQUIRE(ta.attributes.intelligence == tb.attributes.intelligence);
+    REQUIRE(ta.attributes.awareness == tb.attributes.awareness);
+    REQUIRE(ta.attributes.strength == tb.attributes.strength);
+    REQUIRE(ta.attributes.agility == tb.attributes.agility);
+    REQUIRE(ta.attributes.stealth == tb.attributes.stealth);
+    REQUIRE(ta.attributes.leadership == tb.attributes.leadership);
+    REQUIRE(ta.capabilities.canAttack == tb.capabilities.canAttack);
+    REQUIRE(ta.capabilities.canHide == tb.capabilities.canHide);
+    REQUIRE(ta.capabilities.canRetreat == tb.capabilities.canRetreat);
+    REQUIRE(ta.capabilities.canSearch == tb.capabilities.canSearch);
+    REQUIRE(ta.capabilities.canGuard == tb.capabilities.canGuard);
+    REQUIRE(ta.senses.vision == tb.senses.vision);
+    REQUIRE(ta.senses.visionRange == tb.senses.visionRange);
+    REQUIRE(ta.senses.hearing == tb.senses.hearing);
+    REQUIRE(ta.senses.hearingRange == tb.senses.hearingRange);
+    REQUIRE(ta.priorityScales.size() == tb.priorityScales.size());
+    for (const auto &[name, scale] : ta.priorityScales) {
+      const auto found = tb.priorityScales.find(name);
+      REQUIRE(found != tb.priorityScales.end());
+      REQUIRE(scale == found->second);
+    }
+    REQUIRE(ta.attack.damage == tb.attack.damage);
+    REQUIRE(ta.attack.accuracy == tb.attack.accuracy);
+  }
   REQUIRE(a.instances.size() == b.instances.size());
   for (std::size_t i = 0; i < a.instances.size(); ++i) {
     CAPTURE(i);
@@ -5012,6 +5211,8 @@ void requireSameScenarioDocument(const scenario::ScenarioDocument &a,
     const scenario::Instance &ib = b.instances[i];
     REQUIRE(ia.name == ib.name);
     REQUIRE(ia.character == ib.character);
+    // SIM-106: the kind key — exactly one of the two names the type.
+    REQUIRE(ia.threat == ib.threat);
     REQUIRE(ia.room == ib.room);
     // Positions compare float-exactly by construction: the session stores
     // float (Vec2), the format stores double, and the reload maps back —
@@ -5060,6 +5261,28 @@ void requireSameSessionCast(const SimSession &a, const SimSession &b) {
     REQUIRE(a.characterDefinitions()[i].personality ==
             b.characterDefinitions()[i].personality);
   }
+  // SIM-106: the threat pool compares field by field like the character
+  // pool (the round-trip's session-side identity).
+  REQUIRE(a.threatDefinitions().size() == b.threatDefinitions().size());
+  for (std::size_t i = 0; i < a.threatDefinitions().size(); ++i) {
+    CAPTURE(i);
+    const ThreatDefinitionSpec &ta = a.threatDefinitions()[i];
+    const ThreatDefinitionSpec &tb = b.threatDefinitions()[i];
+    REQUIRE(ta.name == tb.name);
+    REQUIRE(ta.attributes == tb.attributes);
+    REQUIRE(ta.capabilities.canAttack == tb.capabilities.canAttack);
+    REQUIRE(ta.capabilities.canHide == tb.capabilities.canHide);
+    REQUIRE(ta.capabilities.canRetreat == tb.capabilities.canRetreat);
+    REQUIRE(ta.capabilities.canSearch == tb.capabilities.canSearch);
+    REQUIRE(ta.capabilities.canGuard == tb.capabilities.canGuard);
+    REQUIRE(ta.senses.vision == tb.senses.vision);
+    REQUIRE(ta.senses.visionRange == tb.senses.visionRange);
+    REQUIRE(ta.senses.hearing == tb.senses.hearing);
+    REQUIRE(ta.senses.hearingRange == tb.senses.hearingRange);
+    REQUIRE(ta.priorityScale == tb.priorityScale);
+    REQUIRE(ta.attack.damage == tb.attack.damage);
+    REQUIRE(ta.attack.accuracy == tb.attack.accuracy);
+  }
   REQUIRE(a.placements().size() == b.placements().size());
   for (std::size_t i = 0; i < a.placements().size(); ++i) {
     CAPTURE(i);
@@ -5068,18 +5291,24 @@ void requireSameSessionCast(const SimSession &a, const SimSession &b) {
     REQUIRE(pa.label == pb.label);
     REQUIRE(pa.roomName == pb.roomName);
     REQUIRE(pa.position == pb.position);
-    // The format references characters by name (D7), not by the session's
-    // index — an export that skips tombstoned definitions shifts indices,
-    // while the semantic cast (the referenced name) is what must
-    // round-trip. (Scenario placements always carry a valid index; the
-    // sentinel comparison keeps the Observer case honest.)
-    REQUIRE((pa.definition == kNoCharacterDefinition) ==
-            (pb.definition == kNoCharacterDefinition));
-    if (pa.definition != kNoCharacterDefinition) {
-      REQUIRE(pa.definition < a.characterDefinitions().size());
-      REQUIRE(pb.definition < b.characterDefinitions().size());
-      REQUIRE(a.characterDefinitions()[pa.definition].name ==
-              b.characterDefinitions()[pb.definition].name);
+    // SIM-106: the kind branch — each placement resolves its definition
+    // name through its own pool (the format references types by name, D7;
+    // the semantic cast is what must round-trip).
+    REQUIRE(pa.isThreat == pb.isThreat);
+    if (pa.isThreat) {
+      REQUIRE(pa.definition < a.threatDefinitions().size());
+      REQUIRE(pb.definition < b.threatDefinitions().size());
+      REQUIRE(a.threatDefinitions()[pa.definition].name ==
+              b.threatDefinitions()[pb.definition].name);
+    } else {
+      REQUIRE((pa.definition == kNoCharacterDefinition) ==
+              (pb.definition == kNoCharacterDefinition));
+      if (pa.definition != kNoCharacterDefinition) {
+        REQUIRE(pa.definition < a.characterDefinitions().size());
+        REQUIRE(pb.definition < b.characterDefinitions().size());
+        REQUIRE(a.characterDefinitions()[pa.definition].name ==
+                b.characterDefinitions()[pb.definition].name);
+      }
     }
     REQUIRE(pa.seed.fear == pb.seed.fear);
     REQUIRE(pa.seed.health == pb.seed.health);
@@ -5203,6 +5432,10 @@ TEST_CASE("scenario: the export round-trips — the exported file reloads to "
 
   for (const std::string &path : paths) {
     CAPTURE(path);
+    // SIM-106: threat scenarios round-trip like any other — the session
+    // reflects both type pools, and the export writes both kinds'
+    // instances (the SIM-105 skip is lifted; the helpers below compare
+    // the threat fields field-by-field).
     // The session as authored: loaded, not even compiled — the export is
     // pure spec serialization (world-state facts are deliberately not
     // checked; the regression suite is the runner-side validator).
@@ -5273,6 +5506,8 @@ TEST_CASE("scenario: the round-trip verdicts match — the exported cast runs "
 
   for (const std::string &path : paths) {
     CAPTURE(path);
+    // SIM-106: threat scenarios round-trip their verdicts like any other
+    // (the SIM-105 skip is lifted).
     SimSession source;
     REQUIRE(source.loadScenario(path).ok());
     const scenario::ScenarioDocument original = *source.scenario();
@@ -6073,4 +6308,439 @@ TEST_CASE("scenario: removing the objective an assertion names refuses the "
         error.find("holds no objective labelled") != std::string::npos;
   }
   REQUIRE(sawDangling);
+}
+
+// ---------------------------------------------------------------------------
+// SIM-106: full threat support across authoring, play and diagnostics — the
+// session-side batteries. The threat definition trio's contract, the kind-
+// aware placement/seed/read surfaces, the M4 event family's collection, and
+// the from-scratch threat authoring round-trip (the export's noPlan-on-
+// threat refusal included — the writer never emits a file the fail-closed
+// loader would refuse).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("session: threat definitions validate, and the trio's contract holds",
+          "[editor]") {
+  SimSession session;
+  const std::array<AttributeValue, kAttributeCount> neutral{
+      {50, 50, 50, 50, 50, 50, 50}};
+  ThreatCapabilities caps{};
+  caps.canAttack = true;
+  ThreatSenses senses{};
+  senses.vision = true;
+  senses.visionRange = 8.0f;
+  std::array<float, kObjectiveTypeCount> scales{};
+  scales.fill(1.0f);
+  scales[static_cast<std::size_t>(ObjectiveType::kAttack)] = 2.0f;
+  ThreatAttackProperties attack{5, 0.7f};
+
+  // The add: session order, the index answers.
+  const std::optional<std::size_t> first =
+      session.addThreatDefinition("stalker", neutral, caps, senses, scales,
+                                  attack);
+  REQUIRE(first.has_value());
+  REQUIRE(*first == 0);
+  REQUIRE(session.threatDefinitions().size() == 1);
+  REQUIRE(session.threatDefinitions()[0].name == "stalker");
+  const std::optional<AttributeSet> expectedAttributes =
+      AttributeSet::tryCreate(neutral);
+  REQUIRE(expectedAttributes.has_value());
+  REQUIRE(session.threatDefinitions()[0].attributes == *expectedAttributes);
+  REQUIRE(session.threatDefinitions()[0].capabilities.canAttack);
+  REQUIRE_FALSE(session.threatDefinitions()[0].capabilities.canHide);
+  REQUIRE(session.threatDefinitions()[0].senses.vision);
+  REQUIRE(session.threatDefinitions()[0].senses.visionRange == Approx(8.0f));
+  REQUIRE_FALSE(session.threatDefinitions()[0].senses.hearing);
+  REQUIRE(session.threatDefinitions()[0].priorityScale
+                                   [static_cast<std::size_t>(
+                                       ObjectiveType::kAttack)] ==
+          Approx(2.0f));
+  // The kAvoidArea slot stays home (the format refuses that scale by
+  // name — the deferred objective type).
+  REQUIRE(session.threatDefinitions()[0].priorityScale
+                                   [static_cast<std::size_t>(
+                                       ObjectiveType::kAvoidArea)] ==
+          Approx(1.0f));
+  REQUIRE(session.threatDefinitions()[0].attack.damage == 5);
+  REQUIRE(session.threatDefinitions()[0].attack.accuracy == Approx(0.7f));
+
+  // The rejections (validate-once): one invalid value rejects the whole
+  // definition — nothing appended, nothing clamped.
+  REQUIRE_FALSE(session
+                     .addThreatDefinition("", neutral, caps, senses, scales,
+                                          attack)
+                     .has_value());
+  const std::array<AttributeValue, kAttributeCount> tooHigh{{50, 50, 50, 50,
+                                                             50, 50, 101}};
+  REQUIRE_FALSE(session
+                     .addThreatDefinition("bad-attr", tooHigh, caps, senses,
+                                          scales, attack)
+                     .has_value());
+  ThreatSenses negativeRange{};
+  negativeRange.vision = true;
+  negativeRange.visionRange = -1.0f;
+  REQUIRE_FALSE(session
+                     .addThreatDefinition("bad-range", neutral, caps,
+                                          negativeRange, scales, attack)
+                     .has_value());
+  std::array<float, kObjectiveTypeCount> nanScales{};
+  nanScales.fill(1.0f);
+  nanScales[static_cast<std::size_t>(ObjectiveType::kHide)] =
+      std::numeric_limits<float>::quiet_NaN();
+  REQUIRE_FALSE(session
+                     .addThreatDefinition("bad-scale", neutral, caps, senses,
+                                          nanScales, attack)
+                     .has_value());
+  const ThreatAttackProperties badDamage{101, 0.5f};
+  REQUIRE_FALSE(session
+                     .addThreatDefinition("bad-damage", neutral, caps, senses,
+                                          scales, badDamage)
+                     .has_value());
+  const ThreatAttackProperties negativeAccuracy{5, -0.1f};
+  REQUIRE_FALSE(session
+                     .addThreatDefinition("bad-accuracy", neutral, caps,
+                                          senses, scales, negativeAccuracy)
+                     .has_value());
+  // Only the first definition exists.
+  REQUIRE(session.threatDefinitions().size() == 1);
+  REQUIRE(session.threatDefinitions()[0].name == "stalker");
+
+  // The update: lands in full; a rejection leaves the old untouched.
+  ThreatCapabilities newCaps{};
+  newCaps.canSearch = true;
+  REQUIRE(session.updateThreatDefinition(0, "hunter", neutral, newCaps,
+                                         senses, scales, attack));
+  REQUIRE(session.threatDefinitions()[0].name == "hunter");
+  REQUIRE(session.threatDefinitions()[0].capabilities.canSearch);
+  REQUIRE_FALSE(session.threatDefinitions()[0].capabilities.canAttack);
+  REQUIRE_FALSE(session.updateThreatDefinition(0, "", neutral, newCaps, senses,
+                                               scales, attack));
+  REQUIRE(session.threatDefinitions()[0].name == "hunter"); // Untouched.
+  REQUIRE_FALSE(session.updateThreatDefinition(1, "ghost", neutral, newCaps,
+                                               senses, scales, attack));
+
+  // The removal: unused, so it succeeds — a tombstone, not an erasure.
+  REQUIRE(session.threatDefinitionUseCount(0) == 0);
+  REQUIRE(session.removeThreatDefinition(0) == Status::kOk);
+  REQUIRE(session.threatDefinitions().size() == 1); // The slot stays.
+  REQUIRE(session.threatDefinitions()[0].deleted);
+  REQUIRE_FALSE(session.updateThreatDefinition(0, "again", neutral, newCaps,
+                                               senses, scales, attack));
+  REQUIRE(session.removeThreatDefinition(0) == Status::kFailure); // Already
+                                                                  // gone.
+}
+
+TEST_CASE("session: threat placements spawn, seed and read kind-aware",
+          "[editor]") {
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+
+  // Both definitions, then the compile: the ids register into the fresh
+  // world (definitionIds_ / threatDefinitionIds_) so placements can spawn
+  // from them — the ordering the session's contract demands.
+  const std::array<AttributeValue, kAttributeCount> neutral{
+      {50, 50, 50, 50, 50, 50, 50}};
+  const std::array<PersonalityTendency, kPersonalityTraitCount>
+      neutralTraits{{0, 0, 0, 0}};
+  const std::optional<std::size_t> scout =
+      session.addCharacterDefinition("scout", neutral, neutralTraits);
+  REQUIRE(scout.has_value());
+  ThreatCapabilities caps{};
+  ThreatSenses senses{};
+  std::array<float, kObjectiveTypeCount> scales{};
+  scales.fill(1.0f);
+  ThreatAttackProperties attack{};
+  const std::optional<std::size_t> stalker =
+      session.addThreatDefinition("stalker", neutral, caps, senses, scales,
+                                  attack);
+  REQUIRE(stalker.has_value());
+  session.apply(buffer);
+
+  // The sentinel is refused for a threat placement: threats have no shared
+  // fallback definition (the character-side Observer does not exist for
+  // the kind).
+  REQUIRE_FALSE(ok(session.placeAgent(0, {5, 5}, "stalker-1",
+                                      kNoCharacterDefinition, true)));
+  REQUIRE(session.placements().empty());
+
+  // The threat placement: spawns on its own token, the character token
+  // stays invalid, and the default "stay" objective joins the spec (both
+  // kinds — a hand-placed threat is never objective-less). The world-side
+  // issuance is compile-bound (the session's discipline): the holdings read
+  // answers the empty until the next apply re-issues the spec.
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "stalker-1", *stalker, true)));
+  REQUIRE(session.placements()[0].isThreat);
+  REQUIRE(session.placements()[0].threat.valid());
+  REQUIRE_FALSE(session.placements()[0].character.valid());
+  REQUIRE(session.placements()[0].spawned);
+  REQUIRE(session.placements()[0].error.empty());
+  REQUIRE(session.placements()[0].objectives.size() == 1);
+  REQUIRE(session.placements()[0].objectives[0].label == "stay");
+  const ThreatId stalkerId = session.placements()[0].threat;
+  const AgentState *state = findAgent(*session.world(), stalkerId);
+  REQUIRE(state != nullptr); // Both kinds carry an AgentState.
+  REQUIRE(session.holdings(0) == nullptr); // Compile-bound: see above.
+  session.apply(buffer); // The recompile re-spawns and issues the spec.
+  REQUIRE(session.holdings(0) != nullptr);
+  REQUIRE(session.holdings(0)->heldCount() == 1);
+
+  // The reads answer honestly (SIM-106): psychology / authored properties /
+  // effective perception are the character-side surfaces — nullopt for the
+  // kind, never a dressed-up value. The condition is the threat's whole
+  // state — it reads.
+  REQUIRE_FALSE(session.agentPsychology(0).has_value());
+  REQUIRE_FALSE(session.agentAuthoredProperties(0).has_value());
+  REQUIRE_FALSE(session.agentEffectivePerceptionRange(0).has_value());
+  const auto condition = session.agentCondition(0);
+  REQUIRE(condition.has_value());
+  REQUIRE(condition->health == 100);
+  REQUIRE(condition->fatigue == 0);
+  // The why-log is character-keyed until SIM-066 — the honest empty.
+  REQUIRE(session.diagnosticsFor(0).empty());
+
+  // The seed: health and fatigue land; a non-zero fear is refused (the
+  // format refuses the key on threat instances, and the component does not
+  // exist for the kind).
+  REQUIRE(ok(session.seedState(0, AgentStateSeed{0, 70, 10})));
+  REQUIRE(session.agentCondition(0)->health == 70);
+  REQUIRE(session.agentCondition(0)->fatigue == 10);
+  REQUIRE_FALSE(ok(session.seedState(0, AgentStateSeed{30, 70, 10})));
+  REQUIRE(session.agentCondition(0)->health == 70); // Untouched.
+
+  // The relationships: a threat reads as a target (SIM-103 widened the
+  // core's target guard); a threat holds nothing (the holder guard is
+  // characters only) — both directions honest.
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "scout-1", *scout)));
+  REQUIRE_FALSE(session.placements()[1].isThreat);
+  REQUIRE(ok(session.setRelationship(1, 0, RelationshipDimension::kFriendship,
+                                      25)));
+  REQUIRE(session
+              .relationshipValue(1, 0, RelationshipDimension::kFriendship)
+              .has_value());
+  REQUIRE(*session.relationshipValue(1, 0,
+                                     RelationshipDimension::kFriendship) ==
+          25);
+  REQUIRE_FALSE(session
+                    .relationshipValue(0, 1, RelationshipDimension::kFriendship)
+                    .has_value()); // A threat holds nothing.
+  REQUIRE_FALSE(ok(session.setRelationship(0, 1,
+                                           RelationshipDimension::kFriendship,
+                                           25))); // Threat holder refused.
+  REQUIRE(session.agentRelationships(0).empty()); // Holder: not applicable.
+  const std::vector<AgentRelationshipReadout> scoutReads =
+      session.agentRelationships(1);
+  REQUIRE(scoutReads.size() == 1);
+  REQUIRE(scoutReads[0].targetPlacement == 0);
+  // The live token (the recompile above re-spawned the threat — the
+  // pre-recompile token is stale by contract).
+  REQUIRE(scoutReads[0].target ==
+          static_cast<AgentId>(session.placements()[0].threat));
+
+  // The use-count and the deletion guard: in use refuses; the character
+  // pool stays isolated (a character placement's index never counts here);
+  // removal lands once the threat leaves.
+  REQUIRE(session.threatDefinitionUseCount(*stalker) == 1);
+  REQUIRE(session.removeThreatDefinition(*stalker) == Status::kFailure);
+  REQUIRE(session.threatDefinitionUseCount(99) == 0); // Out of range.
+  REQUIRE(session.removeAgent(0) == Status::kOk);
+  REQUIRE(session.threatDefinitionUseCount(*stalker) == 0);
+  REQUIRE(session.removeThreatDefinition(*stalker) == Status::kOk);
+  REQUIRE(session.threatDefinitions()[*stalker].deleted);
+  // The tombstoned index refuses at placement (the kind-branched guard).
+  REQUIRE_FALSE(
+      ok(session.placeAgent(0, {5, 5}, "stalker-2", *stalker, true)));
+}
+
+TEST_CASE("session: the turn collector carries the M4 event family",
+          "[editor]") {
+  // The play window's log reads the M4 events — ThreatDetected /
+  // AttackResolved / SearchResolved — so the collector subscribes them
+  // (the catalogue's rule: whatever the editor does, the log says so). The
+  // payloads are stored by value and the ids are never resolved here, so
+  // the test publishes the three types straight onto the bus and checks
+  // the delivery round-trips intact (the action-execution family's
+  // pattern).
+  SimSession session;
+  EditBuffer buffer;
+  buffer.addRoom("a", square(0, 0, 10, 10));
+  session.apply(buffer);
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "x")));
+  const CharacterId observer = session.placements()[0].character;
+  const AgentId agent = observer; // The upcast: any agent token rides.
+  ThreatId threat{};
+
+  session.world()->events().publish(ThreatDetected{threat, observer});
+  session.world()->events().publish(
+      AttackResolved{agent, agent, true, 10});
+  session.world()->events().publish(SearchResolved{agent, agent, true,
+                                                   SearchOutcomeReason::kFound});
+  session.stepPerception(); // Deliver the bus.
+
+  bool sawDetected = false;
+  bool sawAttack = false;
+  bool sawSearch = false;
+  for (const TurnEventCollector::Entry &entry : session.turnLog()) {
+    if (const ThreatDetected *e = std::get_if<ThreatDetected>(&entry.event)) {
+      sawDetected = e->threat == threat && e->observer == observer;
+    } else if (const AttackResolved *e =
+                   std::get_if<AttackResolved>(&entry.event)) {
+      sawAttack =
+          e->attacker == agent && e->target == agent && e->hit && e->damage == 10;
+    } else if (const SearchResolved *e =
+                   std::get_if<SearchResolved>(&entry.event)) {
+      sawSearch = e->searcher == agent && e->target == agent && e->found &&
+                  e->outcome == SearchOutcomeReason::kFound;
+    }
+  }
+  REQUIRE(sawDetected);
+  REQUIRE(sawAttack);
+  REQUIRE(sawSearch);
+}
+
+TEST_CASE("scenario: from-scratch threat authoring round-trips end to end",
+          "[editor]") {
+  // SIM-106's whole path for the threat kind: New Scenario → save
+  // blueprint → author a threat definition + place a threat + objective +
+  // seed → Save Scenario → the file reloads to an identical document and
+  // cast, and the reloaded cast runs to the author's expectation. The
+  // export's noPlan-on-threat refusal rides along (the writer never emits
+  // a file the fail-closed loader would refuse).
+  SimSession session;
+  session.beginScenarioAuthoring();
+  REQUIRE(session.scenario() != nullptr);
+  REQUIRE(session.threatDefinitions().empty());
+  REQUIRE(session.setScenarioName("from-scratch-threat") == Status::kOk);
+  REQUIRE(session.setScenarioSeed(11) == Status::kOk);
+  REQUIRE(session.setScenarioTurnLimit(300) == Status::kOk);
+
+  // The two-room blueprint (west + east, a door on the shared edge).
+  EditBuffer buffer;
+  buffer.addRoom("west", square(0, 0, 10, 10));
+  buffer.addRoom("east", square(10, 0, 10, 10));
+  REQUIRE(buffer.addDoor(0, 1, 0.5f, 1.0f).ok);
+  const std::filesystem::path blueprintPath =
+      scenarioTempPath("from-scratch-threat-blueprint");
+  std::string message;
+  REQUIRE(saveBlueprintFile(blueprintPath.string(), buffer, message));
+
+  // The threat definition and a character type, then the compile: the ids
+  // register into the fresh world, so the placements can spawn from them.
+  // The character rides because the format requires a non-empty
+  // characters[] even in a threat-bearing scenario (the loader's floor —
+  // the export mirrors it); an unreferenced type is legal content, but the
+  // shipped threat-move shape (a character holding position while the
+  // threat moves) is the more honest end-to-end proof.
+  const std::array<AttributeValue, kAttributeCount> neutral{
+      {50, 50, 50, 50, 50, 50, 50}};
+  const std::array<PersonalityTendency, kPersonalityTraitCount>
+      neutralTraits{{0, 0, 0, 0}};
+  const std::optional<std::size_t> scout =
+      session.addCharacterDefinition("scout", neutral, neutralTraits);
+  REQUIRE(scout.has_value());
+  ThreatCapabilities caps{};
+  ThreatSenses senses{};
+  std::array<float, kObjectiveTypeCount> scales{};
+  scales.fill(1.0f);
+  ThreatAttackProperties attack{};
+  const std::optional<std::size_t> stalker =
+      session.addThreatDefinition("stalker", neutral, caps, senses, scales,
+                                  attack);
+  REQUIRE(stalker.has_value());
+  session.apply(buffer);
+
+  // The character holding position (the default "stay" objective joins
+  // the spec at placement).
+  REQUIRE(ok(session.placeAgent(0, {7, 5}, "scout-1", *scout)));
+
+  // The threat placement and its objective: move to east (the runtime's
+  // threat walker and decision loop carry it there — the shipped
+  // threat-move scenario proves the recipe).
+  REQUIRE(ok(session.placeAgent(0, {5, 5}, "stalker-1", *stalker, true)));
+  REQUIRE(session.placements()[1].roomName == "west");
+  scenario::Target moveTarget;
+  moveTarget.kind = scenario::TargetKind::kRoom;
+  moveTarget.room = "east";
+  const scenario::Objective moveEast{"move-east",
+                                     scenario::ObjectiveKind::kMoveToLocation,
+                                     moveTarget};
+  REQUIRE(session.addPlacementObjective(buffer, 1, moveEast) ==
+          Status::kOk);
+  // The default "stay" leaves the threat's spec (placeAgent seeds it; the
+  // shipped threat-move shape carries the authored objective alone — the
+  // proven runtime recipe, and the decision loop's committed primary stays
+  // the author's intent).
+  REQUIRE(session.removePlacementObjective(1, 0) == Status::kOk);
+  REQUIRE(session.placements()[1].objectives.size() == 1);
+
+  // The seeded state: health and fatigue only (the threat's whole state).
+  REQUIRE(ok(session.seedState(1, AgentStateSeed{0, 90, 0})));
+
+  // The noPlan refusal: the export mirrors the loader's refusal of a
+  // noPlan expectation on a threat instance (the diagnostics are
+  // character-keyed until SIM-066 — the verdict could never be observed).
+  REQUIRE(session.addScenarioAssertion({"stalker-1", "move-east",
+                                        scenario::Outcome::kNoPlan}) ==
+          Status::kOk);
+  const ScenarioExportResult refused =
+      session.exportScenario("/tmp/never-written-threat.json",
+                             blueprintPath.string());
+  REQUIRE_FALSE(refused.ok());
+  bool sawNoPlanRefusal = false;
+  for (const std::string &error : refused.errors) {
+    sawNoPlanRefusal |= error.find(
+                            "noPlan expectations cannot be observed for "
+                            "threat instance") != std::string::npos;
+  }
+  REQUIRE(sawNoPlanRefusal);
+  REQUIRE(session.removeScenarioAssertion(0) == Status::kOk);
+
+  // The author's real expectation: the move completes.
+  REQUIRE(session.addScenarioAssertion({"stalker-1", "move-east",
+                                        scenario::Outcome::kCompleted}) ==
+          Status::kOk);
+
+  // Save Scenario.
+  const std::filesystem::path savePath =
+      scenarioTempPath("from-scratch-threat-scenario");
+  const ScenarioExportResult exported =
+      session.exportScenario(savePath.string(), blueprintPath.string());
+  REQUIRE(exported.ok());
+  REQUIRE(saveScenarioFile(savePath.string(), exported.document, message));
+
+  // The blueprint reference rides relative (the D6 inverse); normalize the
+  // authored document the same way so the comparison is on equal footing.
+  scenario::ScenarioDocument authored = exported.document;
+  authored.blueprintPath =
+      (std::filesystem::absolute(savePath).parent_path() /
+       authored.blueprintPath)
+          .lexically_normal()
+          .string();
+
+  const scenario::LoadResult reloaded =
+      scenario::loadScenarioFile(savePath.string());
+  REQUIRE(reloaded.ok());
+  requireSameScenarioDocument(authored, reloaded.document);
+
+  // The reloaded session reflects the same cast — both pools.
+  SimSession again;
+  REQUIRE(again.loadScenario(savePath.string()).ok());
+  requireSameSessionCast(session, again);
+
+  // The reloaded cast runs the same run: the threat reaches east and the
+  // authored objective completes (the verdict the author expected).
+  EditBuffer runBuffer;
+  REQUIRE(loadBlueprintFile(again.scenario()->blueprintPath, runBuffer).ok);
+  again.apply(runBuffer);
+  REQUIRE(again.runScenarioToLimit() == Status::kOk);
+  const std::vector<scenario::AssertionResult> verdicts =
+      again.evaluateScenario();
+  REQUIRE(verdicts.size() == 1);
+  REQUIRE(verdicts[0].instance == "stalker-1");
+  REQUIRE(verdicts[0].objective == "move-east");
+  REQUIRE(verdicts[0].expect == scenario::Outcome::kCompleted);
+  REQUIRE(verdicts[0].passed);
+
+  std::filesystem::remove(savePath);
+  std::filesystem::remove(blueprintPath);
 }

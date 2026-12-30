@@ -54,6 +54,42 @@ CharacterId liveCharacter(const std::vector<AgentPlacement> &placements,
   return character;
 }
 
+/// \brief The placement's live agent token, or the invalid token (SIM-106).
+///
+/// The kind-agnostic resolution every kind-agnostic seam shares: the
+/// placement's live character or threat token (the \c isThreat arm), both
+/// upcasting to \c AgentId — so the objectives manager, the candidate
+/// stores and the planner's context read both kinds through one token.
+/// Out-of-range, unspawned or token-less placements answer the invalid
+/// token, and the core APIs behind these surfaces answer it honestly (the
+/// placementCharacter contract, extended to the agent domain).
+AgentId placementAgent(const std::vector<AgentPlacement> &placements,
+                       std::size_t index) {
+  if (index >= placements.size()) {
+    return invalidId<AgentId>();
+  }
+  const AgentPlacement &placement = placements[index];
+  if (!placement.spawned) {
+    return invalidId<AgentId>();
+  }
+  if (placement.isThreat) {
+    return placement.threat; // ThreatId upcasts to AgentId.
+  }
+  return placement.character;
+}
+
+/// \brief The placement's agent when it is live in \c world, else the
+/// invalid token (SIM-106's read contract, the agent-domain mirror of \c
+/// liveCharacter).
+AgentId liveAgent(const std::vector<AgentPlacement> &placements,
+                  std::size_t index, const WorldState &world) {
+  const AgentId agent = placementAgent(placements, index);
+  if (!agent.valid() || !world.entities().valid(agent)) {
+    return invalidId<AgentId>();
+  }
+  return agent;
+}
+
 /// \brief The relationship toward a candidate's target (SIM-084's mirror).
 ///
 /// The chain tier's resolver (objective_selection.cpp) is \c .cpp-local, so
@@ -64,8 +100,13 @@ CharacterId liveCharacter(const std::vector<AgentPlacement> &placements,
 /// invariant being mirrored — "absence *is* neutral" (the lazy-entry rule) —
 /// is documented core contract (\c EvaluationContext::towardTarget), not an
 /// implementation detail, so the mirror is honest by construction.
+///
+/// The holder parameter is agent-domain (SIM-106): a character holder
+/// converts implicitly, and a threat holder answers the neutral fill — the
+/// holder's kind guard in \c findRelationship fails it to null honestly
+/// (threats own no \c RelationshipMap).
 Relationship relationshipTowardTarget(const WorldState &world,
-                                      CharacterId agent,
+                                      AgentId agent,
                                       const ObjectiveTarget &target) {
   if (const EntityTarget *entity = std::get_if<EntityTarget>(&target)) {
     if (const Relationship *rel =
@@ -95,10 +136,76 @@ ObjectiveType scenarioEngineType(scenario::ObjectiveKind kind) {
     return ObjectiveType::kStay;
   case scenario::ObjectiveKind::kInvestigate:
     return ObjectiveType::kInvestigate;
+  case scenario::ObjectiveKind::kHide:
+    return ObjectiveType::kHide;
   }
   // The loader never emits one (the closed D2 vocabulary); the belt-and-
   // braces answer mirrors the runner's helper.
   return ObjectiveType::kMoveToLocation;
+}
+
+/// \brief Map a priority-scale name onto the engine's objective type
+/// (SIM-105/106): the executable vocabulary's eight names (the loader's
+/// priority-scale keys, mirrored — \c avoidArea is refused by the loader,
+/// so it never arrives here); the sentinel answers anything else. The
+/// runner keeps its own copy (objectiveTypeByName) — the per-consumer
+/// recipe posture, the same as scenarioEngineType's.
+ObjectiveType scenarioPriorityScaleType(const std::string &name) {
+  if (name == "moveToLocation") {
+    return ObjectiveType::kMoveToLocation;
+  }
+  if (name == "follow") {
+    return ObjectiveType::kFollow;
+  }
+  if (name == "stay") {
+    return ObjectiveType::kStay;
+  }
+  if (name == "investigate") {
+    return ObjectiveType::kInvestigate;
+  }
+  if (name == "attack") {
+    return ObjectiveType::kAttack;
+  }
+  if (name == "retreat") {
+    return ObjectiveType::kRetreat;
+  }
+  if (name == "hide") {
+    return ObjectiveType::kHide;
+  }
+  if (name == "searchArea") {
+    return ObjectiveType::kSearchArea;
+  }
+  return ObjectiveType::kCount;
+}
+
+/// \brief The inverse of \c scenarioPriorityScaleType: the executable
+/// vocabulary's name for a type, or the empty string for the non-executable
+/// ones (\c kAvoidArea — the deferred type — and the sentinel). The export
+/// emits the eight names and skips the empty answers (the format refuses
+/// the \c avoidArea scale by name).
+const char *scenarioPriorityScaleName(ObjectiveType type) {
+  switch (type) {
+  case ObjectiveType::kMoveToLocation:
+    return "moveToLocation";
+  case ObjectiveType::kFollow:
+    return "follow";
+  case ObjectiveType::kStay:
+    return "stay";
+  case ObjectiveType::kInvestigate:
+    return "investigate";
+  case ObjectiveType::kAttack:
+    return "attack";
+  case ObjectiveType::kRetreat:
+    return "retreat";
+  case ObjectiveType::kHide:
+    return "hide";
+  case ObjectiveType::kSearchArea:
+    return "searchArea";
+  case ObjectiveType::kAvoidArea:
+  case ObjectiveType::kCount:
+    return "";
+  }
+  return ""; // Unreachable (the switch is total); belt-and-braces.
 }
 
 /// \brief Pack a scenario attribute set into the engine's complete-array
@@ -266,6 +373,16 @@ void TurnEventCollector::subscribe(EventBus &bus) {
   subscribeTo<PsychologyChanged>(bus);
   subscribeTo<PhysicalConditionChanged>(bus);
   subscribeTo<RelationshipChanged>(bus);
+  // The M4 outcome family (SIM-106): the threats' own channels — a threat
+  // detecting a character (the recognition channel, SIM-040 D8), an attack
+  // resolving hit-or-miss (SIM-044) and a search resolving
+  // found/missed/no-concealed (SIM-045). These events ran in the simulation
+  // but were invisible to the editor until now: the play window's action log
+  // and the Turn panel read them like the rest of the catalogue (the shell
+  // formats the payloads with its name tables).
+  subscribeTo<ThreatDetected>(bus);
+  subscribeTo<AttackResolved>(bus);
+  subscribeTo<SearchResolved>(bus);
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +459,33 @@ void SimSession::apply(const EditBuffer &buffer) {
                                     definitions_[i].personality}},
             authoredId))) {
       definitionIds_[i] = authoredId;
+    }
+  }
+
+  // Authored threat definitions (SIM-106): the threat analogue of the block
+  // above — registered as the catalog's ThreatDefinition variant (the one
+  // spawnThreat validates against), in session order, deterministic ids.
+  // The ThreatDefinition's properties mirror the runner's registration: the
+  // validated attribute set, the capability flags, the senses, the priority
+  // scales (the spec's per-type array rides as-is — the kAvoidArea slot
+  // stays neutral, the format never authors it) and the attack pair.
+  threatDefinitionIds_.assign(threatDefinitions_.size(),
+                              invalidId<AgentDefinitionId>());
+  for (std::size_t i = 0; i < threatDefinitions_.size(); ++i) {
+    if (threatDefinitions_[i].deleted) {
+      continue;
+    }
+    const ThreatDefinitionSpec &spec = threatDefinitions_[i];
+    ThreatProperties properties;
+    properties.attributes = spec.attributes;
+    properties.capabilities = spec.capabilities;
+    properties.senses = spec.senses;
+    properties.objectives.priorityScale = spec.priorityScale;
+    properties.attack = spec.attack;
+    AgentDefinitionId authoredId;
+    if (ok(world_->catalog().add<ThreatDefinition>(
+            ThreatDefinition{spec.name, properties}, authoredId))) {
+      threatDefinitionIds_[i] = authoredId;
     }
   }
 
@@ -432,9 +576,12 @@ void SimSession::reset() noexcept {
   // them — pairs only exist between placements, and the placements are gone.
   relationships_.clear();
   // Authored definitions are session state too (SIM-074): New / Load drops
-  // them — a new session starts from the shared Observer alone.
+  // them — a new session starts from the shared Observer alone. Threat
+  // definitions drop with them (SIM-106) — threats have no shared fallback.
   definitions_.clear();
   definitionIds_.clear();
+  threatDefinitions_.clear();
+  threatDefinitionIds_.clear();
   // The loaded scenario and its seed drop too (SIM-089): New / Load starts
   // from the default seed — the scenario is session state, not a document.
   // So does its run evidence (SIM-090): the accumulators and the tracker
@@ -497,13 +644,76 @@ scenario::LoadResult SimSession::loadScenario(const std::string &path) {
     // wins (the house resolution rule).
     definitionIndexByName.emplace(character.name, i);
   }
+  // The threat types (SIM-105/106) validate the same way: the loader's
+  // checks make the rejections unreachable in practice — the check is made
+  // explicit anyway (the character block's posture). The priority scales
+  // convert from the document's map form onto the engine's per-type array:
+  // the neutral factory first, the authored entries overwriting their
+  // slots (the runner's registration pattern, mirrored).
+  std::vector<ThreatDefinitionSpec> threatSpecs;
+  threatSpecs.reserve(document.threats.size());
+  std::map<std::string, std::size_t> threatIndexByName;
+  for (std::size_t i = 0; i < document.threats.size(); ++i) {
+    const scenario::ThreatType &threat = document.threats[i];
+    if (threat.name.empty()) {
+      result.errors.push_back("threats[" + std::to_string(i) +
+                              "]: empty threat name");
+      continue;
+    }
+    const std::optional<AttributeSet> attributeSet =
+        AttributeSet::tryCreate(scenarioAttributeArray(threat.attributes));
+    if (!attributeSet.has_value()) {
+      result.errors.push_back("threat \"" + threat.name +
+                              "\": invalid attribute set");
+      continue;
+    }
+    ThreatDefinitionSpec spec;
+    spec.name = threat.name;
+    spec.attributes = *attributeSet;
+    // The engine's type-pool structs (the editor namespace resolves the
+    // unqualified names to barricade::'s — the scenario document's
+    // same-named structs live behind scenario::).
+    spec.capabilities = ThreatCapabilities{
+        threat.capabilities.canAttack, threat.capabilities.canHide,
+        threat.capabilities.canRetreat, threat.capabilities.canSearch,
+        threat.capabilities.canGuard};
+    spec.senses = ThreatSenses{
+        threat.senses.vision, static_cast<float>(threat.senses.visionRange),
+        threat.senses.hearing,
+        static_cast<float>(threat.senses.hearingRange)};
+    spec.priorityScale = makeNeutralPriorityScale();
+    for (const auto &entry : threat.priorityScales) {
+      const ObjectiveType type = scenarioPriorityScaleType(entry.first);
+      if (type != ObjectiveType::kCount) {
+        spec.priorityScale[static_cast<std::size_t>(type)] =
+            static_cast<float>(entry.second);
+      }
+    }
+    spec.attack = ThreatAttackProperties{
+        static_cast<ConditionValue>(threat.attack.damage),
+        static_cast<float>(threat.attack.accuracy)};
+    threatSpecs.push_back(std::move(spec));
+    // The loader refuses duplicate threat names, so the first insert wins.
+    threatIndexByName.emplace(threat.name, i);
+  }
   // An instance must reference a character type of the same document. The
   // loader validates this already (validateReferences) — the guard is
   // defense-in-depth, the session's belt-and-braces posture, and it mirrors
   // the runner's check (which records the same class of error and drops the
   // instance; the editor would refuse the load — a dangling cast reference
   // is not a world-mapping mismatch; those keep-and-flag at apply time).
+  // Since SIM-105 an instance is a threat as much as a character: the kind
+  // branch reads the type-pool key the instance names (the loader enforces
+  // exactly one), and each pool validates against its own definitions.
   for (const scenario::Instance &instance : document.instances) {
+    if (!instance.threat.empty()) {
+      if (threatIndexByName.count(instance.threat) == 0) {
+        result.errors.push_back("instance \"" + instance.name +
+                                "\": unknown threat \"" + instance.threat +
+                                "\"");
+      }
+      continue;
+    }
     if (definitionIndexByName.count(instance.character) == 0) {
       result.errors.push_back("instance \"" + instance.name +
                               "\": unknown character \"" +
@@ -519,6 +729,7 @@ scenario::LoadResult SimSession::loadScenario(const std::string &path) {
   // reflection cannot fail past this point: the checks above are total.
   reset();
   definitions_ = std::move(definitions);
+  threatDefinitions_ = std::move(threatSpecs);
   scenario_ = document;
   worldSeed_ = document.seed;
   // The run evidence starts here (SIM-090): the shared tracker sizes to
@@ -533,11 +744,25 @@ scenario::LoadResult SimSession::loadScenario(const std::string &path) {
     placement.roomName = instance.room;
     placement.position =
         Vec2(static_cast<float>(instance.x), static_cast<float>(instance.y));
-    placement.definition = definitionIndexByName.at(instance.character);
-    placement.seed = AgentStateSeed{
-        static_cast<PsychologyValue>(instance.state.fear),
-        static_cast<ConditionValue>(instance.state.health),
-        static_cast<ConditionValue>(instance.state.fatigue)};
+    if (!instance.threat.empty()) {
+      // The threat placement (SIM-105/106): the kind flag picks the
+      // definition pool and the spawn arm; the seed carries health and
+      // fatigue only (the format's threat state — fear is not applicable,
+      // and the loader refuses the key, so the field is zero by contract;
+      // the assignment says so explicitly).
+      placement.isThreat = true;
+      placement.definition = threatIndexByName.at(instance.threat);
+      placement.seed = AgentStateSeed{
+          /*fear=*/0,
+          static_cast<ConditionValue>(instance.state.health),
+          static_cast<ConditionValue>(instance.state.fatigue)};
+    } else {
+      placement.definition = definitionIndexByName.at(instance.character);
+      placement.seed = AgentStateSeed{
+          static_cast<PsychologyValue>(instance.state.fear),
+          static_cast<ConditionValue>(instance.state.health),
+          static_cast<ConditionValue>(instance.state.fatigue)};
+    }
     placement.objectives = instance.objectives;
     placement.fromScenario = true;
     placements_.push_back(std::move(placement));
@@ -584,6 +809,7 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
   // Pass 1 — spawn and seed every spec.
   for (AgentPlacement &placement : placements_) {
     placement.character = invalidId<CharacterId>();
+    placement.threat = invalidId<ThreatId>();
     placement.spawned = false;
     placement.error.clear();
     placement.objectiveError.clear();
@@ -620,14 +846,26 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
       placement.error = "room was skipped (invalid ring)";
       continue;
     }
-    // The definition the spec spawns from (SIM-074): the shared Observer by
-    // default, the authored definition by session index. A live placement
-    // never carries a deleted index (deletion refuses while in use), so
-    // the invalid-id branch is a belt-and-braces guard — a future API that
-    // dropped definitions without the guard would flag here, keep-and-flag
-    // like every other broken spec.
-    AgentDefinitionId spawnDef = observerDef_;
-    if (placement.definition == kNoCharacterDefinition) {
+    // The definition the spec spawns from (SIM-074/106): the kind picks
+    // the pool. A character placement reads definitionIds_ and falls back
+    // to the shared Observer; a threat placement reads
+    // threatDefinitionIds_ and has no fallback (threats have no shared
+    // definition — the sentinel is refused at placement, and a spec that
+    // carries one flags here, keep-and-flag like every other broken spec).
+    // A live placement never carries a deleted index (deletion refuses
+    // while in use), so the invalid-id branch is a belt-and-braces guard —
+    // a future API that dropped definitions without the guard would flag
+    // here.
+    AgentDefinitionId spawnDef;
+    if (placement.isThreat) {
+      if (placement.definition >= threatDefinitionIds_.size() ||
+          !threatDefinitionIds_[placement.definition].valid()) {
+        placement.error = "threat definition no longer exists";
+        continue;
+      }
+      spawnDef = threatDefinitionIds_[placement.definition];
+    } else if (placement.definition == kNoCharacterDefinition) {
+      spawnDef = observerDef_;
       if (!spawnDef.valid()) {
         placement.error = "no observer definition";
         continue;
@@ -641,20 +879,39 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
       spawnDef = definitionIds_[placement.definition];
     }
 
-    CharacterId character;
-    const Status s = spawnCharacter(*world_, spawnDef, roomId,
-                                    placement.position, character);
-    if (ok(s)) {
-      placement.character = character;
-      placement.spawned = true;
-      // Re-seed (SIM-075): the spec's seed is part of the fresh-run model —
-      // agents return to their seed values like they return to their spec
-      // positions. Controlled write paths only (the runner's pattern).
-      applySeed(*world_, character, placement.seed);
+    if (placement.isThreat) {
+      ThreatId threat;
+      const Status s = spawnThreat(*world_, spawnDef, roomId,
+                                   placement.position, threat);
+      if (ok(s)) {
+        placement.threat = threat;
+        placement.spawned = true;
+        // Re-seed (SIM-075/106): the spec's seed is part of the fresh-run
+        // model. Kind-agnostic — applySeed's psychology path is
+        // character-domain and skips a threat placement; the condition
+        // path lands health and fatigue (the threat's whole state).
+        applySeed(*world_, placement);
+      } else {
+        // spawnThreat's only runtime failure here is validation: the
+        // position is no longer strictly inside the (possibly edited) room.
+        placement.error = "position is not strictly inside the room";
+      }
     } else {
-      // spawnCharacter's only runtime failure here is validation: the
-      // position is no longer strictly inside the (possibly edited) room.
-      placement.error = "position is not strictly inside the room";
+      CharacterId character;
+      const Status s = spawnCharacter(*world_, spawnDef, roomId,
+                                      placement.position, character);
+      if (ok(s)) {
+        placement.character = character;
+        placement.spawned = true;
+        // Re-seed (SIM-075): the spec's seed is part of the fresh-run model —
+        // agents return to their seed values like they return to their spec
+        // positions. Controlled write paths only (the runner's pattern).
+        applySeed(*world_, placement);
+      } else {
+        // spawnCharacter's only runtime failure here is validation: the
+        // position is no longer strictly inside the (possibly edited) room.
+        placement.error = "position is not strictly inside the room";
+      }
     }
   }
 
@@ -664,17 +921,21 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
   // The first failure is flagged on the placement (objectiveError — first
   // wins) and the rest still attempt: a partial objective set is
   // inspectable, never dropped silently. Unspawned placements skip — their
-  // room/position flag already stands.
-  std::map<std::string, CharacterId> characterByLabel;
-  for (const AgentPlacement &placement : placements_) {
-    if (placement.spawned && placement.character.valid()) {
-      characterByLabel.emplace(placement.label, placement.character);
+  // room/position flag already stands. Since SIM-106 the label map carries
+  // the agent-domain token: a follow target resolves across kinds (a
+  // character may follow a threat and a threat a character — the
+  // agent-domain target pool).
+  std::map<std::string, AgentId> agentByLabel;
+  for (std::size_t p = 0; p < placements_.size(); ++p) {
+    const AgentId agent = placementAgent(placements_, p);
+    if (agent.valid()) {
+      agentByLabel.emplace(placements_[p].label, agent);
     }
   }
   for (std::size_t i = 0; i < placements_.size(); ++i) {
     AgentPlacement &placement = placements_[i];
     if (placement.objectives.empty() || !placement.spawned ||
-        !placement.character.valid() || world_ == nullptr) {
+        !placementAgent(placements_, i).valid() || world_ == nullptr) {
       continue;
     }
     for (std::size_t o = 0; o < placement.objectives.size(); ++o) {
@@ -705,8 +966,8 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
                  static_cast<float>(objective.target.y))};
         break;
       case scenario::TargetKind::kInstance: {
-        const auto targetIt = characterByLabel.find(objective.target.instance);
-        if (targetIt == characterByLabel.end()) {
+        const auto targetIt = agentByLabel.find(objective.target.instance);
+        if (targetIt == agentByLabel.end()) {
           flagObjectiveError(
               placement,
               "objective \"" + objective.label + "\": unknown follow target \"" +
@@ -717,7 +978,13 @@ void SimSession::reapplyPlacements(const EditBuffer &buffer) {
         break;
       }
       case scenario::TargetKind::kNone:
-        target = StayTarget{};
+        // stay and hide both author as "no target" (the format's kNone),
+        // but the engine keeps one payload type per objective type —
+        // the split rides the objective's own kind (SIM-108), exactly
+        // as the runner's insertion path does.
+        target = objective.type == scenario::ObjectiveKind::kHide
+                     ? ObjectiveTarget{HideTarget{}}
+                     : ObjectiveTarget{StayTarget{}};
         break;
       }
       ObjectiveDefinition definition;
@@ -761,11 +1028,19 @@ void SimSession::reapplyRelationships() {
     }
     const AgentPlacement &from = placements_[spec.fromPlacement];
     const AgentPlacement &to = placements_[spec.toPlacement];
+    // The holder is a character (only characters own a RelationshipMap —
+    // setRelationship refuses threat holders, so the guard simply skips
+    // anything anomalous); the target may be a character or a threat
+    // (SIM-106: SIM-103 widened the core's target guard to the agent
+    // domain). Each endpoint resolves to its kind's live token.
+    const EntityId toToken =
+        to.isThreat ? static_cast<EntityId>(to.threat)
+                    : static_cast<EntityId>(to.character);
     if (!from.spawned || !to.spawned || !from.character.valid() ||
-        !to.character.valid()) {
+        !toToken.valid()) {
       continue;
     }
-    applyRelationship(*world_, from.character, to.character, spec.dimension,
+    applyRelationship(*world_, from.character, toToken, spec.dimension,
                       spec.value);
   }
 }
@@ -794,6 +1069,18 @@ std::vector<scenario::InstanceBindings> SimSession::scenarioBindings() const {
         continue;
       }
       bindings[i].character = placementCharacter(placements_, p);
+      // SIM-106: the agent-domain token for the kind-agnostic surfaces (the
+      // committed-primary sampling). A threat placement binds its threat
+      // token (the character token stays invalid — the diagnostics-keyed
+      // noPlan scan skips it honestly, and the loader refuses noPlan on
+      // threat instances anyway); a character placement's agent is its
+      // character (the upcast). The kind branch is explicit because the
+      // two token types share no common type for a ternary to find.
+      if (placements_[p].isThreat) {
+        bindings[i].agent = placements_[p].threat; // ThreatId → AgentId.
+      } else {
+        bindings[i].agent = bindings[i].character;
+      }
       for (std::size_t o = 0;
            o < placements_[p].objectives.size() &&
            o < placements_[p].objectiveIds.size();
@@ -1032,6 +1319,48 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
                                 scenarioPersonalityOf(definition.personality)});
   }
 
+  // threats[] — every non-deleted threat definition, in session order
+  // (SIM-106): the threat analogue of the block above, and the same
+  // duplicate-name rule the loader enforces (the session allows duplicate
+  // definition names; the format refuses them). The priority scales read
+  // back out of the engine's per-type array by name — the eight executable
+  // slots; the kAvoidArea slot stays home (the format refuses that scale).
+  std::map<std::string, bool> threatNameSeen;
+  for (const ThreatDefinitionSpec &definition : threatDefinitions_) {
+    if (definition.deleted) {
+      continue;
+    }
+    if (!threatNameSeen.emplace(definition.name, true).second) {
+      result.errors.push_back("threats: duplicate threat name \"" +
+                              definition.name + "\"");
+      continue;
+    }
+    scenario::ThreatType threat;
+    threat.name = definition.name;
+    threat.attributes = scenarioAttributesOf(definition.attributes);
+    threat.capabilities.canAttack = definition.capabilities.canAttack;
+    threat.capabilities.canHide = definition.capabilities.canHide;
+    threat.capabilities.canRetreat = definition.capabilities.canRetreat;
+    threat.capabilities.canSearch = definition.capabilities.canSearch;
+    threat.capabilities.canGuard = definition.capabilities.canGuard;
+    threat.senses.vision = definition.senses.vision;
+    threat.senses.visionRange =
+        static_cast<double>(definition.senses.visionRange);
+    threat.senses.hearing = definition.senses.hearing;
+    threat.senses.hearingRange =
+        static_cast<double>(definition.senses.hearingRange);
+    for (std::size_t type = 0; type < kObjectiveTypeCount; ++type) {
+      const char *name =
+          scenarioPriorityScaleName(static_cast<ObjectiveType>(type));
+      if (name[0] != '\0') {
+        threat.priorityScales[name] = definition.priorityScale[type];
+      }
+    }
+    threat.attack.damage = definition.attack.damage;
+    threat.attack.accuracy = static_cast<double>(definition.attack.accuracy);
+    result.document.threats.push_back(std::move(threat));
+  }
+
   // instances[] — the placements, in placement order, in the format's
   // authored form (room names, positions, seeded state, objectives).
   std::map<std::string, bool> instanceNameSeen;
@@ -1052,30 +1381,66 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
       result.errors.push_back(where +
                               ": no room name (the format requires one)");
     }
-    if (placement.objectives.empty()) {
-      // Belt-and-braces (house convention): the loader refuses an instance
-      // that holds no objective ("must hold at least one objective").
-      // placeAgent seeds a default "stay", so a hand-placed agent always
-      // holds at least one, and a scenario placement always carries the
-      // document's — the guard fires only if every objective is removed.
-      // The exported-file-always-loads guarantee should rest on this
-      // guard, not on another check happening to catch it.
+    if (!placement.isThreat && placement.objectives.empty()) {
+      // Belt-and-braces (house convention): the loader refuses a character
+      // instance that holds no objective ("must hold at least one
+      // objective"). placeAgent seeds a default "stay", so a hand-placed
+      // agent always holds at least one, and a scenario placement always
+      // carries the document's — the guard fires only if every objective is
+      // removed. The exported-file-always-loads guarantee should rest on
+      // this guard, not on another check happening to catch it. Threat
+      // instances are exempt (SIM-105/106): the format carries their
+      // objectives as optional — threats also self-generate.
       result.errors.push_back(
           where + ": no objectives (the format requires at least one)");
     }
     instance.room = placement.roomName;
     instance.x = static_cast<double>(placement.position.x);
     instance.y = static_cast<double>(placement.position.y);
-    instance.state = scenario::State{
-        static_cast<int>(placement.seed.fear),
-        static_cast<int>(placement.seed.health),
-        static_cast<int>(placement.seed.fatigue)};
+    // The export always writes a state (full explicitness, D8): the
+    // session's seed is always present, so every instance carries one —
+    // hasState records that for the document's own readers.
+    instance.hasState = true;
+    if (placement.isThreat) {
+      // A threat's state carries health and fatigue only (SIM-105/106):
+      // threats have no fear, and the writer omits the key for threat
+      // instances (the loader refuses it there).
+      instance.state = scenario::State{
+          /*fear=*/0,
+          static_cast<int>(placement.seed.health),
+          static_cast<int>(placement.seed.fatigue)};
+    } else {
+      instance.state = scenario::State{
+          static_cast<int>(placement.seed.fear),
+          static_cast<int>(placement.seed.health),
+          static_cast<int>(placement.seed.fatigue)};
+    }
 
-    // The character reference: the authored definition's name (the format's
-    // D7 split — the placement names the type it spawns from). An Observer
-    // placement (no authored definition) cannot fill it: the format has no
-    // fallback character, and the writer never invents one.
-    if (placement.definition == kNoCharacterDefinition) {
+    // The type reference: the authored definition's name (the format's
+    // D7 split — the placement names the type it spawns from), kind-branched
+    // (SIM-106). An Observer placement (no authored definition) cannot fill
+    // a character instance: the format has no fallback character, and the
+    // writer never invents one. A threat placement names its threat
+    // definition the same way — and threats have no fallback at all (the
+    // sentinel is refused at placement, so the no-definition branch below
+    // is belt-and-braces for a threat placement too).
+    if (placement.isThreat) {
+      if (placement.definition == kNoCharacterDefinition) {
+        result.errors.push_back(
+            where +
+            ": no authored definition (the format requires every threat "
+            "instance a threat type)");
+      } else if (placement.definition >= threatDefinitions_.size() ||
+                 threatDefinitions_[placement.definition].deleted) {
+        // Belt-and-braces: deletion refuses while in use, so a live
+        // placement never carries a dead index — the flag is the honest
+        // answer if a future API ever broke that.
+        result.errors.push_back(where +
+                                ": threat definition no longer exists");
+      } else {
+        instance.threat = threatDefinitions_[placement.definition].name;
+      }
+    } else if (placement.definition == kNoCharacterDefinition) {
       result.errors.push_back(
           where +
           ": no authored definition (the format requires every instance a "
@@ -1118,7 +1483,9 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
           (objective.type == scenario::ObjectiveKind::kStay &&
            objective.target.kind == scenario::TargetKind::kNone) ||
           (objective.type == scenario::ObjectiveKind::kInvestigate &&
-           objective.target.kind == scenario::TargetKind::kPoint);
+           objective.target.kind == scenario::TargetKind::kPoint) ||
+          (objective.type == scenario::ObjectiveKind::kHide &&
+           objective.target.kind == scenario::TargetKind::kNone);
       if (!paired) {
         result.errors.push_back(where + ": objective \"" + objective.label +
                                 "\": target does not pair with type");
@@ -1181,6 +1548,18 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
                               "\" matches no placement");
       continue;
     }
+    // The loader's noPlan-on-threat refusal, mirrored (SIM-106): the
+    // verdict is observable through the decision diagnostics, and the
+    // diagnostics store is character-keyed until SIM-066 — the writer never
+    // emits a file the fail-closed loader would refuse.
+    if (assertion.expect == scenario::Outcome::kNoPlan && placement->isThreat) {
+      result.errors.push_back(
+          where + ": noPlan expectations cannot be observed for threat "
+                  "instance \"" + assertion.instance +
+                  "\" — the decision diagnostics are character-keyed until "
+                  "SIM-066");
+      continue;
+    }
     bool labelFound = false;
     for (const scenario::Objective &objective : placement->objectives) {
       if (objective.label == assertion.objective) {
@@ -1241,35 +1620,63 @@ ScenarioExportResult SimSession::exportScenario(const std::string &savePath,
 }
 
 Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
-                              std::string label, std::size_t definition) {
+                              std::string label, std::size_t definition,
+                              bool asThreat) {
   if (world_ == nullptr) {
     return Status::kFailure;
   }
   if (bufferRoom >= report_.roomIds.size() ||
-      !report_.roomIds[bufferRoom].valid() || !observerDef_.valid()) {
+      !report_.roomIds[bufferRoom].valid()) {
     return Status::kFailure;
+  }
+  // The definition guard, kind-branched (SIM-106): a character placement
+  // accepts the sentinel (the shared Observer — whose validity it needs)
+  // or an existing, live character-definition index; a threat placement
+  // must name a threat definition (threats have no shared fallback — the
+  // sentinel is refused there) and the Observer is irrelevant to it.
+  if (asThreat) {
+    if (definition == kNoCharacterDefinition ||
+        definition >= threatDefinitions_.size() ||
+        threatDefinitions_[definition].deleted) {
+      return Status::kFailure;
+    }
+  } else {
+    if (!observerDef_.valid()) {
+      return Status::kFailure;
+    }
+    if (definition != kNoCharacterDefinition &&
+        (definition >= definitions_.size() ||
+         definitions_[definition].deleted)) {
+      return Status::kFailure;
+    }
   }
   // The definition is session state: an authored index must exist and not
   // be tombstoned. (Deletion refuses while in use, so a *live* placement
   // never carries a deleted index — this guards the placement call itself.
   // A definition added since the last apply is not in the current world
-  // yet either: definitionIds_ predates it, so the lookup answers invalid
-  // and spawnCharacter rejects it, honestly — Apply & compile first.)
-  if (definition != kNoCharacterDefinition &&
-      (definition >= definitions_.size() ||
-       definitions_[definition].deleted)) {
-    return Status::kFailure;
+  // yet either: the id list predates it, so the lookup answers invalid and
+  // the spawn rejects it, honestly — Apply & compile first.)
+  AgentDefinitionId spawnDef;
+  if (asThreat) {
+    spawnDef = definition < threatDefinitionIds_.size()
+                   ? threatDefinitionIds_[definition]
+                   : invalidId<AgentDefinitionId>();
+  } else {
+    spawnDef = definition == kNoCharacterDefinition
+                   ? observerDef_
+                   : (definition < definitionIds_.size()
+                          ? definitionIds_[definition]
+                          : invalidId<AgentDefinitionId>());
   }
-  const AgentDefinitionId spawnDef =
-      definition == kNoCharacterDefinition
-          ? observerDef_
-          : (definition < definitionIds_.size()
-                 ? definitionIds_[definition]
-                 : invalidId<AgentDefinitionId>());
   CharacterId character;
-  const Status s = spawnCharacter(*world_, spawnDef,
-                                  report_.roomIds[bufferRoom], position,
-                                  character);
+  ThreatId threat;
+  const Status s = asThreat
+                       ? spawnThreat(*world_, spawnDef,
+                                     report_.roomIds[bufferRoom], position,
+                                     threat)
+                       : spawnCharacter(*world_, spawnDef,
+                                        report_.roomIds[bufferRoom], position,
+                                        character);
   if (!ok(s)) {
     return s; // Validation failure: nothing appended.
   }
@@ -1280,15 +1687,17 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
   // otherwise a from-scratch scenario could never export. Objectives are
   // not loaded from a document here (scenario loading fills those,
   // SIM-089); the placement instead starts with a default "stay"
-  // objective, so a hand-placed agent is never objective-less.
+  // objective, so a hand-placed agent is never objective-less (both kinds —
+  // a hand-placed threat holds the idle objective like any other agent;
+  // its self-generated wants join at the next generation run).
   const RoomDefinition *roomDef =
       report_.blueprint.room(report_.roomIds[bufferRoom]);
   placements_.push_back(AgentPlacement{
       std::move(label), bufferRoom,
       roomDef != nullptr ? roomDef->name() : std::string(), position,
       definition, AgentStateSeed{}, std::vector<scenario::Objective>{},
-      std::vector<ObjectiveId>{}, character, true, std::string(),
-      std::string(), false});
+      std::vector<ObjectiveId>{}, character, asThreat, threat, true,
+      std::string(), std::string(), false});
   // The default idle objective: a hand-placed agent starts holding a
   // "stay" objective, so it is never objective-less — the scenario
   // format's ≥1-objective rule, honored at the authoring layer. It joins
@@ -1299,15 +1708,17 @@ Status SimSession::placeAgent(std::size_t bufferRoom, const Vec2 &position,
       /*label=*/"stay", /*type=*/scenario::ObjectiveKind::kStay,
       /*target=*/scenario::Target{}});
   placements_.back().objectiveIds.push_back(invalidId<ObjectiveId>());
-  // Apply the seed at initial spawn too (SIM-075): a no-op today — the
+  // Apply the seed at initial spawn too (SIM-075/106): a no-op today — the
   // default seed equals the fresh-spawn component values (calm/healthy),
   // so every delta is zero and nothing publishes — but it keeps the
   // invariant unconditional: after placeAgent returns, the live state
   // matches the spec's seed, exactly as reapplyPlacements guarantees after
   // every recompile. If the seed defaults ever diverge from
   // PsychologyState::calm()/PhysicalCondition::healthy(), this is what
-  // keeps spec and live honest without a recompile.
-  applySeed(*world_, character, placements_.back().seed);
+  // keeps spec and live honest without a recompile. The placement carries
+  // the kind (SIM-106): a threat's seed is health and fatigue only — the
+  // psychology path is character-domain and skips it.
+  applySeed(*world_, placements_.back());
   return Status::kOk;
 }
 
@@ -1329,16 +1740,25 @@ Status SimSession::setPlacementDefinition(std::size_t placementIndex,
   if (placementIndex >= placements_.size()) {
     return Status::kFailure;
   }
-  // The same guard placeAgent applies to its definition argument: an
-  // authored index must exist and not be tombstoned; kNoCharacterDefinition
-  // (the shared Observer) is always allowed.
-  if (definition != kNoCharacterDefinition &&
-      (definition >= definitions_.size() ||
-       definitions_[definition].deleted)) {
+  // The same guard placeAgent applies to its definition argument, and
+  // kind-branched like it (SIM-106): the index reads the placement's own
+  // kind's pool. kNoCharacterDefinition (the shared Observer) is a
+  // character-placement answer only — a threat placement must name a
+  // threat definition (threats have no shared fallback).
+  const AgentPlacement &placement = placements_[placementIndex];
+  if (placement.isThreat) {
+    if (definition == kNoCharacterDefinition ||
+        definition >= threatDefinitions_.size() ||
+        threatDefinitions_[definition].deleted) {
+      return Status::kFailure;
+    }
+  } else if (definition != kNoCharacterDefinition &&
+             (definition >= definitions_.size() ||
+              definitions_[definition].deleted)) {
     return Status::kFailure;
   }
-  // Pure spec edit: the live character keeps its spawn-time definition
-  // until the next apply re-spawns from the new one (the compile-bound
+  // Pure spec edit: the live agent keeps its spawn-time definition until
+  // the next apply re-spawns from the new one (the compile-bound
   // discipline — the catalog is immutable per world). The use-count that
   // guards definition deletion counts specs, so it follows automatically.
   placements_[placementIndex].definition = definition;
@@ -1351,7 +1771,7 @@ Status SimSession::seedState(std::size_t placementIndex,
     return Status::kFailure;
   }
   const AgentPlacement &placement = placements_[placementIndex];
-  // The seed applies to a live character: an unspawned placement (a broken
+  // The seed applies to a live agent: an unspawned placement (a broken
   // room or position — kept and flagged) refuses without world contact,
   // spec untouched (the fail-safe convention: rejection leaves the
   // instance exactly as it was). Fix the room, recompile, then seed.
@@ -1359,9 +1779,13 @@ Status SimSession::seedState(std::size_t placementIndex,
   // external destroy (the session's own removal path drops the spec in the
   // same call) can leave a spawned flag with a dead entity, and the write
   // paths reject dead entities — refusing here keeps "stored and applied"
-  // from ever becoming "stored, apply silently failed".
-  if (!placement.spawned || !placement.character.valid() ||
-      world_ == nullptr || !world_->entities().valid(placement.character)) {
+  // from ever becoming "stored, apply silently failed". Kind-branched
+  // (SIM-106): each kind's own live token.
+  const EntityId liveToken =
+      placement.isThreat ? static_cast<EntityId>(placement.threat)
+                         : static_cast<EntityId>(placement.character);
+  if (!placement.spawned || !liveToken.valid() || world_ == nullptr ||
+      !world_->entities().valid(liveToken)) {
     return Status::kFailure;
   }
   // Validate-once, the definition-side posture: one out-of-range value
@@ -1371,8 +1795,16 @@ Status SimSession::seedState(std::size_t placementIndex,
       seed.fatigue < kMinConditionValue || seed.fatigue > kMaxConditionValue) {
     return Status::kFailure;
   }
+  // Per-kind (SIM-106): a threat placement carries health and fatigue only
+  // — threats have no PsychologyState, so a non-zero fear would apply to a
+  // component that does not exist. The honest answer is the rejection (the
+  // fail-safe convention: nothing stored, nothing changed); the authoring
+  // surface presents threats the health/fatigue pair alone.
+  if (placements_[placementIndex].isThreat && seed.fear != 0) {
+    return Status::kFailure;
+  }
   placements_[placementIndex].seed = seed;
-  applySeed(*world_, placement.character, seed);
+  applySeed(*world_, placements_[placementIndex]);
   return Status::kOk;
 }
 
@@ -1386,7 +1818,7 @@ Status SimSession::addPlacementObjective(const EditBuffer &buffer,
 
   // Validation mirrors the loader (SIM-093's contract): the label
   // non-empty and unique within the instance, the type from the closed
-  // four-kind vocabulary (the enum's declared range — a cast garbage
+  // five-kind vocabulary (the enum's declared range — a cast garbage
   // value cannot ride), and the target paired with the type exactly
   // (targetPairsWithType — the engine's ObjectiveTargetOf table). The
   // UI cannot emit a mismatch; the check is defence in depth, and a
@@ -1400,7 +1832,7 @@ Status SimSession::addPlacementObjective(const EditBuffer &buffer,
     }
   }
   if (objective.type < scenario::ObjectiveKind::kMoveToLocation ||
-      objective.type > scenario::ObjectiveKind::kInvestigate) {
+      objective.type > scenario::ObjectiveKind::kHide) {
     return Status::kFailure;
   }
   const bool paired =
@@ -1411,7 +1843,9 @@ Status SimSession::addPlacementObjective(const EditBuffer &buffer,
       (objective.type == scenario::ObjectiveKind::kStay &&
        objective.target.kind == scenario::TargetKind::kNone) ||
       (objective.type == scenario::ObjectiveKind::kInvestigate &&
-       objective.target.kind == scenario::TargetKind::kPoint);
+       objective.target.kind == scenario::TargetKind::kPoint) ||
+      (objective.type == scenario::ObjectiveKind::kHide &&
+       objective.target.kind == scenario::TargetKind::kNone);
   if (!paired) {
     return Status::kFailure;
   }
@@ -1435,15 +1869,18 @@ Status SimSession::addPlacementObjective(const EditBuffer &buffer,
 
     // The room-name map and the label map, built exactly as pass 2
     // builds them (first wins; the house resolution rule — the buffer
-    // permits duplicate names, the editor resolves the first).
+    // permits duplicate names, the editor resolves the first). The label
+    // map carries the agent-domain token (SIM-106): follow targets resolve
+    // across kinds.
     std::map<std::string, std::size_t> roomIndexByName;
     for (std::size_t i = 0; i < buffer.rooms().size(); ++i) {
       roomIndexByName.emplace(buffer.rooms()[i].name, i);
     }
-    std::map<std::string, CharacterId> characterByLabel;
-    for (const AgentPlacement &other : placements_) {
-      if (other.spawned && other.character.valid()) {
-        characterByLabel.emplace(other.label, other.character);
+    std::map<std::string, AgentId> agentByLabel;
+    for (std::size_t p = 0; p < placements_.size(); ++p) {
+      const AgentId agent = placementAgent(placements_, p);
+      if (agent.valid()) {
+        agentByLabel.emplace(placements_[p].label, agent);
       }
     }
 
@@ -1475,8 +1912,8 @@ Status SimSession::addPlacementObjective(const EditBuffer &buffer,
                static_cast<float>(authored.target.y))};
       break;
     case scenario::TargetKind::kInstance: {
-      const auto targetIt = characterByLabel.find(authored.target.instance);
-      if (targetIt == characterByLabel.end()) {
+      const auto targetIt = agentByLabel.find(authored.target.instance);
+      if (targetIt == agentByLabel.end()) {
         flagObjectiveError(
             placement,
             "objective \"" + authored.label + "\": unknown follow target \"" +
@@ -1488,7 +1925,13 @@ Status SimSession::addPlacementObjective(const EditBuffer &buffer,
       break;
     }
     case scenario::TargetKind::kNone:
-      target = StayTarget{};
+      // stay and hide both author as "no target" (the format's kNone),
+      // but the engine keeps one payload type per objective type —
+      // the split rides the objective's own kind (SIM-108), exactly
+      // as the runner's and the live-issuance paths do.
+      target = authored.type == scenario::ObjectiveKind::kHide
+                   ? ObjectiveTarget{HideTarget{}}
+                   : ObjectiveTarget{StayTarget{}};
       break;
     }
 
@@ -1563,41 +2006,53 @@ Status SimSession::removePlacementObjective(std::size_t placementIndex,
   return Status::kOk;
 }
 
-void SimSession::applySeed(WorldState &world, CharacterId character,
-                           const AgentStateSeed &seed) {
+void SimSession::applySeed(WorldState &world, const AgentPlacement &placement) {
   // The scenario runner's seeding pattern (scenario_runner.cpp): (target −
   // current) deltas through the controlled write paths — clamped,
   // announced, never a direct component write. A zero delta writes nothing
   // (and publishes nothing): a seed equal to the live value is an honest
-  // no-op.
-  if (const PsychologyState *psychology =
-          findPsychologyState(world, character)) {
-    const PsychologyValue delta =
-        seed.fear - psychology->get(PsychologyDimension::kFear);
-    if (delta != 0) {
-      applyPsychologyDelta(world, character, PsychologyDimension::kFear,
-                           delta);
+  // no-op. The placement carries the kind (SIM-106) because the two write
+  // paths are domain-split at the core: applyConditionDelta is agent-domain
+  // (both kinds carry a PhysicalCondition — the threat's whole state),
+  // applyPsychologyDelta is character-domain (only characters own a
+  // PsychologyState; a threat placement's seed never carries fear — the
+  // loader refuses the key and seedState rejects a non-zero one).
+  if (!placement.isThreat) {
+    if (const PsychologyState *psychology =
+            findPsychologyState(world, placement.character)) {
+      const PsychologyValue delta =
+          placement.seed.fear - psychology->get(PsychologyDimension::kFear);
+      if (delta != 0) {
+        applyPsychologyDelta(world, placement.character,
+                             PsychologyDimension::kFear, delta);
+      }
     }
   }
+  // The condition owner is the agent domain (applyConditionDelta's
+  // signature; both kinds' tokens upcast to AgentId, and AgentId upcasts
+  // to EntityId for the query).
+  const AgentId conditionOwner = placement.isThreat
+                                     ? static_cast<AgentId>(placement.threat)
+                                     : static_cast<AgentId>(placement.character);
   if (const PhysicalCondition *condition =
-          findPhysicalCondition(world, character)) {
+          findPhysicalCondition(world, conditionOwner)) {
     const ConditionValue healthDelta =
-        seed.health - condition->get(PhysicalDimension::kHealth);
+        placement.seed.health - condition->get(PhysicalDimension::kHealth);
     const ConditionValue fatigueDelta =
-        seed.fatigue - condition->get(PhysicalDimension::kFatigue);
+        placement.seed.fatigue - condition->get(PhysicalDimension::kFatigue);
     if (healthDelta != 0) {
-      applyConditionDelta(world, character, PhysicalDimension::kHealth,
+      applyConditionDelta(world, conditionOwner, PhysicalDimension::kHealth,
                           healthDelta);
     }
     if (fatigueDelta != 0) {
-      applyConditionDelta(world, character, PhysicalDimension::kFatigue,
+      applyConditionDelta(world, conditionOwner, PhysicalDimension::kFatigue,
                           fatigueDelta);
     }
   }
 }
 
-void SimSession::applyRelationship(WorldState &world, CharacterId from,
-                                   CharacterId to,
+void SimSession::applyRelationship(WorldState &world, EntityId from,
+                                   EntityId to,
                                    RelationshipDimension dimension,
                                    RelationshipValue value) {
   // The module's single write path (relationship.hpp): (target − current)
@@ -1621,10 +2076,17 @@ Status SimSession::removeAgent(std::size_t placementIndex) {
     return Status::kFailure;
   }
   AgentPlacement &placement = placements_[placementIndex];
-  if (placement.spawned && world_ != nullptr && placement.character.valid()) {
-    // CharacterId upcasts to EntityId; destroy removes every component on the
-    // entity (including Senses) and fires EntityDestroyed.
-    world_->entities().destroy(placement.character);
+  if (placement.spawned && world_ != nullptr) {
+    // The kind's live token (SIM-106); both upcast to EntityId — destroy
+    // removes every component on the entity (including Senses) and fires
+    // EntityDestroyed.
+    if (placement.isThreat) {
+      if (placement.threat.valid()) {
+        world_->entities().destroy(placement.threat);
+      }
+    } else if (placement.character.valid()) {
+      world_->entities().destroy(placement.character);
+    }
   }
   placements_.erase(placements_.begin() +
                     static_cast<std::ptrdiff_t>(placementIndex));
@@ -1774,7 +2236,129 @@ std::size_t SimSession::characterDefinitionUseCount(
     std::size_t index) const noexcept {
   std::size_t count = 0;
   for (const AgentPlacement &placement : placements_) {
-    if (placement.definition == index) {
+    // The kind guard (SIM-106): a threat placement's index reads the
+    // threat pool, never this one (the pools are index-parallel but
+    // distinct — counting both would let a threat placement block a
+    // character definition's deletion).
+    if (!placement.isThreat && placement.definition == index) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// --- Authored threat definitions (SIM-106) ------------------------------------
+
+std::optional<std::size_t>
+SimSession::addThreatDefinition(
+    std::string name,
+    const std::array<AttributeValue, kAttributeCount> &attributes,
+    const ThreatCapabilities &capabilities, const ThreatSenses &senses,
+    const std::array<float, kObjectiveTypeCount> &priorityScale,
+    const ThreatAttackProperties &attack) {
+  if (name.empty()) {
+    return std::nullopt;
+  }
+  // Validate-once (the character trio's posture, extended to the threat's
+  // fields): one invalid value rejects the whole definition — never
+  // clamped, never half-stored. The attribute set through tryCreate
+  // (0..100); the sense ranges finite and non-negative (the loader's
+  // bounds — a threat that authors a negative range authors garbage); the
+  // priority scales finite (the kAvoidArea slot is checked like the rest —
+  // the authoring surface never edits it, and a hand-built spec keeping it
+  // non-finite would poison the generation priority); the attack damage
+  // inside the condition channel's bounds and the accuracy finite and
+  // non-negative (the format's reading of the pair).
+  const std::optional<AttributeSet> set = AttributeSet::tryCreate(attributes);
+  if (!set.has_value()) {
+    return std::nullopt;
+  }
+  if (!std::isfinite(senses.visionRange) || senses.visionRange < 0.0f ||
+      !std::isfinite(senses.hearingRange) || senses.hearingRange < 0.0f) {
+    return std::nullopt;
+  }
+  for (const float scale : priorityScale) {
+    if (!std::isfinite(scale)) {
+      return std::nullopt;
+    }
+  }
+  if (attack.damage < kMinConditionValue ||
+      attack.damage > kMaxConditionValue || !std::isfinite(attack.accuracy) ||
+      attack.accuracy < 0.0f) {
+    return std::nullopt;
+  }
+  ThreatDefinitionSpec spec;
+  spec.name = std::move(name);
+  spec.attributes = *set;
+  spec.capabilities = capabilities;
+  spec.senses = senses;
+  spec.priorityScale = priorityScale;
+  spec.attack = attack;
+  threatDefinitions_.push_back(std::move(spec));
+  return threatDefinitions_.size() - 1;
+}
+
+bool SimSession::updateThreatDefinition(
+    std::size_t index, std::string name,
+    const std::array<AttributeValue, kAttributeCount> &attributes,
+    const ThreatCapabilities &capabilities, const ThreatSenses &senses,
+    const std::array<float, kObjectiveTypeCount> &priorityScale,
+    const ThreatAttackProperties &attack) {
+  if (index >= threatDefinitions_.size() || threatDefinitions_[index].deleted ||
+      name.empty()) {
+    return false;
+  }
+  const std::optional<AttributeSet> set = AttributeSet::tryCreate(attributes);
+  if (!set.has_value()) {
+    return false;
+  }
+  if (!std::isfinite(senses.visionRange) || senses.visionRange < 0.0f ||
+      !std::isfinite(senses.hearingRange) || senses.hearingRange < 0.0f) {
+    return false; // Rejected: the old definition stays untouched.
+  }
+  for (const float scale : priorityScale) {
+    if (!std::isfinite(scale)) {
+      return false;
+    }
+  }
+  if (attack.damage < kMinConditionValue ||
+      attack.damage > kMaxConditionValue || !std::isfinite(attack.accuracy) ||
+      attack.accuracy < 0.0f) {
+    return false;
+  }
+  threatDefinitions_[index].name = std::move(name);
+  threatDefinitions_[index].attributes = *set;
+  threatDefinitions_[index].capabilities = capabilities;
+  threatDefinitions_[index].senses = senses;
+  threatDefinitions_[index].priorityScale = priorityScale;
+  threatDefinitions_[index].attack = attack;
+  return true;
+}
+
+Status SimSession::removeThreatDefinition(std::size_t index) {
+  if (index >= threatDefinitions_.size() || threatDefinitions_[index].deleted) {
+    return Status::kFailure;
+  }
+  if (threatDefinitionUseCount(index) != 0) {
+    // In use: remove or re-place its threats first (the character-side
+    // guard's threat analogue — refusing keeps the placement invariant
+    // clean: no spec ever references a deleted definition).
+    return Status::kFailure;
+  }
+  // Tombstone, not erasure: the slot stays (placements' indices never
+  // shift), no world definition is issued (apply skips it), and placeAgent
+  // rejects the index.
+  threatDefinitions_[index].deleted = true;
+  return Status::kOk;
+}
+
+std::size_t SimSession::threatDefinitionUseCount(std::size_t index)
+    const noexcept {
+  std::size_t count = 0;
+  for (const AgentPlacement &placement : placements_) {
+    // The kind guard: a character placement's index reads the character
+    // pool, never this one (the pools are index-parallel but distinct).
+    if (placement.isThreat && placement.definition == index) {
       ++count;
     }
   }
@@ -1805,9 +2389,18 @@ Status SimSession::setRelationship(std::size_t fromPlacement,
   // cannot fail: a live spawned character carries them all.
   const AgentPlacement &from = placements_[fromPlacement];
   const AgentPlacement &to = placements_[toPlacement];
+  // The holder must be a character (SIM-106: only characters own a
+  // RelationshipMap — the core's holder guard rejects a threat holder;
+  // refusing here keeps the spec list free of entries that could never
+  // apply). The target may be a character or a threat (SIM-103 widened
+  // the core's target guard to the agent domain). Each endpoint resolves
+  // to its kind's live token.
+  const EntityId toToken =
+      to.isThreat ? static_cast<EntityId>(to.threat)
+                  : static_cast<EntityId>(to.character);
   if (!from.spawned || !from.character.valid() || !to.spawned ||
-      !to.character.valid() || !world_->entities().valid(from.character) ||
-      !world_->entities().valid(to.character)) {
+      !toToken.valid() || !world_->entities().valid(from.character) ||
+      !world_->entities().valid(toToken)) {
     return Status::kFailure;
   }
   // A self-relationship is rejected here and by applyRelationshipDelta
@@ -1841,7 +2434,7 @@ Status SimSession::setRelationship(std::size_t fromPlacement,
     relationships_.push_back(
         RelationshipSpec{fromPlacement, toPlacement, dimension, value});
   }
-  applyRelationship(*world_, from.character, to.character, dimension, value);
+  applyRelationship(*world_, from.character, toToken, dimension, value);
   return Status::kOk;
 }
 
@@ -1860,8 +2453,12 @@ std::optional<RelationshipValue> SimSession::relationshipValue(
   }
   // The shared resolution: out-of-range or unspawned endpoints answer the
   // invalid token, and findRelationship answers it honestly (fail-safe).
+  // The holder is the character-domain answer (a threat placement holds
+  // nothing — invalid token, honest nullopt); the target is kind-aware
+  // (SIM-106: a threat target reads through the same query — SIM-103
+  // widened the core's target guard).
   const CharacterId from = placementCharacter(placements_, fromPlacement);
-  const CharacterId to = placementCharacter(placements_, toPlacement);
+  const AgentId to = placementAgent(placements_, toPlacement);
   if (!from.valid() || !to.valid()) {
     return std::nullopt;
   }
@@ -1880,7 +2477,13 @@ std::optional<RelationshipValue> SimSession::relationshipValue(
 
 std::optional<AgentPsychologyReadout> SimSession::agentPsychology(
     std::size_t placementIndex) const {
-  if (world_ == nullptr) {
+  if (world_ == nullptr || placementIndex >= placements_.size()) {
+    return std::nullopt;
+  }
+  // Threats (SIM-106): threats carry no PsychologyState — fear is not
+  // applicable to the kind, and the honest answer is nullopt, never a
+  // dressed-up zero.
+  if (placements_[placementIndex].isThreat) {
     return std::nullopt;
   }
   const CharacterId character =
@@ -1905,14 +2508,16 @@ std::optional<AgentConditionReadout> SimSession::agentCondition(
   if (world_ == nullptr) {
     return std::nullopt;
   }
-  const CharacterId character =
-      liveCharacter(placements_, placementIndex, *world_);
-  if (!character.valid()) {
+  // Kind-agnostic (SIM-106): both agent kinds carry a PhysicalCondition,
+  // so the agent-domain resolution reads a threat's condition exactly as
+  // a character's — health and fatigue are the threat's whole state.
+  const AgentId agent = liveAgent(placements_, placementIndex, *world_);
+  if (!agent.valid()) {
     return std::nullopt;
   }
-  const PhysicalCondition *condition = findPhysicalCondition(*world_, character);
+  const PhysicalCondition *condition = findPhysicalCondition(*world_, agent);
   if (condition == nullptr) {
-    return std::nullopt; // Unreachable for a spawned character; see above.
+    return std::nullopt; // Unreachable for a spawned agent; see above.
   }
   AgentConditionReadout readout;
   readout.health = condition->get(PhysicalDimension::kHealth);
@@ -1923,7 +2528,13 @@ std::optional<AgentConditionReadout> SimSession::agentCondition(
 std::vector<AgentRelationshipReadout> SimSession::agentRelationships(
     std::size_t placementIndex) const {
   std::vector<AgentRelationshipReadout> result;
-  if (world_ == nullptr) {
+  if (world_ == nullptr || placementIndex >= placements_.size()) {
+    return result;
+  }
+  // The holder must be a character (SIM-106: only characters own a
+  // RelationshipMap) — a threat placement answers the empty vector, the
+  // honest "not applicable", never a dressed-up neutral fill.
+  if (placements_[placementIndex].isThreat) {
     return result;
   }
   const CharacterId holder =
@@ -1940,12 +2551,13 @@ std::vector<AgentRelationshipReadout> SimSession::agentRelationships(
   // One entry per **other spawned placement**, in placement-index order
   // (the editor's canonical agent order — deterministic; the map itself is
   // token-ordered, so a materialised pair's values are the world's own
-  // answer either way).
+  // answer either way). Targets are kind-aware (SIM-106): a threat target
+  // reads through the same query (SIM-103 widened the core's target guard).
   for (std::size_t other = 0; other < placements_.size(); ++other) {
     if (other == placementIndex) {
       continue;
     }
-    const CharacterId target = liveCharacter(placements_, other, *world_);
+    const AgentId target = liveAgent(placements_, other, *world_);
     if (!target.valid()) {
       continue; // Unspawned or dead: not an agent of the current world.
     }
@@ -1973,7 +2585,15 @@ std::vector<AgentRelationshipReadout> SimSession::agentRelationships(
 
 std::optional<AgentAuthoredReadout> SimSession::agentAuthoredProperties(
     std::size_t placementIndex) const {
-  if (world_ == nullptr) {
+  if (world_ == nullptr || placementIndex >= placements_.size()) {
+    return std::nullopt;
+  }
+  // Threats (SIM-106): the readout's personality half does not exist for
+  // the kind, and dressing it up as data would misrepresent it — a threat's
+  // authored properties read through the definition spec
+  // (threatDefinitions()[placement.definition]), session state, no world
+  // required. The honest answer here is nullopt.
+  if (placements_[placementIndex].isThreat) {
     return std::nullopt;
   }
   const CharacterId character =
@@ -2011,7 +2631,15 @@ std::optional<AgentAuthoredReadout> SimSession::agentAuthoredProperties(
 
 std::optional<float> SimSession::agentEffectivePerceptionRange(
     std::size_t placementIndex) const {
-  if (world_ == nullptr) {
+  if (world_ == nullptr || placementIndex >= placements_.size()) {
+    return std::nullopt;
+  }
+  // Threats (SIM-106): the formula is the character detection gate's own
+  // calculation; a threat's perception is its authored sensory
+  // configuration (ThreatSenses: vision/hearing flags and ranges), not an
+  // awareness-scaled circle. The rendering surface reads a threat's sight
+  // from its definition's senses — the honest answer here is nullopt.
+  if (placements_[placementIndex].isThreat) {
     return std::nullopt;
   }
   const CharacterId character =
@@ -2228,13 +2856,14 @@ PlanningBounds SimSession::planningBoundsFor(std::size_t placementIndex) const {
     return PlanningBounds{}; // Fail-closed: unresolvable means neutral, and
                              // neutral *is* the default caps.
   }
-  // liveCharacter: the SIM-077 read contract — a read never answers from a
-  // dead entity's ghosts. attributeFractionsOf answers the neutral set over
-  // every unresolvable token anyway, so the guard is explicit, not
-  // query-by-query luck (scoreCandidates' posture).
-  const CharacterId character =
-      liveCharacter(placements_, placementIndex, *world_);
-  if (!character.valid()) {
+  // liveAgent (SIM-106): the SIM-077 read contract, agent-domain — a read
+  // never answers from a dead entity's ghosts. attributeFractionsOf answers
+  // the neutral set over every unresolvable token anyway (and resolves a
+  // threat's attributes through the same signature — SIM-039 extended the
+  // state arm), so the guard is explicit, not query-by-query luck
+  // (scoreCandidates' posture).
+  const AgentId agent = liveAgent(placements_, placementIndex, *world_);
+  if (!agent.valid()) {
     return PlanningBounds{};
   }
   // The plan manager's own composition (plan_manager.cpp), over the public
@@ -2246,7 +2875,7 @@ PlanningBounds SimSession::planningBoundsFor(std::size_t placementIndex) const {
   // the rule's name, so the class scope would otherwise find this very
   // function first.
   return barricade::planningBoundsFor(
-      attributeFractionsOf(*world_, character)
+      attributeFractionsOf(*world_, agent)
           [static_cast<std::size_t>(AttributeKind::kIntelligence)]);
 }
 
@@ -2256,9 +2885,10 @@ PlanResult SimSession::planFor(std::size_t placementIndex, ObjectiveType type,
   if (world_ == nullptr) {
     return PlanResult{}; // kInvalidContext / kUnknownAgent: the fail-safe.
   }
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
-  if (!character.valid()) {
+  // The agent-domain token (SIM-106): the planner's context reads both
+  // kinds — threats plan through the same planner (SIM-043).
+  const AgentId agent = placementAgent(placements_, placementIndex);
+  if (!agent.valid()) {
     return PlanResult{}; // The same answer the planner gives an invalid token.
   }
   // SIM-085: the search reach the plan manager itself would give this
@@ -2273,7 +2903,7 @@ PlanResult SimSession::planFor(std::size_t placementIndex, ObjectiveType type,
   // agent at some other agent's reach). The qualification keeps that a
   // compile error.
   const PlanningBounds bounds = this->planningBoundsFor(placementIndex);
-  const PlanningContext context{*world_, *nav_, character, type, target,
+  const PlanningContext context{*world_, *nav_, agent, type, target,
                                 objectiveId, bounds};
   return GOAPPlanner::plan(context);
 }
@@ -2282,9 +2912,19 @@ void SimSession::runGeneration(std::size_t placementIndex) {
   if (world_ == nullptr) {
     return;
   }
-  // Per-agent, like the rest of the pipeline: the core entry point's
-  // fail-safe answers an invalid token honestly (placementCharacter hands
-  // it one for an out-of-range or unspawned placement).
+  // Kind-branched (SIM-106): a character placement runs the per-owner
+  // personal generation (the core entry point's fail-safe answers an
+  // invalid token honestly — placementCharacter hands it one for an
+  // out-of-range or unspawned placement). A threat placement runs the
+  // world-scoped threat generation pass — the core exposes threat
+  // generation at world scope only (generateThreatObjectives: every
+  // threat's pool entry is rebuilt at its turn, ascending token order),
+  // and that pass is what the turn loop runs anyway, so the probe is the
+  // runtime's own generation step.
+  if (placementIndex < placements_.size() && placements_[placementIndex].isThreat) {
+    generateThreatObjectives(*world_);
+    return;
+  }
   generatePersonalObjectives(
       *world_, placementCharacter(placements_, placementIndex));
 }
@@ -2295,15 +2935,16 @@ std::vector<ObjectiveCandidate> SimSession::generatedCandidates(
   if (world_ == nullptr) {
     return copied;
   }
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
-  if (!character.valid()) {
+  // The agent-domain token (SIM-106): the candidate store reads both
+  // kinds — a threat's generated wants live there like any agent's.
+  const AgentId agent = placementAgent(placements_, placementIndex);
+  if (!agent.valid()) {
     return copied;
   }
   // The pool's pointers die with the next generation run; copy within the
   // window so the shell can hold the result across frames.
   if (const std::vector<ObjectiveCandidate> *found =
-          findGeneratedCandidates(*world_, character)) {
+          findGeneratedCandidates(*world_, agent)) {
     copied = *found;
   }
   return copied;
@@ -2315,12 +2956,12 @@ ObjectiveCandidateSet SimSession::collectCandidates(
   if (world_ == nullptr) {
     return empty;
   }
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
-  if (!character.valid()) {
+  // The agent-domain token (SIM-106): the collection reads both kinds.
+  const AgentId agent = placementAgent(placements_, placementIndex);
+  if (!agent.valid()) {
     return empty;
   }
-  return collectObjectiveCandidates(*world_, character);
+  return collectObjectiveCandidates(*world_, agent);
 }
 
 ObjectiveScoreSet SimSession::scoreCandidates(
@@ -2334,13 +2975,12 @@ ObjectiveScoreSet SimSession::scoreCandidates(
     // dressed-up guess.
     return scoreObjectiveSet(set);
   }
-  // liveCharacter, not placementCharacter: the SIM-077 read contract — a
-  // read never answers from a dead entity's ghosts. The fail-safe answer is
+  // liveAgent (SIM-106): the SIM-077 read contract, agent-domain — a read
+  // never answers from a dead entity's ghosts. The fail-safe answer is
   // the same either way (every context query is fail-closed over a dead
   // token), but the guard is explicit, not query-by-query luck.
-  const CharacterId character =
-      liveCharacter(placements_, placementIndex, *world_);
-  if (!character.valid()) {
+  const AgentId agent = liveAgent(placements_, placementIndex, *world_);
+  if (!agent.valid()) {
     return scoreObjectiveSet(set); // Same fail-safe step: see above.
   }
   // The chain tier's context resolution (objective_selection.cpp), mirrored
@@ -2350,17 +2990,22 @@ ObjectiveScoreSet SimSession::scoreCandidates(
   // chain's doctrine). A neutral context is x 1.0f exactly at every
   // modulation site, so a neutral agent's scores are bit-identical to the
   // pre-SIM-084 pure values (the M3 house rule: the fix only bites where
-  // authored or injected state exists).
-  EvaluationContext context{fearFraction(*world_, character)};
-  if (const AttributeSet *attributes = findAttributeSet(*world_, character)) {
+  // authored or injected state exists). Kind-aware by construction
+  // (SIM-106): a threat resolves its attributes (SIM-039's ThreatState
+  // arm), its condition (the threat's whole state), and its relationship —
+  // the personality lookup answers null for the kind (threats have no
+  // PersonalityDefinition), so the context's personality stays neutral,
+  // exactly as the chain's miss doctrine demands.
+  EvaluationContext context{fearFraction(*world_, agent)};
+  if (const AttributeSet *attributes = findAttributeSet(*world_, agent)) {
     context.attributes = *attributes;
   }
   if (const PersonalityDefinition *personality =
-          findPersonalityDefinition(*world_, character)) {
+          findPersonalityDefinition(*world_, agent)) {
     context.personality = *personality;
   }
   if (const PhysicalCondition *condition =
-          findPhysicalCondition(*world_, character)) {
+          findPhysicalCondition(*world_, agent)) {
     context.condition = *condition;
   }
   // Per-candidate: the relationship toward each candidate's target (the
@@ -2374,14 +3019,14 @@ ObjectiveScoreSet SimSession::scoreCandidates(
   for (const ObjectiveEntry &entry : set.held) {
     EvaluationContext candidate = context;
     candidate.towardTarget =
-        relationshipTowardTarget(*world_, character, entry.instance.target);
+        relationshipTowardTarget(*world_, agent, entry.instance.target);
     scored.held.push_back(
         scoreObjective(entry, kDefaultEvaluationTerms, candidate));
   }
   for (const ObjectiveCandidate &candidate : set.generated) {
     EvaluationContext perCandidate = context;
-    perCandidate.towardTarget = relationshipTowardTarget(
-        *world_, character, candidate.target);
+    perCandidate.towardTarget =
+        relationshipTowardTarget(*world_, agent, candidate.target);
     scored.generated.push_back(
         scoreObjective(candidate, kDefaultEvaluationTerms, perCandidate));
   }
@@ -2394,17 +3039,16 @@ std::optional<float> SimSession::affinityPull(
   if (entity == nullptr || world_ == nullptr) {
     return std::nullopt; // No relationship to consult.
   }
-  // liveCharacter: the same read contract scoreCandidates keeps — the
-  // registry-dead character included (nullopt, never a ghost's answer).
-  const CharacterId character =
-      liveCharacter(placements_, placementIndex, *world_);
-  if (!character.valid()) {
+  // liveAgent (SIM-106): the same read contract scoreCandidates keeps —
+  // the registry-dead agent included (nullopt, never a ghost's answer).
+  const AgentId agent = liveAgent(placements_, placementIndex, *world_);
+  if (!agent.valid()) {
     return std::nullopt;
   }
   // The mirror the scoring uses, then the scorer's own public arithmetic —
   // an absent pair is neutral (pull 0.0f), never nullopt.
   return relationshipAffinityPull(
-      relationshipTowardTarget(*world_, character, target));
+      relationshipTowardTarget(*world_, agent, target));
 }
 
 SelectionDecision SimSession::selectCandidates(
@@ -2418,12 +3062,14 @@ SelectionCommitResult SimSession::commitDecision(
   if (world_ == nullptr) {
     return SelectionCommitResult::kFailed;
   }
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
-  if (!character.valid()) {
+  // The agent-domain token (SIM-106): the commit path reads both kinds —
+  // commitSelection's owner check is the agent domain (SIM-043's planner
+  // commits plans for threats too).
+  const AgentId agent = placementAgent(placements_, placementIndex);
+  if (!agent.valid()) {
     return SelectionCommitResult::kFailed;
   }
-  return commitSelection(*world_, character, decision);
+  return commitSelection(*world_, agent, decision);
 }
 
 SelectionDecision SimSession::runDecisionChain(
@@ -2432,11 +3078,11 @@ SelectionDecision SimSession::runDecisionChain(
     return SelectionDecision{};
   }
   // The core composition is fail-safe over an invalid agent: it collects to
-  // the empty set and answers kNoCandidates — let it answer. placementCharacter
-  // (not liveCharacter): a write path, like issueObjective and runGeneration —
-  // the manager validates the owner and the chain is fail-safe over the token.
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
+  // the empty set and answers kNoCandidates — let it answer. placementAgent
+  // (SIM-106, not liveCharacter): a write path, like issueObjective and
+  // runGeneration — the manager validates the owner and the chain is
+  // fail-safe over the token. Threats run the same chain (SIM-043).
+  const AgentId agent = placementAgent(placements_, placementIndex);
   // SIM-086: the traced form, whose record rides the store. runDecisionChain's
   // behaviour is bit-identical — runDecisionSelection is exactly this call's
   // .decision (objective_selection.cpp's delegation) — but the editor's
@@ -2450,10 +3096,14 @@ SelectionDecision SimSession::runDecisionChain(
   // character that never was); a registry-dead character's token stays valid
   // under a stale spec (only an external producer reaches it), but it is no
   // longer in the world — a record written for it would be orphaned history
-  // the read surface refuses. liveCharacter, not character.valid(): the
-  // token check would pass the dead token and write exactly that orphan.
+  // the read surface refuses. liveCharacter, not agent.valid(): the token
+  // check would pass the dead token and write exactly that orphan.
+  // Kind branch (SIM-106): the store is character-keyed until SIM-066 — a
+  // threat's chain runs unrecorded, exactly as the runtime's own decision
+  // loop runs it (decision_loop.cpp); the honest answer is the decision
+  // without a record, never a dressed-up threat record.
   const SelectionDiagnostics pipeline =
-      runDecisionSelectionTraced(*world_, character);
+      runDecisionSelectionTraced(*world_, agent);
   const CharacterId live = liveCharacter(placements_, placementIndex, *world_);
   if (live.valid()) {
     world_->diagnostics().appendSelection(live, world_->now(), pipeline);
@@ -2467,12 +3117,13 @@ ObjectiveInsertResult SimSession::issueObjective(
   if (world_ == nullptr) {
     return ObjectiveInsertResult::kInvalidOwner;
   }
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
+  // The agent-domain token (SIM-106): the manager's owner check reads both
+  // kinds — a threat holds authored objectives like any other agent.
+  const AgentId agent = placementAgent(placements_, placementIndex);
   // The manager validates the owner (kInvalidOwner for the invalid token),
   // the kind/target pairing and the target's kind validity; out stays
   // untouched unless the insert succeeds.
-  return world_->objectives().insertObjective(*world_, character, definition,
+  return world_->objectives().insertObjective(*world_, agent, definition,
                                               target, ObjectiveSource::kPlayer,
                                               priority, out);
 }
@@ -2481,18 +3132,25 @@ const ObjectiveSet *SimSession::holdings(std::size_t placementIndex) const {
   if (world_ == nullptr) {
     return nullptr;
   }
-  const CharacterId character =
-      placementCharacter(placements_, placementIndex);
-  if (!character.valid()) {
+  const AgentId agent = placementAgent(placements_, placementIndex);
+  if (!agent.valid()) {
     return nullptr;
   }
-  return world_->objectives().findSet(*world_, character);
+  return world_->objectives().findSet(*world_, agent);
 }
 
 std::vector<DiagnosticRecord> SimSession::diagnosticsFor(
     std::size_t placementIndex) const {
   std::vector<DiagnosticRecord> snapshot;
-  if (world_ == nullptr) {
+  if (world_ == nullptr || placementIndex >= placements_.size()) {
+    return snapshot;
+  }
+  // Threats (SIM-106): the diagnostics store is character-keyed until
+  // SIM-066 — a threat's decision work runs unrecorded (decision_loop.cpp),
+  // so the honest answer is the empty vector, never a dressed-up "no
+  // records". The threat decision view reads candidates, scores and the
+  // committed plan through the surfaces below instead.
+  if (placements_[placementIndex].isThreat) {
     return snapshot;
   }
   // liveCharacter, not placementCharacter: the SIM-077 read contract — a
@@ -2530,7 +3188,9 @@ void SimSession::clearDiagnostics(std::size_t placementIndex) {
   // store's own clear(CharacterId) remains for direct core tests). The
   // clear is idempotent and behaviourally safe — the store is write-only
   // with respect to the simulation (SIM-029 D7), so this changes the
-  // readable history and nothing else.
+  // readable history and nothing else. Kind note (SIM-106): a threat
+  // placement answers the invalid token through liveCharacter (the store is
+  // character-keyed until SIM-066) — the honest no-op.
   const CharacterId character =
       liveCharacter(placements_, placementIndex, *world_);
   if (!character.valid()) {
@@ -2545,7 +3205,7 @@ void SimSession::clearDiagnostics(std::size_t placementIndex) {
 
 std::vector<Vec2> planRoutePreview(const WorldState &world,
                                    const NavigationGraph &nav,
-                                   const Plan &plan, CharacterId agent) {
+                                   const Plan &plan, AgentId agent) {
   std::vector<Vec2> points;
   const AgentState *as = findAgent(world, agent);
   if (as == nullptr) {

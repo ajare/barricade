@@ -66,16 +66,38 @@ characters:                           # required, ≥1
       bravery intelligence awareness strength agility stealth leadership
     personality:                      # required — all 4, integer -100..100 (neutral 0)
       riskPreference sociability caution emotionalStability
+threats:                              # optional (SIM-105) — authored threat types
+  - name:       <string>              # required, unique
+    attributes:                       # required — all 7, integer 0..100 (neutral 50)
+      bravery intelligence awareness strength agility stealth leadership
+    capabilities:                     # required — all 5, booleans
+      canAttack canHide canRetreat canSearch canGuard
+    senses:                           # required — all 4
+      vision:       <bool>
+      visionRange:  <number ≥ 0>      # metres; false/0 = no such sense
+      hearing:      <bool>
+      hearingRange: <number ≥ 0>
+    priorityScales:                   # required — all 8, finite numbers
+      moveToLocation follow stay investigate attack retreat hide searchArea
+    attack:                           # required
+      damage:     <int 0..100>
+      accuracy:   <number ≥ 0>        # raw fraction; the engine's roll degrades by contract
 instances:                            # required, ≥1
   - name:       <string>              # required, unique
-    character:  <string>              # required — a characters[].name
+    character:  <string>              # exactly one of character / threat:
+    threat:     <string>              #   a characters[].name or a threats[].name
     room:       <string>              # required — a blueprint room name
     position:   [x, y]                # required — placement, world units
-    state:                            # required — all explicit
-      fear:    <int 0..100>
+    state:                            # characters: required, all explicit.
+                                      # threats (SIM-105): optional, and health
+                                      # and fatigue only — no fear (threats have
+                                      # no PsychologyState); omitted = spawn defaults.
+      fear:    <int 0..100>           #   characters only
       health:  <int 0..100>
       fatigue: <int 0..100>
-    objectives:                       # required, ≥1
+    objectives:                       # characters: required, ≥1.
+                                      # threats (SIM-105): optional (threats also
+                                      # self-generate; a present array is ≥1).
       - label:  <string>              # required — unique within the instance
         type:   <see below>
         target: <per type — see below>
@@ -115,6 +137,48 @@ construct that can never reach an assertable outcome. The area target shape
 (`center` + `radius`) is retired with it and re-enters only if the planner
 gains the semantics.
 
+## Threat types and instances (SIM-105)
+
+The threats slot mirrors the characters split: authored threat **types** live in
+`threats[]`, **placements** in `instances[]` — an instance names its type with
+the `threat` key, and exactly one of `character` / `threat` is present (the
+loader refuses both and neither). Every section and every key of a threat type
+is required — the full-explicitness posture (D8) the character sets established:
+there are no defaulted threat fields in the format.
+
+- **attributes** — the same seven, the same 0..100 bounds (the engine reuses
+  one attribute set for both kinds).
+- **capabilities** — all five flags (`canAttack`, `canHide`, `canRetreat`,
+  `canSearch`, `canGuard`), spelled out even when false. The engine treats
+  them as permissions, never obligations: a rule reading an unset flag degrades.
+- **senses** — vision/hearing flags with metre ranges, finite and non-negative.
+  False/0 means "no such sense"; the engine's spawn mapping is fail-closed per
+  sense, so a threat that authors nothing detects nothing.
+- **priorityScales** — one finite scale per *executable* objective type: the
+  engine's vocabulary minus `avoidArea`, which the loader refuses by name here
+  exactly as it refuses it as an objective type (a scale for a type that can
+  never exist could never take effect). The scales multiply the generation
+  rule's priority at candidate production; 1.0 is neutral.
+- **attack** — `damage` is whole points inside the condition channel's bounds
+  (0..100); `accuracy` is a raw fraction the engine's hit roll degrades by
+  contract (the format checks finiteness and non-negativity; authors own the
+  [0, 1] semantics).
+
+Threat **instances** differ from character instances in two places: `state` is
+optional and carries health and fatigue only (a `fear` key is refused — threats
+have no `PsychologyState`; an omitted state leaves the spawn defaults in place),
+and `objectives` is optional — threats also self-generate, so an instance may
+hold no authored objectives at all (a present array is non-empty either way).
+Authored objectives on a threat are ordinary inserted objectives; they compete
+with the threat's self-generated wants in the same scoring loop. The format
+gives threats no player-order surface — orders are character-only; a threat's
+wants are authored objectives or its own generation rules.
+
+The runner runs threat scenarios today; the editor's reflection of the slot
+(authoring, placement, play-window cards) arrives with SIM-106 — until then the
+session refuses a threat scenario's load, fail-closed. The worked example is
+`tests/scenarios/threat-move.json`.
+
 ## The assertion model
 
 One check, `objectiveOutcome`, asserts the fate of one given objective (named by
@@ -131,7 +195,10 @@ several objectives):
 A `rejected` expectation is only meaningful when the scenario places a second
 character the subject can perceive — perception is same-room, and a personal
 objective only exists if the generation rule fires. Otherwise nothing competes
-with the given objective and `rejected` could never occur.
+with the given objective and `rejected` could never occur. For threat instances
+the personal side is the threat's own generation (its rules fire without the
+same-room placement requirement), so an authored objective competing with the
+threat's generated wants is the meaningful pairing.
 
 `noPlan` is the one expectation that does not read the event stream. A planner
 that cannot plan never engages a plan, and `failPlan` records only against an
@@ -143,16 +210,27 @@ result is `kPlannerNoPlan`. As with `planFailed`, a later completion voids the
 expectation: `noPlan` asserts the planner never got off the ground, not that it
 struggled on the way up.
 
+`noPlan` is **refused for threat instances** (SIM-105): the verdict rides the
+decision diagnostics, and that store is character-keyed until SIM-066 — a
+threat's decision work runs unrecorded, so the expectation could never be
+satisfied. The loader refuses it by name, exactly as it refuses `avoidArea`:
+the format does not carry a construct that can never reach an assertable
+outcome.
+
 ## Fail-closed loading
 
 The loader reports every problem it can see and refuses the scenario otherwise:
 unknown fields, missing required fields, out-of-range values, an unknown
 objective `type` or `expect`, a deferred objective `type` (`avoidArea`), a
 target that does not pair with its type, a target mixing kinds, duplicate
-character/instance names or objective labels, and dangling references (an
-instance naming a character that does not exist, an assertion naming an
-instance or label that does not). Each error names the construct and lists the
-supported vocabulary.
+character/threat/instance names or objective labels, and dangling references (an
+instance naming a character or threat that does not exist, an assertion naming
+an instance or label that does not). Since SIM-105 it also refuses: an instance
+naming both or neither type pool, a threat type missing any section or key, a
+non-boolean capability or sense flag, a negative or non-finite sense range or
+priority scale, the deferred `avoidArea` priority scale, a threat-instance state
+carrying `fear`, and a `noPlan` expectation on a threat instance. Each error
+names the construct and lists the supported vocabulary.
 
 ## Worked example
 
@@ -190,6 +268,11 @@ objective and is expected to carry it out:
 }
 ```
 
+The threat analogue is `tests/scenarios/threat-move.json` (SIM-105): a threat
+type, a threat instance that spawns with an authored state and completes a
+move-to-location objective (the assertion), a second threat instance carrying
+neither state nor objectives, and a character holding position.
+
 ## Code layout
 
 The format is a client-facing contract, so its rules live in the core (SIM-088)
@@ -209,11 +292,17 @@ scratch) and any future client all consume one site:
 Tests: `tests/test_scenario_format.cpp` is the format's drift guard and runs in
 the ungated default build (the format is core, so no tools need be enabled) —
 the shipped files' parse is pinned file by file, every fail-closed branch is
-pinned by name, and the evaluator's verdicts and detail strings are pinned
-branch by branch. The end-to-end parity guard remains the `scenario_*` CTest
-registrations, which run the runner binary over `tests/scenarios/`; the
-editor's parity against the same ground is pinned in the `[editor]` suite
-(`tests/test_sim_session.cpp` links the runner's run loop — the two world
-owners must answer identically), together with the SIM-091 round-trip:
-every shipped scenario exported and reloaded is an identical session with
-bit-identical verdicts.
+pinned by name (SIM-105 extends the battery with the threats slot's branches,
+the kind invariant and the threat-side refusals), and the evaluator's verdicts
+and detail strings are pinned branch by branch. The end-to-end parity guard
+remains the `scenario_*` CTest registrations, which run the runner binary over
+`tests/scenarios/` (SIM-105 adds `scenario_threat-move`); the runner's threat
+reproducibility — two runs of the same document, bit-identical verdicts — is
+pinned in the `[editor]` suite alongside the cross-kind follow-target
+resolution. The editor's parity against the same ground is pinned in the
+`[editor]` suite (`tests/test_sim_session.cpp` links the runner's run loop —
+the two world owners must answer identically), together with the SIM-091
+round-trip: every shipped scenario exported and reloaded is an identical
+session with bit-identical verdicts. Threat scenarios are the one exemption
+until SIM-106: the session refuses their load (the cast guard, fail-closed —
+pinned in the parity test), so the session-side batteries skip them.

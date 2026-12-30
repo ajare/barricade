@@ -13,6 +13,7 @@
 
 #include "barricade/core/geometry.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/concealment.hpp"
 
 #include "imgui.h"
 
@@ -52,6 +53,12 @@ constexpr ImU32 kAgentColorSelected =
     IM_COL32(255, 255, 255, 255); ///< Selected agent dot.
 constexpr ImU32 kAgentUnspawnedColor =
     IM_COL32(235, 80, 70, 255); ///< Flagged agent (re-spawn failed).
+/// The threat glyph's colour (SIM-106): a violet distinct from the
+/// character green, the flagged red and the alarm orange — the threat kind
+/// reads as its own at a glance. Threats carry no fear, so the glyph never
+/// tints (there is no psychology to tint from); the diamond shape carries
+/// the kind separation even where colour does not.
+constexpr ImU32 kThreatColor = IM_COL32(190, 120, 240, 255);
 /// Fear tint (SIM-079): the calm → alarm run for a spawned agent's dot,
 /// read through SIM-077's \c agentPsychology. Two linear segments (calm →
 /// amber → alarm) keep the mid-scale a readable "elevated" amber rather
@@ -212,11 +219,18 @@ std::vector<std::size_t> triangulateRing(const std::vector<Vec2> &ring) {
 
 Vec2 agentLivePosition(const SimSession &session,
                        const AgentPlacement &placement) {
-  if (placement.spawned && placement.character.valid() &&
-      session.world() != nullptr) {
-    if (const CharacterState *cs =
-            findCharacter(*session.world(), placement.character)) {
-      return cs->agent.position;
+  // Kind-aware (SIM-106): both agent kinds carry an AgentState — a threat's
+  // position rides its own token, upcast to EntityId like the character's.
+  // The fallback is the spec position (an unspawned placement has no live
+  // state to read).
+  if (placement.spawned && session.world() != nullptr) {
+    const EntityId token =
+        placement.isThreat ? static_cast<EntityId>(placement.threat)
+                           : static_cast<EntityId>(placement.character);
+    if (token.valid()) {
+      if (const AgentState *agentState = findAgent(*session.world(), token)) {
+        return agentState->position;
+      }
     }
   }
   return placement.position;
@@ -466,11 +480,13 @@ void drawMapAgents(ImDrawList *dl, const ViewportCamera &camera,
                       size.y * 0.5f);
   };
 
-  // Agent dots + labels (topmost). A spawned agent's dot tints with its
-  // fear fraction (SIM-079): calm is the dot's existing green, rising
-  // through amber to alarm — the group-fear story visible at a glance.
-  // The selected dot stays white (the selection cue outranks the tint;
-  // the State panel reads the selected agent's fear exactly), and a
+  // Agent dots + labels (topmost). A spawned character's dot tints with
+  // its fear fraction (SIM-079): calm is the dot's existing green, rising
+  // through amber to alarm — the group-fear story visible at a glance. A
+  // threat draws as a violet diamond instead (SIM-106): threats carry no
+  // fear, so there is nothing to tint — the shape and colour carry the
+  // kind. The selected dot stays white (the selection cue outranks the
+  // tint; the State panel reads the selected agent's fear exactly), and a
   // flagged (unspawned) agent stays red so it reads as "needs attention"
   // rather than simply missing — it has no live state to tint from. The
   // tint reads through SIM-077's helper, never re-derived; a nullopt
@@ -483,17 +499,55 @@ void drawMapAgents(ImDrawList *dl, const ViewportCamera &camera,
     const AgentPlacement &pl = placements[i];
     const bool selected = static_cast<int>(i) == params.selectedAgent;
     const ImVec2 s = worldToScreen(agentLivePosition(*params.session, pl));
-    ImU32 color = kAgentUnspawnedColor;
-    if (pl.spawned) {
-      if (selected) {
+    if (pl.isThreat) {
+      // The threat glyph (SIM-106): a diamond in its own violet — no fear
+      // tint (threats have no psychology; the tint would be a dressed-up
+      // zero), the shape carrying the kind separation. Selected stays
+      // white (the selection cue outranks the kind colour, the characters'
+      // rule); unspawned stays the flagged red.
+      ImU32 color = kThreatColor;
+      if (!pl.spawned) {
+        color = kAgentUnspawnedColor;
+      } else if (selected) {
         color = kAgentColorSelected;
-      } else if (const auto psych = params.session->agentPsychology(i)) {
-        color = fearTint(psych->fearFraction);
-      } else {
-        color = kAgentColor; // Defensive: no read, today's colour.
+      }
+      const float r = selected ? 8.0f : 7.0f;
+      const ImVec2 diamond[4] = {
+          ImVec2(s.x, s.y - r), ImVec2(s.x + r, s.y), ImVec2(s.x, s.y + r),
+          ImVec2(s.x - r, s.y)};
+      dl->AddConvexPolyFilled(diamond, 4, color);
+    } else {
+      ImU32 color = kAgentUnspawnedColor;
+      if (pl.spawned) {
+        if (selected) {
+          color = kAgentColorSelected;
+        } else if (const auto psych = params.session->agentPsychology(i)) {
+          color = fearTint(psych->fearFraction);
+        } else {
+          color = kAgentColor; // Defensive: no read, today's colour.
+        }
+      }
+      dl->AddCircleFilled(s, selected ? 7.0f : 6.0f, color);
+    }
+    // The concealment ring (SIM-045/106): a hidden agent carries a thin
+    // outer ring — the detection gate's own state (SIM-045's ConcealmentState),
+    // visible at a glance in both the editor and the play window. Read per
+    // frame through findConcealment; a null answer (the agent carries no
+    // ConcealmentState at all) draws no ring — never a dressed-up false.
+    if (pl.spawned && params.session->world() != nullptr) {
+      const EntityId token =
+          pl.isThreat ? static_cast<EntityId>(pl.threat)
+                      : static_cast<EntityId>(pl.character);
+      if (token.valid()) {
+        if (const ConcealmentState *conceal =
+                findConcealment(*params.session->world(), token)) {
+          if (conceal->hidden) {
+            dl->AddCircle(s, (pl.isThreat ? 8.0f : 7.0f) + 3.0f,
+                          IM_COL32(140, 190, 240, 210), 32, 1.5f);
+          }
+        }
       }
     }
-    dl->AddCircleFilled(s, selected ? 7.0f : 6.0f, color);
     if (!pl.label.empty()) {
       const ImVec2 textSize = ImGui::CalcTextSize(pl.label.c_str());
       dl->AddText(ImVec2(s.x - textSize.x * 0.5f, s.y - textSize.y - 7.0f),

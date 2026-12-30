@@ -400,6 +400,7 @@ std::vector<InstanceBindings> bindingsFor(CharacterId character, ObjectiveId giv
                                           ObjectiveId internal) {
   InstanceBindings bindings;
   bindings.character = character;
+  bindings.agent = character; // SIM-105: the agent-domain token (upcast).
   bindings.objectives["go"] = given;
   if (internal != invalidId<ObjectiveId>()) {
     bindings.objectives["internal"] = internal;
@@ -606,5 +607,301 @@ TEST_CASE("the evaluator refuses an unresolvable assertion", "[scenario]") {
     REQUIRE(verdicts.size() == 1);
     CHECK_FALSE(verdicts[0].passed);
     CHECK(verdicts[0].detail == "objective not found");
+  }
+}
+// ---------------------------------------------------------------------------
+// SIM-105: the threats slot — loader surface. The same fail-closed posture as
+// the character side, branch by branch, plus the two kind rules the slot
+// introduces: an instance names exactly one type pool, and a threat instance's
+// state carries health and fatigue only (no fear — threats have no
+// PsychologyState). The noPlan refusal on threat instances rides here too:
+// the verdict is observable through the decision diagnostics, which are
+// character-keyed until SIM-066.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A valid document with threats: a character and a threat, one threat type,
+// one threat instance with an authored state and objective, one without
+// either (the optional-field paths). Every rejection case below is this
+// document with exactly one position perturbed.
+const char *const kThreatScenario = R"JSON({
+  "format": "barricade.scenario",
+  "version": 1,
+  "seed": 9,
+  "run": { "turnLimit": 10 },
+  "blueprint": { "file": "bp.json" },
+  "characters": [
+    {
+      "name": "scout",
+      "attributes": {
+        "bravery": 50, "intelligence": 50, "awareness": 50, "strength": 50,
+        "agility": 50, "stealth": 50, "leadership": 50
+      },
+      "personality": {
+        "riskPreference": 0, "sociability": 0, "caution": 0, "emotionalStability": 0
+      }
+    }
+  ],
+  "threats": [
+    {
+      "name": "stalker",
+      "attributes": {
+        "bravery": 50, "intelligence": 50, "awareness": 50, "strength": 50,
+        "agility": 50, "stealth": 50, "leadership": 50
+      },
+      "capabilities": {
+        "canAttack": true, "canHide": false, "canRetreat": false,
+        "canSearch": true, "canGuard": false
+      },
+      "senses": {
+        "vision": true, "visionRange": 3.5, "hearing": false, "hearingRange": 0.0
+      },
+      "priorityScales": {
+        "moveToLocation": 1.0, "follow": 1.5, "stay": 1.0, "investigate": 1.0,
+        "attack": 1.0, "retreat": 1.0, "hide": 1.0, "searchArea": 1.0
+      },
+      "attack": { "damage": 12, "accuracy": 0.75 }
+    }
+  ],
+  "instances": [
+    {
+      "name": "scout-1", "character": "scout", "room": "west",
+      "position": [1.0, 2.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "go", "type": "moveToLocation", "target": { "room": "east" } }
+      ]
+    },
+    {
+      "name": "stalker-1", "threat": "stalker", "room": "east",
+      "position": [3.0, 4.0],
+      "state": { "health": 80, "fatigue": 10 },
+      "objectives": [
+        { "label": "hunt", "type": "moveToLocation", "target": { "room": "west" } }
+      ]
+    },
+    {
+      "name": "stalker-2", "threat": "stalker", "room": "east",
+      "position": [5.0, 6.0]
+    }
+  ],
+  "assertions": [
+    { "check": "objectiveOutcome", "instance": "scout-1", "objective": "go",
+      "expect": "completed" },
+    { "check": "objectiveOutcome", "instance": "stalker-1", "objective": "hunt",
+      "expect": "completed" }
+  ]
+})JSON";
+
+// The threats analogue of checkRejected: perturb kThreatScenario one way and
+// require one rejection reason to contain the needle.
+void checkThreatRejected(const std::function<void(nlohmann::json &)> &mutate,
+                         const std::string &needle) {
+  nlohmann::json document = nlohmann::json::parse(kThreatScenario);
+  mutate(document);
+  INFO("needle: " << needle);
+  const LoadResult load = parseScenarioText(document.dump(), "");
+  REQUIRE_FALSE(load.ok());
+  bool found = false;
+  for (const std::string &error : load.errors) {
+    if (error.find(needle) != std::string::npos) {
+      found = true;
+      break;
+    }
+  }
+  REQUIRE(found);
+}
+
+}  // namespace
+
+TEST_CASE("the loader parses the threats slot", "[scenario]") {
+  const LoadResult load = parseScenarioText(kThreatScenario, "");
+  REQUIRE(load.ok());
+  const ScenarioDocument &document = load.document;
+
+  // The threat type: every field lands as authored.
+  REQUIRE(document.threats.size() == 1);
+  const ThreatType &stalker = document.threats[0];
+  CHECK(stalker.name == "stalker");
+  CHECK(stalker.attributes.agility == 50);
+  CHECK(stalker.capabilities.canAttack);
+  CHECK_FALSE(stalker.capabilities.canHide);
+  CHECK(stalker.capabilities.canSearch);
+  CHECK_FALSE(stalker.capabilities.canGuard);
+  CHECK(stalker.senses.vision);
+  CHECK(stalker.senses.visionRange == 3.5);
+  CHECK_FALSE(stalker.senses.hearing);
+  CHECK(stalker.senses.hearingRange == 0.0);
+  REQUIRE(stalker.priorityScales.size() == 8);
+  CHECK(stalker.priorityScales.at("follow") == 1.5);
+  CHECK(stalker.priorityScales.at("moveToLocation") == 1.0);
+  CHECK(stalker.priorityScales.at("searchArea") == 1.0);
+  CHECK(stalker.attack.damage == 12);
+  CHECK(stalker.attack.accuracy == 0.75);
+
+  // The threat instance with an authored state and objectives.
+  REQUIRE(document.instances.size() == 3);
+  const Instance &hunted = document.instances[1];
+  CHECK(hunted.name == "stalker-1");
+  CHECK(hunted.threat == "stalker");
+  CHECK(hunted.character.empty());
+  CHECK(hunted.hasState);
+  CHECK(hunted.state.health == 80);
+  CHECK(hunted.state.fatigue == 10);
+  REQUIRE(hunted.objectives.size() == 1);
+  CHECK(hunted.objectives[0].label == "hunt");
+
+  // The threat instance without state or objectives: both optional paths.
+  const Instance &idle = document.instances[2];
+  CHECK(idle.threat == "stalker");
+  CHECK_FALSE(idle.hasState);
+  CHECK(idle.objectives.empty());
+
+  // A character instance is unchanged by the slot.
+  CHECK(document.instances[0].character == "scout");
+  CHECK(document.instances[0].threat.empty());
+  CHECK(document.instances[0].hasState);
+
+  // The character-only documents still parse to an empty threats vector:
+  // every file shipped before SIM-105 is bit-identical in content.
+  const LoadResult base = parseScenarioText(kBaseScenario, "");
+  REQUIRE(base.ok());
+  CHECK(base.document.threats.empty());
+  CHECK(base.document.instances[0].threat.empty());
+  CHECK(base.document.instances[0].hasState);
+
+  // An explicit empty threats array carries the same content as absent.
+  nlohmann::json emptied = nlohmann::json::parse(kBaseScenario);
+  emptied["threats"] = nlohmann::json::array();
+  const LoadResult emptySection = parseScenarioText(emptied.dump(), "");
+  REQUIRE(emptySection.ok());
+  CHECK(emptySection.document.threats.empty());
+}
+
+TEST_CASE("the loader fails closed on the threats slot", "[scenario]") {
+  // Section shape.
+  checkThreatRejected([](nlohmann::json &j) { j["threats"] = 5; },
+                      "\"threats\" must be an array");
+
+  // Every required section of a threat type.
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0].erase("name"); },
+                      "threats[0]: missing required field \"name\"");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0].erase("attributes"); },
+      "threats[0]: missing required field \"attributes\"");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0].erase("capabilities"); },
+      "threats[0]: missing required field \"capabilities\"");
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0].erase("senses"); },
+                      "threats[0]: missing required field \"senses\"");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0].erase("priorityScales"); },
+      "threats[0]: missing required field \"priorityScales\"");
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0].erase("attack"); },
+                      "threats[0]: missing required field \"attack\"");
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0]["extra"] = 1; },
+                      "unknown field \"extra\"; supported: name, attributes, "
+                      "capabilities, senses, priorityScales, attack");
+
+  // Attributes: the character bounds, reused.
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0]["attributes"]["bravery"] = 101; },
+                      "must be within [0, 100]");
+
+  // Capabilities: all five required, boolean-typed, no extras.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["capabilities"].erase("canGuard"); },
+      "missing required field \"canGuard\"");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["capabilities"]["canAttack"] = "yes"; },
+      "\"canAttack\" must be a boolean");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["capabilities"]["canFlee"] = true; },
+      "unknown field \"canFlee\"; supported: canAttack, canHide, canRetreat, "
+      "canSearch, canGuard");
+
+  // Senses: flags and finite non-negative ranges, no extras.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["senses"]["visionRange"] = -1.0; },
+      "\"visionRange\" must be >= 0");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["senses"].erase("hearingRange"); },
+      "missing required field \"hearingRange\"");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["senses"]["vision"] = "true"; },
+      "\"vision\" must be a boolean");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["senses"]["smell"] = true; },
+      "unknown field \"smell\"; supported: vision, visionRange, hearing, hearingRange");
+
+  // Priority scales: the executable vocabulary, complete, finite; avoidArea
+  // refused by name exactly as the objective type is.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["priorityScales"].erase("follow"); },
+      "missing required priority scale \"follow\"");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["priorityScales"]["teleport"] = 1.0; },
+      "unknown field \"teleport\"; supported: moveToLocation, follow, stay, "
+      "investigate, attack, retreat, hide, searchArea");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["priorityScales"]["avoidArea"] = 1.0; },
+      "priority scale \"avoidArea\" is deferred");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["priorityScales"]["attack"] = "high"; },
+      "\"attack\" must be a number");
+
+  // Attack: damage in the condition channel's bounds; accuracy a number.
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0]["attack"]["damage"] = 101; },
+                      "must be within [0, 100]");
+  checkThreatRejected([](nlohmann::json &j) { j["threats"][0]["attack"]["damage"] = -1; },
+                      "must be within [0, 100]");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"][0]["attack"].erase("accuracy"); },
+      "missing required field \"accuracy\"");
+
+  // The kind invariant: exactly one of character / threat.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][0]["threat"] = "stalker"; },
+      "found both");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][0].erase("character"); },
+      "found neither");
+
+  // A threat instance's state: health and fatigue only.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][1]["state"]["fear"] = 50; },
+      "unknown field \"fear\"; supported: health, fatigue");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][1]["state"].erase("health"); },
+      "missing required field \"health\"");
+
+  // Objectives: optional for threats, but a present array is non-empty.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][1]["objectives"] = nlohmann::json::array(); },
+      "must hold at least one objective");
+
+  // Type-pool references and duplicate names.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][1]["threat"] = "ghost"; },
+      "threat \"ghost\" does not match any threats[].name");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["instances"][0]["character"] = "ghost"; },
+      "character \"ghost\" does not match any characters[].name");
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["threats"].push_back(j["threats"][0]); },
+      "duplicate threat name \"stalker\"");
+
+  // The noPlan refusal: the verdict rides the decision diagnostics, which are
+  // character-keyed until SIM-066 — a threat instance could never satisfy it.
+  checkThreatRejected(
+      [](nlohmann::json &j) { j["assertions"][1]["expect"] = "noPlan"; },
+      "noPlan expectations cannot be observed for threat instance");
+
+  // ... while the same expectation on a character instance still parses.
+  {
+    nlohmann::json document = nlohmann::json::parse(kThreatScenario);
+    document["assertions"][0]["expect"] = "noPlan";
+    const LoadResult load = parseScenarioText(document.dump(), "");
+    REQUIRE(load.ok());
   }
 }

@@ -73,6 +73,11 @@ constexpr ImU32 kRangeCircleColor =
 /// colour story.
 constexpr ImU32 kGroupFearCircleColor =
     IM_COL32(245, 120, 60, 90);
+/// \brief The selected threat's vision-range circle (SIM-106): the threat
+/// glyph's violet at the perception circle's translucency — the same colour
+/// story as the dot, so the circle and the diamond read as one kind.
+constexpr ImU32 kThreatRangeCircleColor =
+    IM_COL32(190, 120, 240, 90);
 constexpr ImU32 kPlanPathColor =
     IM_COL32(225, 130, 210, 220); ///< Selected agent's plan route.
 constexpr ImU32 kPlanArrivalColor =
@@ -412,36 +417,72 @@ void renderViewportPanel(AppState &state) {
         if (state.compiled && !state.bufferDirty) {
           const int room = roomAt(state.buffer, mouseWorld);
           if (room >= 0) {
-            const std::string label =
-                "agent-" + std::to_string(state.session.placements().size());
-            // The selected authored definition (SIM-074); none selected
-            // places from the shared Observer, exactly as before.
-            const std::size_t definition = state.placeDefinitionIndex();
-            const auto placed = state.session.placeAgent(
-                static_cast<std::size_t>(room), mouseWorld, label, definition);
-            if (ok(placed)) {
-              state.selectedAgent =
-                  static_cast<int>(state.session.placements().size()) - 1;
-              // Mutually exclusive: placing auto-selects the agent, clearing
-              // any geometry pick.
-              state.selectedRoom = -1;
-              state.selectedDoor = -1;
-              state.selectedWall = -1;
-              state.statusMessage =
-                  "agent placed in room " + std::to_string(room);
-              if (definition != kNoCharacterDefinition) {
-                state.statusMessage += " - definition " +
-                    state.session.characterDefinitions()[definition].name;
+            if (state.placeAsThreat) {
+              // The threat kind (SIM-106): places from the threat
+              // definition pool. Threats have no shared fallback
+              // definition, so no usable selection refuses the click with
+              // an explanation (the Characters panel's threat section
+              // authors and selects the definitions).
+              const std::size_t definition =
+                  state.placeThreatDefinitionIndex();
+              if (definition == kNoCharacterDefinition) {
+                state.statusMessage =
+                    "select a threat definition first (Characters panel)";
+              } else {
+                const std::string label =
+                    "threat-" +
+                    std::to_string(state.session.placements().size());
+                const auto placed = state.session.placeAgent(
+                    static_cast<std::size_t>(room), mouseWorld, label,
+                    definition, /*asThreat=*/true);
+                if (ok(placed)) {
+                  state.selectedAgent =
+                      static_cast<int>(state.session.placements().size()) - 1;
+                  state.selectedRoom = -1;
+                  state.selectedDoor = -1;
+                  state.selectedWall = -1;
+                  state.statusMessage =
+                      "threat placed in room " + std::to_string(room) +
+                      " - definition " +
+                      state.session.threatDefinitions()[definition].name;
+                } else {
+                  state.statusMessage = "could not place a threat there";
+                }
               }
             } else {
-              // Generic wording: placeAgent can fail for several reasons
-              // (room skipped as invalid, position not strictly interior,
-              // ...) and Status does not carry the cause, so the message
-              // does not pin it to one.
-              state.statusMessage = "could not place an agent there";
+              const std::string label =
+                  "agent-" + std::to_string(state.session.placements().size());
+              // The selected authored definition (SIM-074); none selected
+              // places from the shared Observer, exactly as before.
+              const std::size_t definition = state.placeDefinitionIndex();
+              const auto placed = state.session.placeAgent(
+                  static_cast<std::size_t>(room), mouseWorld, label, definition);
+              if (ok(placed)) {
+                state.selectedAgent =
+                    static_cast<int>(state.session.placements().size()) - 1;
+                // Mutually exclusive: placing auto-selects the agent, clearing
+                // any geometry pick.
+                state.selectedRoom = -1;
+                state.selectedDoor = -1;
+                state.selectedWall = -1;
+                state.statusMessage =
+                    "agent placed in room " + std::to_string(room);
+                if (definition != kNoCharacterDefinition) {
+                  state.statusMessage += " - definition " +
+                      state.session.characterDefinitions()[definition].name;
+                }
+              } else {
+                // Generic wording: placeAgent can fail for several reasons
+                // (room skipped as invalid, position not strictly interior,
+                // ...) and Status does not carry the cause, so the message
+                // does not pin it to one.
+                state.statusMessage = "could not place an agent there";
+              }
             }
           } else {
-            state.statusMessage = "click inside a room to place an agent";
+            state.statusMessage = state.placeAsThreat
+                ? "click inside a room to place a threat"
+                : "click inside a room to place an agent";
           }
         } else {
           state.statusMessage = state.compiled
@@ -850,11 +891,16 @@ void renderViewportPanel(AppState &state) {
 
     // Map each spawned agent's EntityId to its live position so an
     // observation's observer/observed (EntityIds — R1 keeps the record shape
-    // threat-agnostic) can be resolved back to drawable endpoints.
+    // threat-agnostic) can be resolved back to drawable endpoints. Kind-aware
+    // (SIM-106): threats are observation endpoints like any other agent —
+    // the detection story draws its sight-lines through the same map.
     std::map<EntityId, Vec2> positionById;
     for (const AgentPlacement &pl : placements) {
-      if (pl.spawned && pl.character.valid()) {
-        positionById[static_cast<EntityId>(pl.character)] = livePositionOf(pl);
+      const EntityId token =
+          pl.isThreat ? static_cast<EntityId>(pl.threat)
+                      : static_cast<EntityId>(pl.character);
+      if (pl.spawned && token.valid()) {
+        positionById[token] = livePositionOf(pl);
       }
     }
 
@@ -885,30 +931,50 @@ void renderViewportPanel(AppState &state) {
           placements[static_cast<std::size_t>(state.selectedAgent)];
       if (sel.spawned) {
         const ImVec2 selScreen = worldToScreen(livePositionOf(sel));
-        // The effective range: awareness 50 answers kPerceptionRange
-        // bit-exactly (the shipped neutral anchor), so neutral and
-        // Observer agents render exactly as before; an authored awareness
-        // 100 widens the circle to the 13 m the gate actually applies.
-        // The helper's nullopt is unreachable behind the spawned gate (the
-        // registry-dead case the session's own lifecycle never produces
-        // for a spawned placement); answered defensively by drawing no
-        // circle rather than a dressed-up radius. (The group-fear circle
-        // below draws independently of this read — the two circles share
-        // no optional.)
-        if (const auto range = state.session.agentEffectivePerceptionRange(
-                 static_cast<std::size_t>(state.selectedAgent))) {
-          dl->AddCircle(selScreen, *range * cam.zoom, kRangeCircleColor, 48,
-                        1.5f);
+        if (sel.isThreat) {
+          // The threat's own sense range (SIM-106): the vision range its
+          // definition authors, in the threat's violet — the detection
+          // footprint reads spatially. No group-fear circle: threats carry
+          // no fear to influence. Hearing draws no circle: the detection
+          // gate reads vision, so a hearing range has no spatial rule yet
+          // to draw honestly.
+          const auto &threatDefs = state.session.threatDefinitions();
+          if (sel.definition < threatDefs.size() &&
+              !threatDefs[sel.definition].deleted &&
+              threatDefs[sel.definition].senses.vision &&
+              threatDefs[sel.definition].senses.visionRange > 0.0f) {
+            dl->AddCircle(
+                selScreen,
+                static_cast<float>(threatDefs[sel.definition].senses.visionRange) *
+                    cam.zoom,
+                kThreatRangeCircleColor, 48, 1.5f);
+          }
+        } else {
+          // The effective range: awareness 50 answers kPerceptionRange
+          // bit-exactly (the shipped neutral anchor), so neutral and
+          // Observer agents render exactly as before; an authored awareness
+          // 100 widens the circle to the 13 m the gate actually applies.
+          // The helper's nullopt is unreachable behind the spawned gate (the
+          // registry-dead case the session's own lifecycle never produces
+          // for a spawned placement); answered defensively by drawing no
+          // circle rather than a dressed-up radius. (The group-fear circle
+          // below draws independently of this read — the two circles share
+          // no optional.)
+          if (const auto range = state.session.agentEffectivePerceptionRange(
+                   static_cast<std::size_t>(state.selectedAgent))) {
+            dl->AddCircle(selScreen, *range * cam.zoom, kRangeCircleColor, 48,
+                          1.5f);
+          }
+          // The group-fear influence radius — kGroupInfluenceRadiusMetres,
+          // the very distance updateGroupFear reads (same room and within
+          // the radius): the selected agent's fear-influence footprint, so
+          // the group-fear story (SIM-034) reads spatially — who is near
+          // whom when fear spreads. A fixed honest radius from the public
+          // constant, like the perception circle: the footprint of the rule,
+          // shown whether or not the selected agent currently carries fear.
+          dl->AddCircle(selScreen, kGroupInfluenceRadiusMetres * cam.zoom,
+                        kGroupFearCircleColor, 48, 1.5f);
         }
-        // The group-fear influence radius — kGroupInfluenceRadiusMetres,
-        // the very distance updateGroupFear reads (same room and within
-        // the radius): the selected agent's fear-influence footprint, so
-        // the group-fear story (SIM-034) reads spatially — who is near
-        // whom when fear spreads. A fixed honest radius from the public
-        // constant, like the perception circle: the footprint of the rule,
-        // shown whether or not the selected agent currently carries fear.
-        dl->AddCircle(selScreen, kGroupInfluenceRadiusMetres * cam.zoom,
-                      kGroupFearCircleColor, 48, 1.5f);
       }
     }
 
@@ -998,17 +1064,24 @@ void renderViewportPanel(AppState &state) {
           state.selectedAgent < static_cast<int>(placements.size())) {
         const AgentPlacement &sel =
             placements[static_cast<std::size_t>(state.selectedAgent)];
-        if (sel.spawned && sel.character.valid()) {
-          const std::vector<Vec2> route = planRoutePreview(
-              *state.session.world(), state.session.nav(), plan,
-              sel.character);
-          for (std::size_t i = 0; i + 1 < route.size(); ++i) {
-            dl->AddLine(worldToScreen(route[i]), worldToScreen(route[i + 1]),
-                        kPlanPathColor, 2.0f);
-          }
-          if (!route.empty()) {
-            dl->AddCircleFilled(worldToScreen(route.back()), 4.0f,
-                                kPlanArrivalColor);
+        if (sel.spawned) {
+          // Kind-aware (SIM-106): the route preview takes the agent token —
+          // a threat's plan routes through its own token like any other
+          // agent's.
+          const AgentId routeAgent =
+              sel.isThreat ? static_cast<AgentId>(sel.threat)
+                           : static_cast<AgentId>(sel.character);
+          if (routeAgent.valid()) {
+            const std::vector<Vec2> route = planRoutePreview(
+                *state.session.world(), state.session.nav(), plan, routeAgent);
+            for (std::size_t i = 0; i + 1 < route.size(); ++i) {
+              dl->AddLine(worldToScreen(route[i]),
+                          worldToScreen(route[i + 1]), kPlanPathColor, 2.0f);
+            }
+            if (!route.empty()) {
+              dl->AddCircleFilled(worldToScreen(route.back()), 4.0f,
+                                  kPlanArrivalColor);
+            }
           }
         }
       }

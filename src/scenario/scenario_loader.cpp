@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -23,7 +24,7 @@ using json = nlohmann::json;
 
 const std::vector<std::string> kTopLevelKeys = {
     "format", "version", "name", "notes", "seed", "run",
-    "blueprint", "characters", "instances", "assertions"};
+    "blueprint", "characters", "threats", "instances", "assertions"};
 const std::vector<std::string> kRunKeys = {"turnLimit"};
 const std::vector<std::string> kBlueprintKeys = {"file"};
 const std::vector<std::string> kCharacterKeys = {"name", "attributes", "personality"};
@@ -32,8 +33,30 @@ const std::vector<std::string> kAttributeKeys = {
     "leadership"};
 const std::vector<std::string> kPersonalityKeys = {
     "riskPreference", "sociability", "caution", "emotionalStability"};
+// SIM-105: the threats slot. Every section and every key of a threat type is
+// required (the D8 full-explicitness posture the character sets established —
+// no defaulted threat fields in the format).
+const std::vector<std::string> kThreatKeys = {
+    "name", "attributes", "capabilities", "senses", "priorityScales", "attack"};
+const std::vector<std::string> kCapabilityKeys = {
+    "canAttack", "canHide", "canRetreat", "canSearch", "canGuard"};
+const std::vector<std::string> kThreatSenseKeys = {
+    "vision", "visionRange", "hearing", "hearingRange"};
+const std::vector<std::string> kThreatAttackKeys = {"damage", "accuracy"};
+// The priority-scale vocabulary: one key per executable objective type.
+// avoidArea is deliberately absent, exactly as it is absent from the
+// objective-type vocabulary below — the planner has no semantics for it, so a
+// scale for it could never take effect, and the loader refuses the key by
+// name (parseThreat) rather than carrying inert data.
+const std::vector<std::string> kPriorityScaleKeys = {
+    "moveToLocation", "follow", "stay", "investigate",
+    "attack", "retreat", "hide", "searchArea"};
+// A threat instance's state carries health and fatigue only: threats have no
+// PsychologyState (threat.hpp's spawn component set), so a "fear" key on a
+// threat instance is refused by the unknown-field rule below.
+const std::vector<std::string> kThreatStateKeys = {"health", "fatigue"};
 const std::vector<std::string> kInstanceKeys = {
-    "name", "character", "room", "position", "state", "objectives"};
+    "name", "character", "threat", "room", "position", "state", "objectives"};
 const std::vector<std::string> kStateKeys = {"fear", "health", "fatigue"};
 const std::vector<std::string> kObjectiveKeys = {"label", "type", "target"};
 // The executable objective-type vocabulary. The engine's fifth type,
@@ -41,8 +64,11 @@ const std::vector<std::string> kObjectiveKeys = {"label", "type", "target"};
 // (kGoalUnsupported — the objective could never complete or fail
 // observably), so the loader refuses it by name (parseObjective) rather
 // than offering a construct that can never reach an assertable outcome.
+// hide joined in SIM-108: unlike avoidArea it has full planner semantics
+// (the HiddenPredicate and the +kHidden effect, SIM-045), so it satisfies
+// the inclusion logic the exclusion is written around.
 const std::vector<std::string> kObjectiveTypes = {
-    "moveToLocation", "follow", "stay", "investigate"};
+    "moveToLocation", "follow", "stay", "investigate", "hide"};
 const std::vector<std::string> kAssertionKeys = {"check", "instance", "objective", "expect"};
 const std::vector<std::string> kOutcomes = {"completed", "rejected", "planFailed",
                                             "noPlan"};
@@ -151,6 +177,53 @@ bool requireVec2(const json &object, const std::string &key,
   return true;
 }
 
+// A required boolean (SIM-105: the capability and sense flags).
+bool requireBool(const json &object, const std::string &key,
+                 const std::string &where, std::vector<std::string> &errors,
+                 bool &out) {
+  if (!object.contains(key)) {
+    errors.push_back(where + ": missing required field \"" + key + "\"");
+    return false;
+  }
+  const json &value = object[key];
+  if (!value.is_boolean()) {
+    errors.push_back(where + ": \"" + key + "\" must be a boolean");
+    return false;
+  }
+  out = value.get<bool>();
+  return true;
+}
+
+// A required finite number with a lower bound (SIM-105: sense ranges,
+// priority scales, accuracy). The finiteness check is the format's half of
+// the engine's fail-closed mapping — a non-finite value never reaches an
+// arithmetic site; an in-range bound of 0 admits "no such sense" authorship.
+bool requireFiniteNumber(const json &object, const std::string &key, double low,
+                         const std::string &where,
+                         std::vector<std::string> &errors, double &out) {
+  if (!object.contains(key)) {
+    errors.push_back(where + ": missing required field \"" + key + "\"");
+    return false;
+  }
+  const json &value = object[key];
+  if (!value.is_number()) {
+    errors.push_back(where + ": \"" + key + "\" must be a number");
+    return false;
+  }
+  const double raw = value.get<double>();
+  if (!std::isfinite(raw)) {
+    errors.push_back(where + ": \"" + key + "\" must be finite");
+    return false;
+  }
+  if (raw < low) {
+    errors.push_back(where + ": \"" + key + "\" must be >= " +
+                     std::to_string(static_cast<long long>(low)));
+    return false;
+  }
+  out = raw;
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Per-structure parsers. Each fills its struct and appends to `errors`; the
 // caller decides whether the accumulated errors make the load fail.
@@ -214,6 +287,138 @@ CharacterType parseCharacter(const json &value, std::size_t index,
   return character;
 }
 
+// ---------------------------------------------------------------------------
+// SIM-105: the threats slot. The same posture as the character parsers —
+// every section required, every key required, unknown fields refused with the
+// supported vocabulary listed.
+// ---------------------------------------------------------------------------
+
+ThreatCapabilities parseCapabilities(const json &value, const std::string &where,
+                                     std::vector<std::string> &errors) {
+  ThreatCapabilities capabilities;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return capabilities;
+  }
+  rejectUnknown(*object, kCapabilityKeys, where, errors);
+  requireBool(*object, "canAttack", where, errors, capabilities.canAttack);
+  requireBool(*object, "canHide", where, errors, capabilities.canHide);
+  requireBool(*object, "canRetreat", where, errors, capabilities.canRetreat);
+  requireBool(*object, "canSearch", where, errors, capabilities.canSearch);
+  requireBool(*object, "canGuard", where, errors, capabilities.canGuard);
+  return capabilities;
+}
+
+ThreatSenses parseThreatSenses(const json &value, const std::string &where,
+                               std::vector<std::string> &errors) {
+  ThreatSenses senses;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return senses;
+  }
+  rejectUnknown(*object, kThreatSenseKeys, where, errors);
+  requireBool(*object, "vision", where, errors, senses.vision);
+  requireFiniteNumber(*object, "visionRange", 0.0, where, errors, senses.visionRange);
+  requireBool(*object, "hearing", where, errors, senses.hearing);
+  requireFiniteNumber(*object, "hearingRange", 0.0, where, errors, senses.hearingRange);
+  return senses;
+}
+
+ThreatAttack parseThreatAttack(const json &value, const std::string &where,
+                               std::vector<std::string> &errors) {
+  ThreatAttack attack;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return attack;
+  }
+  rejectUnknown(*object, kThreatAttackKeys, where, errors);
+  // Damage is whole condition points; the format enforces the channel's own
+  // bounds (0..100) rather than letting a hand-authored value depend on the
+  // resolution's clamp. Accuracy is a raw fraction with no format-side
+  // range: the engine's hit roll degrades by contract (negatives and NaN
+  // miss; >= 1 always hits), so authors own [0, 1] — the format checks
+  // finiteness only.
+  requireInt(*object, "damage", 0, 100, where, errors, attack.damage);
+  requireFiniteNumber(*object, "accuracy", 0.0, where, errors, attack.accuracy);
+  return attack;
+}
+
+std::map<std::string, double> parsePriorityScales(const json &value,
+                                                  const std::string &where,
+                                                  std::vector<std::string> &errors) {
+  std::map<std::string, double> scales;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return scales;
+  }
+  rejectUnknown(*object, kPriorityScaleKeys, where, errors);
+  // The deferred-by-name rule, one more site: avoidArea is refused exactly as
+  // parseObjective refuses it as an objective type — the planner has no
+  // semantics for it, so its scale could never take effect.
+  if (object->contains("avoidArea")) {
+    errors.push_back(where + ": priority scale \"avoidArea\" is deferred — "
+                     "the planner has no semantics for the objective type; "
+                     "supported: " + join(kPriorityScaleKeys));
+  }
+  for (const std::string &key : kPriorityScaleKeys) {
+    if (!object->contains(key)) {
+      errors.push_back(where + ": missing required priority scale \"" + key + "\"");
+      continue;
+    }
+    // No lower bound: a negative scale passes through to the engine
+    // unvalidated (threat.hpp — SIM-063 owns any future clamp), so the
+    // format's only check is finiteness. -INFINITY is the "no bound" floor.
+    double scale = 0.0;
+    if (requireFiniteNumber(*object, key, -INFINITY, where, errors, scale)) {
+      scales[key] = scale;
+    }
+  }
+  return scales;
+}
+
+ThreatType parseThreat(const json &value, std::size_t index,
+                       std::vector<std::string> &errors) {
+  ThreatType threat;
+  const std::string where = "threats[" + std::to_string(index) + "]";
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return threat;
+  }
+  rejectUnknown(*object, kThreatKeys, where, errors);
+  requireString(*object, "name", where, errors, threat.name);
+  if (object->contains("attributes")) {
+    threat.attributes =
+        parseAttributes((*object)["attributes"], where + ".attributes", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"attributes\"");
+  }
+  if (object->contains("capabilities")) {
+    threat.capabilities =
+        parseCapabilities((*object)["capabilities"], where + ".capabilities", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"capabilities\"");
+  }
+  if (object->contains("senses")) {
+    threat.senses =
+        parseThreatSenses((*object)["senses"], where + ".senses", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"senses\"");
+  }
+  if (object->contains("priorityScales")) {
+    threat.priorityScales =
+        parsePriorityScales((*object)["priorityScales"], where + ".priorityScales", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"priorityScales\"");
+  }
+  if (object->contains("attack")) {
+    threat.attack =
+        parseThreatAttack((*object)["attack"], where + ".attack", errors);
+  } else {
+    errors.push_back(where + ": missing required field \"attack\"");
+  }
+  return threat;
+}
+
 State parseState(const json &value, const std::string &where,
                  std::vector<std::string> &errors) {
   State state;
@@ -228,12 +433,30 @@ State parseState(const json &value, const std::string &where,
   return state;
 }
 
+// A threat instance's state: health and fatigue only. A "fear" key is refused
+// by the unknown-field rule (threats carry no PsychologyState — the key could
+// never be applied), and the supported list names what a threat's state can
+// carry.
+State parseThreatState(const json &value, const std::string &where,
+                       std::vector<std::string> &errors) {
+  State state;
+  const json *object = asObject(value, where, errors);
+  if (object == nullptr) {
+    return state;
+  }
+  rejectUnknown(*object, kThreatStateKeys, where, errors);
+  requireInt(*object, "health", 0, 100, where, errors, state.health);
+  requireInt(*object, "fatigue", 0, 100, where, errors, state.fatigue);
+  return state;
+}
+
 // Maps the objective-type string to the enum; records an error if unknown.
 bool objectiveKindFromString(const std::string &type, ObjectiveKind &out) {
   if (type == "moveToLocation") { out = ObjectiveKind::kMoveToLocation; return true; }
   if (type == "follow") { out = ObjectiveKind::kFollow; return true; }
   if (type == "stay") { out = ObjectiveKind::kStay; return true; }
   if (type == "investigate") { out = ObjectiveKind::kInvestigate; return true; }
+  if (type == "hide") { out = ObjectiveKind::kHide; return true; }
   return false;
 }
 
@@ -241,13 +464,15 @@ bool objectiveKindFromString(const std::string &type, ObjectiveKind &out) {
 // table (objective.hpp), mirrored exactly so a scenario can never load an
 // objective the engine would refuse at insertion (kTargetKindMismatch).
 // moveToLocation takes a room; investigate takes a point; follow takes an
-// instance; stay takes none.
+// instance; stay and hide take none (each carries the empty payload the
+// engine's variant keeps one-alternative-per-type for).
 bool targetPairsWithType(TargetKind kind, ObjectiveKind type) {
   switch (type) {
     case ObjectiveKind::kMoveToLocation: return kind == TargetKind::kRoom;
     case ObjectiveKind::kFollow:         return kind == TargetKind::kInstance;
     case ObjectiveKind::kStay:           return kind == TargetKind::kNone;
     case ObjectiveKind::kInvestigate:    return kind == TargetKind::kPoint;
+    case ObjectiveKind::kHide:           return kind == TargetKind::kNone;
   }
   return false;
 }
@@ -259,6 +484,7 @@ const char *requiredTargetName(ObjectiveKind type) {
     case ObjectiveKind::kFollow:         return "instance";
     case ObjectiveKind::kStay:           return "(no target)";
     case ObjectiveKind::kInvestigate:    return "point";
+    case ObjectiveKind::kHide:           return "(no target)";
   }
   return "?";
 }
@@ -306,8 +532,8 @@ Target parseTarget(const json &value, ObjectiveKind type,
   } else if (hasInstance) {
     target.kind = TargetKind::kInstance;
     requireString(*object, "instance", where, errors, target.instance);
-  } else if (type == ObjectiveKind::kStay) {
-    target.kind = TargetKind::kNone; // stay takes no target.
+  } else if (type == ObjectiveKind::kStay || type == ObjectiveKind::kHide) {
+    target.kind = TargetKind::kNone; // stay and hide take no target.
   } else {
     errors.push_back(where + ": target is empty but required for this objective type");
     return target;
@@ -318,8 +544,10 @@ Target parseTarget(const json &value, ObjectiveKind type,
   // type takes one kind and only one. A looser pairing here would let a
   // scenario load an objective the engine refuses at insertion.
   if (!targetPairsWithType(target.kind, type)) {
-    if (type == ObjectiveKind::kStay) {
-      errors.push_back(where + ": stay takes no target; remove the \"target\" field");
+    if (type == ObjectiveKind::kStay || type == ObjectiveKind::kHide) {
+      errors.push_back(where + ": " +
+                       (type == ObjectiveKind::kStay ? "stay" : "hide") +
+                       " takes no target; remove the \"target\" field");
     } else {
       const char *typeName =
           type == ObjectiveKind::kMoveToLocation ? "moveToLocation"
@@ -379,7 +607,8 @@ Objective parseObjective(const json &value, std::size_t index,
   if (object->contains("target")) {
     objective.target =
         parseTarget((*object)["target"], objective.type, where + ".target", errors);
-  } else if (objective.type != ObjectiveKind::kStay) {
+  } else if (objective.type != ObjectiveKind::kStay &&
+             objective.type != ObjectiveKind::kHide) {
     errors.push_back(where + ": missing required field \"target\"");
   }
   return objective;
@@ -395,14 +624,42 @@ Instance parseInstance(const json &value, std::size_t index,
   }
   rejectUnknown(*object, kInstanceKeys, where, errors);
   requireString(*object, "name", where, errors, instance.name);
-  requireString(*object, "character", where, errors, instance.character);
+
+  // SIM-105: an instance is a threat as much as a character — exactly one of
+  // the two type-pool keys names what it spawns.
+  const bool hasCharacter = object->contains("character");
+  const bool hasThreat = object->contains("threat");
+  const bool threatKind = hasThreat;
+  if (hasCharacter == hasThreat) {
+    errors.push_back(where + ": an instance must name exactly one type — "
+                     "\"character\" XOR \"threat\" (found " +
+                     std::string(hasCharacter && hasThreat ? "both" : "neither") +
+                     ")");
+  } else if (hasCharacter) {
+    requireString(*object, "character", where, errors, instance.character);
+  } else {
+    requireString(*object, "threat", where, errors, instance.threat);
+  }
+
   requireString(*object, "room", where, errors, instance.room);
   requireVec2(*object, "position", where, errors, instance.x, instance.y);
+
+  // State: required for character instances (all three dimensions); optional
+  // for threat instances, which carry health and fatigue only — an omitted
+  // state leaves the spawn defaults in place, a present one is parsed against
+  // the threat key set (a "fear" key is refused there as unknown).
   if (object->contains("state")) {
-    instance.state = parseState((*object)["state"], where + ".state", errors);
-  } else {
+    instance.hasState = true;
+    instance.state = threatKind
+                         ? parseThreatState((*object)["state"], where + ".state", errors)
+                         : parseState((*object)["state"], where + ".state", errors);
+  } else if (!threatKind) {
     errors.push_back(where + ": missing required field \"state\"");
   }
+
+  // Objectives: required (and non-empty) for character instances; optional for
+  // threat instances — threats also self-generate, so an instance may hold no
+  // authored objectives at all. A present array is non-empty either way.
   if (object->contains("objectives") && (*object)["objectives"].is_array()) {
     const json &list = (*object)["objectives"];
     if (list.empty()) {
@@ -412,7 +669,9 @@ Instance parseInstance(const json &value, std::size_t index,
       instance.objectives.push_back(
           parseObjective(list[i], i, errors));
     }
-  } else {
+  } else if (object->contains("objectives")) {
+    errors.push_back(where + ": \"objectives\" must be an array");
+  } else if (!threatKind) {
     errors.push_back(where + ": missing required field \"objectives\" (an array)");
   }
   return instance;
@@ -483,18 +742,45 @@ void validateReferences(const ScenarioDocument &document,
       }
     }
   }
-  for (std::size_t i = 0; i < document.instances.size(); ++i) {
-    const Instance &instance = document.instances[i];
-    bool found = false;
-    for (const CharacterType &character : document.characters) {
-      if (character.name == instance.character) {
-        found = true;
-        break;
+  // SIM-105: threat names unique, in the same pairwise posture.
+  for (std::size_t i = 0; i < document.threats.size(); ++i) {
+    for (std::size_t j = i + 1; j < document.threats.size(); ++j) {
+      if (document.threats[i].name == document.threats[j].name) {
+        errors.push_back("threats: duplicate threat name \"" +
+                         document.threats[i].name + "\"");
       }
     }
-    if (!found) {
-      errors.push_back("instances[" + std::to_string(i) + "]: character \"" +
-                       instance.character + "\" does not match any characters[].name");
+  }
+  for (std::size_t i = 0; i < document.instances.size(); ++i) {
+    const Instance &instance = document.instances[i];
+    // The type-pool reference: a threat instance (SIM-105) references the
+    // threats pool, every other instance the characters pool. A hand-built
+    // document with both pools empty lands in the character branch and is
+    // refused there ("does not match any characters[].name") — fail closed.
+    if (!instance.threat.empty()) {
+      bool found = false;
+      for (const ThreatType &threat : document.threats) {
+        if (threat.name == instance.threat) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        errors.push_back("instances[" + std::to_string(i) + "]: threat \"" +
+                         instance.threat + "\" does not match any threats[].name");
+      }
+    } else {
+      bool found = false;
+      for (const CharacterType &character : document.characters) {
+        if (character.name == instance.character) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        errors.push_back("instances[" + std::to_string(i) + "]: character \"" +
+                         instance.character + "\" does not match any characters[].name");
+      }
     }
     // Instance names unique; objective labels unique within the instance.
     for (std::size_t j = i + 1; j < document.instances.size(); ++j) {
@@ -533,6 +819,18 @@ void validateReferences(const ScenarioDocument &document,
     if (target == nullptr) {
       errors.push_back("assertions[" + std::to_string(i) + "]: instance \"" +
                        assertion.instance + "\" does not match any instances[].name");
+      continue;
+    }
+    // SIM-105: noPlan is refused by name for threat instances, exactly as
+    // avoidArea is refused as an objective type — the verdict is observable
+    // through the decision diagnostics, and the diagnostics store is
+    // character-keyed until SIM-066 (a threat's decision work runs unrecorded,
+    // decision_loop.cpp), so the expectation could never be satisfied.
+    if (assertion.expect == Outcome::kNoPlan && !target->threat.empty()) {
+      errors.push_back("assertions[" + std::to_string(i) +
+                       "]: noPlan expectations cannot be observed for threat "
+                       "instance \"" + target->name + "\" — the decision "
+                       "diagnostics are character-keyed until SIM-066");
       continue;
     }
     bool labelFound = false;
@@ -644,6 +942,22 @@ LoadResult parseScenarioText(const std::string &text, const std::string &sourceP
     }
   } else {
     result.errors.push_back("scenario: missing required field \"characters\" (an array)");
+  }
+
+  // threats (SIM-105, optional): authored threat types. Absent — or an empty
+  // array, which carries the same content — is a character-only scenario;
+  // every file shipped before SIM-105 parses to an empty vector unchanged.
+  // Unlike characters/instances/assertions there is no "at least one" floor:
+  // a scenario is free to author no threats at all.
+  if (object->contains("threats")) {
+    if (!(*object)["threats"].is_array()) {
+      result.errors.push_back("scenario: \"threats\" must be an array");
+    } else {
+      const json &list = (*object)["threats"];
+      for (std::size_t i = 0; i < list.size(); ++i) {
+        result.document.threats.push_back(parseThreat(list[i], i, result.errors));
+      }
+    }
   }
 
   // instances (required, non-empty).

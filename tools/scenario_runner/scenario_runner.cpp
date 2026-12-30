@@ -18,6 +18,7 @@
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/psychology.hpp"
 #include "barricade/world/simulation.hpp"
+#include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include "barricade_editor/editor_buffer.hpp"
@@ -47,8 +48,28 @@ ObjectiveType engineType(ObjectiveKind kind) {
       return ObjectiveType::kStay;
     case ObjectiveKind::kInvestigate:
       return ObjectiveType::kInvestigate;
+    case ObjectiveKind::kHide:
+      return ObjectiveType::kHide;
   }
   return ObjectiveType::kMoveToLocation;
+}
+
+/// Map a format objective-type name onto the engine's ObjectiveType (SIM-105:
+/// the priority-scale vocabulary). \c ObjectiveType::kCount is the sentinel
+/// for a name the table does not know — the loader refuses unknown scale keys,
+/// so this is defense against a hand-built document, and an unknown name keeps
+/// the neutral scale (the loader is the gate).
+ObjectiveType objectiveTypeByName(const std::string &name) {
+  if (name == "moveToLocation") return ObjectiveType::kMoveToLocation;
+  if (name == "follow") return ObjectiveType::kFollow;
+  if (name == "stay") return ObjectiveType::kStay;
+  if (name == "investigate") return ObjectiveType::kInvestigate;
+  if (name == "avoidArea") return ObjectiveType::kAvoidArea;
+  if (name == "attack") return ObjectiveType::kAttack;
+  if (name == "retreat") return ObjectiveType::kRetreat;
+  if (name == "hide") return ObjectiveType::kHide;
+  if (name == "searchArea") return ObjectiveType::kSearchArea;
+  return ObjectiveType::kCount;
 }
 
 }  // namespace
@@ -158,18 +179,77 @@ RunResult runScenario(const ScenarioDocument &document) {
     characterDefs[character.name] = definitionId;
   }
 
+  // -- 5b. Register one threat definition per authored type (SIM-105). ------
+  // The threat analogue of step 5: the scenario's threats[] becomes the
+  // catalog's ThreatDefinition variant, spawnThreat validates against.
+  std::map<std::string, AgentDefinitionId> threatDefs;
+  for (const ThreatType &threat : document.threats) {
+    const std::array<AttributeValue, kAttributeCount> attributeValues = {
+        static_cast<AttributeValue>(threat.attributes.bravery),
+        static_cast<AttributeValue>(threat.attributes.intelligence),
+        static_cast<AttributeValue>(threat.attributes.awareness),
+        static_cast<AttributeValue>(threat.attributes.strength),
+        static_cast<AttributeValue>(threat.attributes.agility),
+        static_cast<AttributeValue>(threat.attributes.stealth),
+        static_cast<AttributeValue>(threat.attributes.leadership)};
+    const auto attributeSet = AttributeSet::tryCreate(attributeValues);
+    if (!attributeSet.has_value()) {
+      result.errors.push_back("threat \"" + threat.name + "\": invalid attribute set");
+      continue;
+    }
+    ThreatProperties properties;
+    properties.attributes = *attributeSet;
+    // Qualified: inside barricade::scenario the document's type-pool structs
+    // (scenario::ThreatCapabilities / scenario::ThreatSenses) shadow the
+    // engine's same-named structs.
+    properties.capabilities = barricade::ThreatCapabilities{
+        threat.capabilities.canAttack, threat.capabilities.canHide,
+        threat.capabilities.canRetreat, threat.capabilities.canSearch,
+        threat.capabilities.canGuard};
+    properties.senses = barricade::ThreatSenses{
+        threat.senses.vision, static_cast<float>(threat.senses.visionRange),
+        threat.senses.hearing, static_cast<float>(threat.senses.hearingRange)};
+    // Priority scales: the neutral factory first, then the authored entries
+    // overwrite their slots. The loader guarantees the key set; an unknown
+    // name on a hand-built document keeps the neutral slot (above).
+    for (const auto &entry : threat.priorityScales) {
+      const ObjectiveType type = objectiveTypeByName(entry.first);
+      if (type != ObjectiveType::kCount) {
+        properties.objectives.priorityScale[static_cast<std::size_t>(type)] =
+            static_cast<float>(entry.second);
+      }
+    }
+    properties.attack = ThreatAttackProperties{
+        static_cast<ConditionValue>(threat.attack.damage),
+        static_cast<float>(threat.attack.accuracy)};
+    AgentDefinitionId definitionId;
+    const ThreatDefinition definition{threat.name, properties};
+    if (!ok(world.catalog().add<ThreatDefinition>(definition, definitionId))) {
+      result.errors.push_back("threat \"" + threat.name + "\": definition registration failed");
+      continue;
+    }
+    threatDefs[threat.name] = definitionId;
+  }
+
   // -- 6. Spawn every instance and seed its state. -------------------------
-  // The bindings (spawned character + label→id per instance) are the
-  // evaluator's evidence; they run parallel to document.instances (SIM-088).
+  // The bindings (spawned agent + label→id per instance) are the evaluator's
+  // evidence; they run parallel to document.instances (SIM-088). Since
+  // SIM-105 an instance is a threat as much as a character: the kind branches
+  // on which type-pool key the instance names, and the binding carries the
+  // agent-domain token (the kind-specific character token rides alongside for
+  // the diagnostics-keyed surfaces).
   std::vector<InstanceBindings> bindings(document.instances.size());
-  std::map<std::string, CharacterId> characterByInstance;
+  std::map<std::string, AgentId> agentByInstance;
 
   for (std::size_t i = 0; i < document.instances.size(); ++i) {
     const Instance &instance = document.instances[i];
-    const auto definitionIt = characterDefs.find(instance.character);
-    if (definitionIt == characterDefs.end()) {
-      result.errors.push_back(
-          "instance \"" + instance.name + "\": unknown character \"" + instance.character + "\"");
+    // The loader enforces exactly-one; a hand-built document that breaks the
+    // invariant is refused here, fail-closed.
+    const bool isThreat = !instance.threat.empty();
+    const bool isCharacter = !instance.character.empty();
+    if (isThreat == isCharacter) {
+      result.errors.push_back("instance \"" + instance.name +
+                              "\": must name exactly one type — character XOR threat");
       continue;
     }
     const auto roomIt = roomByName.find(instance.room);
@@ -178,41 +258,75 @@ RunResult runScenario(const ScenarioDocument &document) {
           "instance \"" + instance.name + "\": unknown room \"" + instance.room + "\"");
       continue;
     }
-    CharacterId character;
     const Vec2 position(static_cast<float>(instance.x), static_cast<float>(instance.y));
-    if (!ok(spawnCharacter(world, definitionIt->second, roomIt->second, position, character))) {
-      result.errors.push_back("instance \"" + instance.name + "\": spawn failed");
-      continue;
+
+    AgentId agent = invalidId<AgentId>();
+    if (isThreat) {
+      const auto definitionIt = threatDefs.find(instance.threat);
+      if (definitionIt == threatDefs.end()) {
+        result.errors.push_back(
+            "instance \"" + instance.name + "\": unknown threat \"" + instance.threat + "\"");
+        continue;
+      }
+      ThreatId threat;
+      if (!ok(spawnThreat(world, definitionIt->second, roomIt->second, position, threat))) {
+        result.errors.push_back("instance \"" + instance.name + "\": spawn failed");
+        continue;
+      }
+      agent = threat;  // The ThreatId upcasts to AgentId.
+    } else {
+      const auto definitionIt = characterDefs.find(instance.character);
+      if (definitionIt == characterDefs.end()) {
+        result.errors.push_back(
+            "instance \"" + instance.name + "\": unknown character \"" + instance.character + "\"");
+        continue;
+      }
+      CharacterId character;
+      if (!ok(spawnCharacter(world, definitionIt->second, roomIt->second, position, character))) {
+        result.errors.push_back("instance \"" + instance.name + "\": spawn failed");
+        continue;
+      }
+      bindings[i].character = character;
+      agent = character;  // The CharacterId upcasts to AgentId.
     }
-    bindings[i].character = character;
-    characterByInstance[instance.name] = character;
+    bindings[i].agent = agent;
+    agentByInstance[instance.name] = agent;
 
     // Seed the initial state. The only write paths are the delta appliers, so
-    // each seeded value is applied as (target - current).
-    if (const PsychologyState *psychology = findPsychologyState(world, character)) {
-      const int delta = instance.state.fear - psychology->get(PsychologyDimension::kFear);
-      if (delta != 0) {
-        applyPsychologyDelta(world, character, PsychologyDimension::kFear, delta);
+    // each seeded value is applied as (target - current). An instance without
+    // an authored state (optional for threats, SIM-105) keeps its spawn
+    // defaults; the fear branch is character-only by its own guard — a threat
+    // carries no PsychologyState (threat.hpp's spawn component set).
+    if (instance.hasState && !isThreat) {
+      if (const PsychologyState *psychology = findPsychologyState(world, bindings[i].character)) {
+        const int delta = instance.state.fear - psychology->get(PsychologyDimension::kFear);
+        if (delta != 0) {
+          applyPsychologyDelta(world, bindings[i].character, PsychologyDimension::kFear, delta);
+        }
       }
     }
-    if (const PhysicalCondition *condition = findPhysicalCondition(world, character)) {
-      const int healthDelta = instance.state.health - condition->get(PhysicalDimension::kHealth);
-      const int fatigueDelta = instance.state.fatigue - condition->get(PhysicalDimension::kFatigue);
-      if (healthDelta != 0) {
-        applyConditionDelta(world, character, PhysicalDimension::kHealth, healthDelta);
-      }
-      if (fatigueDelta != 0) {
-        applyConditionDelta(world, character, PhysicalDimension::kFatigue, fatigueDelta);
+    if (instance.hasState) {
+      if (const PhysicalCondition *condition = findPhysicalCondition(world, agent)) {
+        const int healthDelta = instance.state.health - condition->get(PhysicalDimension::kHealth);
+        const int fatigueDelta = instance.state.fatigue - condition->get(PhysicalDimension::kFatigue);
+        if (healthDelta != 0) {
+          applyConditionDelta(world, agent, PhysicalDimension::kHealth, healthDelta);
+        }
+        if (fatigueDelta != 0) {
+          applyConditionDelta(world, agent, PhysicalDimension::kFatigue, fatigueDelta);
+        }
       }
     }
   }
 
   // -- 7. Insert the given objectives. -------------------------------------
   // Done after every spawn so a follow objective can name an instance that is
-  // already in the world, whatever the declaration order.
+  // already in the world, whatever the declaration order. Since SIM-105 the
+  // owner and the follow-target pool are both agent-domain: a character may
+  // be given a threat to follow, and a threat may hold an authored objective.
   for (std::size_t i = 0; i < document.instances.size(); ++i) {
     const Instance &instance = document.instances[i];
-    if (bindings[i].character == invalidId<CharacterId>()) {
+    if (bindings[i].agent == invalidId<AgentId>()) {
       continue;  // Spawn failed; the error was already recorded.
     }
     for (const Objective &objective : instance.objectives) {
@@ -235,19 +349,24 @@ RunResult runScenario(const ScenarioDocument &document) {
                                     static_cast<float>(objective.target.y))};
           break;
         case TargetKind::kInstance: {
-          const auto targetIt = characterByInstance.find(objective.target.instance);
-          if (targetIt == characterByInstance.end()) {
+          const auto targetIt = agentByInstance.find(objective.target.instance);
+          if (targetIt == agentByInstance.end()) {
             result.errors.push_back(
                 "objective \"" + objective.label + "\": unknown follow target \"" +
                 objective.target.instance + "\"");
             targetOk = false;
           } else {
-            target = EntityTarget{targetIt->second};
+            target = EntityTarget{targetIt->second};  // The AgentId upcasts to EntityId.
           }
           break;
         }
         case TargetKind::kNone:
-          target = StayTarget{};
+          // stay and hide both author as "no target" (the format's kNone),
+          // but the engine keeps one payload type per objective type —
+          // the split rides the objective's own kind (SIM-108).
+          target = objective.type == ObjectiveKind::kHide
+                       ? ObjectiveTarget{HideTarget{}}
+                       : ObjectiveTarget{StayTarget{}};
           break;
       }
       if (!targetOk) {
@@ -258,7 +377,7 @@ RunResult runScenario(const ScenarioDocument &document) {
       definition.type = engineType(objective.type);
       ObjectiveId objectiveId;
       const ObjectiveInsertResult inserted = world.objectives().insertObjective(
-          world, bindings[i].character, definition, target, ObjectiveSource::kPlayer,
+          world, bindings[i].agent, definition, target, ObjectiveSource::kPlayer,
           kPlayerOrderPriority, objectiveId);
       if (inserted != ObjectiveInsertResult::kInserted) {
         result.errors.push_back("objective \"" + objective.label + "\": insertion failed");

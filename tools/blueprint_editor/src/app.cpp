@@ -15,6 +15,7 @@
 
 #include "barricade/core/geometry.hpp"
 #include "barricade/scenario/scenario_loader.hpp"
+#include "barricade/world/concealment.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/physical_condition.hpp"
@@ -76,7 +77,9 @@ constexpr const char *kWindowDecision = "Decision";
 constexpr const char *kWindowTurn = "Turn";
 constexpr const char *kWindowScenario = "Scenario";
 constexpr const char *kWindowState = "State";
-constexpr const char *kWindowCharacters = "Characters";
+constexpr const char *kWindowCharacters =
+    "Characters + Threats"; // The panel authors both kinds' definitions
+                            // (SIM-106); the title says so.
 constexpr const char *kWindowObjectives = "Objectives";
 constexpr const char *kWindowStatus = "Status";
 
@@ -162,11 +165,15 @@ static_assert(std::size(kTraitLabel) == kPersonalityTraitCount,
 // The objective-type vocabulary, in declaration order — shared by the
 // Decision pipeline's config (the combo's items and the target controls'
 // switch) and the play card's issue form (SIM-101), so the runtime type
-// list exists exactly once (the kAttributeLabel discipline above).
+// list exists exactly once (the kAttributeLabel discipline above). hide
+// joined in SIM-108: the format's executable vocabulary gained it, and
+// both surfaces issue the scenario kinds, so the runtime list mirrors
+// the format's minus avoidArea (deferred) — the engine's declaration
+// order keeps avoidArea before hide.
 constexpr ObjectiveType kDecisionObjectiveTypes[] = {
     ObjectiveType::kMoveToLocation, ObjectiveType::kFollow,
     ObjectiveType::kStay,           ObjectiveType::kInvestigate,
-    ObjectiveType::kAvoidArea};
+    ObjectiveType::kAvoidArea,      ObjectiveType::kHide};
 
 /// \brief The definition a placement was placed from, as a display name —
 /// the single placement->definition-name mapping for the editor (the
@@ -183,6 +190,23 @@ const char *characterDefinitionName(
   return p.definition < defs.size() && !defs[p.definition].deleted
              ? defs[p.definition].name.c_str()
              : "?";
+}
+
+/// \brief The definition a placement was placed from, as a display name —
+/// kind-aware (SIM-106): a threat placement reads the threat pool (threats
+/// have no shared fallback, so the sentinel never rides a threat row), a
+/// character placement the character pool with the Observer fallback — the
+/// single placement->definition-name mapping for the kinds, shared by the
+/// Agents list and the State panel's Authored section.
+const char *agentDefinitionName(const SimSession &session,
+                                const AgentPlacement &p) {
+  if (p.isThreat) {
+    const auto &defs = session.threatDefinitions();
+    return p.definition < defs.size() && !defs[p.definition].deleted
+               ? defs[p.definition].name.c_str()
+               : "?";
+  }
+  return characterDefinitionName(session.characterDefinitions(), p);
 }
 
 /// \brief Reset the relationship draft's picks and owner stamps (SIM-076).
@@ -297,11 +321,17 @@ void newScenarioSession(AppState &state) {
   state.selectedWall = -1;
   state.selectedAgent = -1;
   state.selectedDefinition = -1;
+  // Nor the threat definition's selection and draft (SIM-106): the fresh
+  // session's threat pool is empty — a stale index would point at nothing,
+  // and the draft must not outlive the definition it was synced to.
+  state.selectedThreatDefinition = -1;
+  state.threatDefinitionDraftOwner = -1;
   state.seedDraftOwner = -1;
   state.objDraftOwner = -1; // Nor the objectives draft.
   resetRelationshipDraft(state); // Nor the pair draft's picks.
   resetScenarioDraft(state);     // Nor the scenario draft's picks.
   state.placeAgentMode = false;
+  state.placeAsThreat = false;
   // The session-side death — plus the fresh document:
   // beginScenarioAuthoring resets everything else and holds an empty
   // scenario to author onto.
@@ -862,11 +892,17 @@ void loadScenarioFile(AppState &state, const std::string &path) {
   // character the user could then edit (New resets it too; a plain load
   // leaves the list empty, where the bounds-checked accessor fails safe).
   state.selectedDefinition = -1;
+  // Nor the threat definition's selection and draft (SIM-106): the loaded
+  // scenario brought its own threat pool — a stale index would silently
+  // point at an unrelated scenario threat the user could then edit.
+  state.selectedThreatDefinition = -1;
+  state.threatDefinitionDraftOwner = -1;
   state.seedDraftOwner = -1; // The seed draft follows the selection.
   state.objDraftOwner = -1; // Nor the objectives draft.
   resetRelationshipDraft(state); // Nor the pair draft's picks.
   resetScenarioDraft(state); // Nor the scenario draft's picks.
   state.placeAgentMode = false;
+  state.placeAsThreat = false;
   resetPathTool(state);
   resetDecisionView(state); // The new document's picks and snapshots.
   resetScenarioVerdicts(state); // Nor the verdict cache: the fresh scenario
@@ -999,9 +1035,14 @@ void appendPlayLog(AppState &state) {
   // placed-agent labels and the play session's own report's room names.
   std::map<EntityId, std::string> labelById;
   for (const AgentPlacement &p : session.placements()) {
-    if (p.spawned && p.character.valid()) {
-      labelById[static_cast<EntityId>(p.character)] =
-          p.label.empty() ? std::string("<agent>") : p.label;
+    // Kind-aware (SIM-106): both agent kinds ride the map — the threat's
+    // token upcasts to EntityId like the character's, and the M4 events
+    // (ThreatDetected / AttackResolved / SearchResolved) name either kind.
+    const EntityId token =
+        p.isThreat ? static_cast<EntityId>(p.threat)
+                   : static_cast<EntityId>(p.character);
+    if (p.spawned && token.valid()) {
+      labelById[token] = p.label.empty() ? std::string("<agent>") : p.label;
     }
   }
   std::map<RoomId, std::string> nameByRoom;
@@ -1359,9 +1400,14 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
   }
   std::map<EntityId, std::string> labelById;
   for (const AgentPlacement &p : placements) {
-    if (p.spawned && p.character.valid()) {
-      labelById[static_cast<EntityId>(p.character)] =
-          p.label.empty() ? std::string("<agent>") : p.label;
+    // Kind-aware (SIM-106): both agent kinds ride the map — the threat's
+    // token upcasts to EntityId like the character's, and the surfaces
+    // below (follow targets, M4 event lines) name either kind.
+    const EntityId token =
+        p.isThreat ? static_cast<EntityId>(p.threat)
+                   : static_cast<EntityId>(p.character);
+    if (p.spawned && token.valid()) {
+      labelById[token] = p.label.empty() ? std::string("<agent>") : p.label;
     }
   }
 
@@ -1411,13 +1457,19 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
           ImVec2(top.x + avail.x + 4.0f, top.y + ImGui::GetFrameHeight()),
           ImGui::GetColorU32(ImGuiCol_Header), 3.0f);
     }
-    ImGui::Text("%s", pl.label.empty() ? "<agent>" : pl.label.c_str());
+    // The kind tag rides the label (SIM-106): a threat card reads as one.
+    ImGui::Text("%s%s", pl.label.empty() ? "<agent>" : pl.label.c_str(),
+                pl.isThreat ? "  [threat]" : "");
     // The badge — the manager's own query, a one-line predicate (the
     // ticket's wording): the set is null (holds nothing — or not placed:
     // the wrapper answers null for an invalid token) or nothing in it is
-    // eligible. Queried per frame, never cached.
+    // eligible. Queried per frame, never cached. Threats skip the badge
+    // (SIM-106, Q3-A): threats are autonomous — their objectives come
+    // from their definition and generation, not the player's turn, so
+    // "needs objective" (the player's cue) does not apply to them.
     const ObjectiveSet *set = session.holdings(i);
-    const bool needsObjective = set == nullptr || set->eligibleCount() == 0;
+    const bool needsObjective =
+        !pl.isThreat && (set == nullptr || set->eligibleCount() == 0);
     if (needsObjective) {
       ImGui::SameLine();
       // Amber: attention (the player's turn to supply the objective) — not
@@ -1436,7 +1488,13 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
       }
     }
 
-    if (!pl.spawned || !pl.character.valid()) {
+    // The spawn guard is kind-aware (SIM-106): a threat placement spawns
+    // on its own token — the character token stays invalid by
+    // construction, so checking it would read a spawned threat as "not
+    // placed".
+    const EntityId cardToken = pl.isThreat ? static_cast<EntityId>(pl.threat)
+                                           : static_cast<EntityId>(pl.character);
+    if (!pl.spawned || !cardToken.valid()) {
       // Keep-and-flag: the card explains the placement's absence — the
       // same fact the map's red dot carries, never a silently missing card
       // (the State panel's wording: there is no live state to read).
@@ -1450,13 +1508,17 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
     }
 
     // --- Identity: the live room and position ----------------------------------
-    // The room through the world's own character state (the read the map
-    // resolves through); the position through the very helper the map's
-    // dots draw from (agentLivePosition) — the two can never drift apart.
+    // The room through the world's own state (the read the map resolves
+    // through) — kind-aware (SIM-106): a threat's room rides its
+    // AgentState, the character's its CharacterState; the position through
+    // the very helper the map's dots draw from (agentLivePosition) — the
+    // two can never drift apart.
     const char *roomName = "<room>"; // Fail-closed: the id answers nothing.
     if (const WorldState *world = session.world()) {
-      if (const CharacterState *cs = findCharacter(*world, pl.character)) {
-        const auto it = nameByRoom.find(cs->agent.room);
+      const AgentState *agentState =
+          findAgent(*world, cardToken);
+      if (agentState != nullptr) {
+        const auto it = nameByRoom.find(agentState->room);
         if (it != nameByRoom.end()) {
           roomName = it->second.c_str();
         }
@@ -1491,10 +1553,33 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
     // the decision layer's business (the ticket's rule). An Observer agent
     // answers the Observer definition's neutral properties (the readout's
     // documented fallback).
+    //
+    // Kind-aware (SIM-106): a threat carries attributes but no personality
+    // — the readout shows the attributes from the threat definition pool
+    // and says "none" for the personality half, honestly.
     const auto authored = session.agentAuthoredProperties(i);
     ImGui::TextDisabled("%-11s", "Attributes");
     ImGui::SameLine();
-    if (authored.has_value()) {
+    if (pl.isThreat) {
+      const auto &threatDefs = session.threatDefinitions();
+      if (pl.definition < threatDefs.size() &&
+          !threatDefs[pl.definition].deleted) {
+        const ThreatDefinitionSpec &spec = threatDefs[pl.definition];
+        std::string attrs;
+        for (std::size_t a = 0; a < kAttributeCount; ++a) {
+          if (a > 0) {
+            attrs += " · ";
+          }
+          attrs += kAttributeLabel[a];
+          attrs += " ";
+          attrs += std::to_string(
+              static_cast<int>(spec.attributes.get(kAllAttributes[a])));
+        }
+        ImGui::TextWrapped("%s", attrs.c_str());
+      } else {
+        ImGui::TextDisabled("(no threat definition - fail-safe read)");
+      }
+    } else if (authored.has_value()) {
       std::string attrs;
       for (std::size_t a = 0; a < kAttributeCount; ++a) {
         if (a > 0) {
@@ -1510,7 +1595,9 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
     }
     ImGui::TextDisabled("%-11s", "Personality");
     ImGui::SameLine();
-    if (authored.has_value()) {
+    if (pl.isThreat) {
+      ImGui::TextDisabled("(threats have no personality)");
+    } else if (authored.has_value()) {
       std::string traits;
       for (std::size_t t = 0; t < kPersonalityTraitCount; ++t) {
         if (t > 0) {
@@ -1528,7 +1615,10 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
     // --- Psychology: the live fear state (SIM-077's readout) -------------------
     ImGui::TextDisabled("%-11s", "Psychology");
     ImGui::SameLine();
-    if (const auto psych = session.agentPsychology(i)) {
+    if (pl.isThreat) {
+      // The kind's honest answer (SIM-106): threats have no psychology.
+      ImGui::TextDisabled("(threats have no psychology)");
+    } else if (const auto psych = session.agentPsychology(i)) {
       // The value and its fraction: the readout carries both (the State
       // panel's honesty — the shell shows what the helper answers, it does
       // not recompute it).
@@ -1599,7 +1689,15 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
     // cannot collide as one conflicting ID in the shared card-column
     // window — two cards with open forms would otherwise tangle.
     ImGui::PushID(static_cast<int>(i));
-    if (i < state.play.issueForms.size()) {
+    if (pl.isThreat) {
+      // Threat cards are read-only (SIM-106, Q3-A): threats are
+      // autonomous — their objectives come from their definition and
+      // generation, not the player's turn. The player's lever stays with
+      // the characters; the card carries no issuing verb.
+      ImGui::TextDisabled(
+          "(threat - autonomous; objectives come from its definition and "
+          "generation)");
+    } else if (i < state.play.issueForms.size()) {
       AppState::PlayState::IssueForm &form = state.play.issueForms[i];
 
       // Full slots: the manager refuses a fourth (kSlotsFull — no implicit
@@ -1652,7 +1750,9 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
           case ObjectiveType::kFollow: {
             // The ticket's "other spawned placements": never self, never
             // an unspawned index — the combo offers only those, but the
-            // build never trusts the pick alone.
+            // build never trusts the pick alone. The target spans both
+            // agent kinds (SIM-103/106): a threat rides as a follow
+            // target like any other agent.
             if (form.follow < 0 ||
                 form.follow >= static_cast<int>(placements.size()) ||
                 form.follow == static_cast<int>(i)) {
@@ -1661,11 +1761,18 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
             }
             const AgentPlacement &tp =
                 placements[static_cast<std::size_t>(form.follow)];
-            if (!tp.spawned || !tp.character.valid()) {
+            if (!tp.spawned) {
               ok = false;
               return {};
             }
-            return EntityTarget{static_cast<EntityId>(tp.character)};
+            const EntityId targetToken = tp.isThreat
+                                             ? static_cast<EntityId>(tp.threat)
+                                             : static_cast<EntityId>(tp.character);
+            if (!targetToken.valid()) {
+              ok = false;
+              return {};
+            }
+            return EntityTarget{targetToken};
           }
           case ObjectiveType::kStay:
             return StayTarget{};
@@ -1673,6 +1780,8 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
             return PointTarget{Vec2(form.x, form.y)};
           case ObjectiveType::kAvoidArea:
             return AreaTarget{Vec2(form.x, form.y), form.radius};
+          case ObjectiveType::kHide:
+            return HideTarget{}; // SIM-108: no target, like stay.
           case ObjectiveType::kCount:
             break; // Sentinel: never a real type.
           }
@@ -1680,7 +1789,7 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
           return {};
         };
 
-        // --- The type combo (the runtime five, one vocabulary) ---------------
+        // --- The type combo (the runtime six, one vocabulary) -----------------
         const char *typePreview = typeOk
                                       ? objectiveTypeName(kDecisionObjectiveTypes[
                                             static_cast<std::size_t>(form.type)])
@@ -1742,12 +1851,13 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
         }
         case ObjectiveType::kFollow: {
           // "Other spawned placements" (the ticket): self and unspawned
-          // indices never appear. With none to offer, the hint says so —
-          // the pick stays incomplete and Issue stays disabled.
+          // indices never appear; both agent kinds are offered (SIM-103/106
+          // — a threat rides as a follow target like any other agent).
+          // With none to offer, the hint says so — the pick stays
+          // incomplete and Issue stays disabled.
           std::size_t eligible = 0;
           for (std::size_t p = 0; p < placements.size(); ++p) {
-            if (p != i && placements[p].spawned &&
-                placements[p].character.valid()) {
+            if (p != i && placements[p].spawned) {
               ++eligible;
             }
           }
@@ -1762,20 +1872,24 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
           if (hasTarget) {
             const AgentPlacement &p =
                 placements[static_cast<std::size_t>(form.follow)];
-            std::snprintf(preview, sizeof(preview), "%s",
-                          p.label.empty() ? "<agent>" : p.label.c_str());
+            std::snprintf(preview, sizeof(preview), "%s%s",
+                          p.label.empty() ? "<agent>" : p.label.c_str(),
+                          p.isThreat ? " (threat)" : "");
           }
           if (ImGui::BeginCombo("Follow", preview)) {
             for (std::size_t p = 0; p < placements.size(); ++p) {
-              if (p == i || !placements[p].spawned ||
-                  !placements[p].character.valid()) {
-                continue; // Self-follow and the unspawned: never offered.
+              // Self-follow and the unspawned: never offered. Both agent
+              // kinds are offered (SIM-103/106 — a threat rides as a
+              // follow target like any other agent), tagged for the pick.
+              if (p == i || !placements[p].spawned) {
+                continue;
               }
               char label[192];
-              std::snprintf(label, sizeof(label), "%s",
+              std::snprintf(label, sizeof(label), "%s%s",
                             placements[p].label.empty()
                                 ? "<agent>"
-                                : placements[p].label.c_str());
+                                : placements[p].label.c_str(),
+                            placements[p].isThreat ? " (threat)" : "");
               const bool itemSelected = static_cast<int>(p) == form.follow;
               if (ImGui::Selectable(label, itemSelected)) {
                 form.follow = static_cast<int>(p);
@@ -1790,6 +1904,9 @@ void drawPlayCards(AppState &state, const ImVec2 &size) {
         }
         case ObjectiveType::kStay:
           ImGui::TextDisabled("(no target - staying put)");
+          break;
+        case ObjectiveType::kHide:
+          ImGui::TextDisabled("(no target - concealing)"); // SIM-108.
           break;
         case ObjectiveType::kInvestigate:
           // Unbounded drag fields (imgui: equal min/max reads as no
@@ -2021,13 +2138,43 @@ void drawToolbar(AppState &state) {
   // disabled until a clean compile, but not on having agents, so the last
   // turn's log can be cleared without recompiling.
   const bool canPlace = state.compiled && !state.bufferDirty;
-  if (ImGui::Button(state.placeAgentMode ? "Place agent: ON" : "Place agent")) {
+  // The place toggle's label carries the kind (SIM-106): the tool places
+  // characters by default and threats when the kind pick says so.
+  const char *placeLabel = state.placeAsThreat
+                               ? (state.placeAgentMode ? "Place threat: ON"
+                                                       : "Place threat")
+                               : (state.placeAgentMode ? "Place agent: ON"
+                                                       : "Place agent");
+  if (ImGui::Button(placeLabel)) {
     state.placeAgentMode = !state.placeAgentMode;
     state.statusMessage =
         state.placeAgentMode
-            ? (canPlace ? "place agent: click inside a room"
-                        : "place agent: on - Apply & compile to place")
-            : "place agent: off";
+            ? (canPlace
+                   ? (state.placeAsThreat
+                          ? "place threat: click inside a room"
+                          : "place agent: click inside a room")
+                   : (state.placeAsThreat
+                          ? "place threat: on - Apply & compile to place"
+                          : "place agent: on - Apply & compile to place"))
+            : (state.placeAsThreat ? "place threat: off" : "place agent: off");
+  }
+  ImGui::SameLine();
+  // The kind pick (SIM-106): what the place tool places. Threats have no
+  // shared fallback definition, so a threat placement needs a threat
+  // definition selected (the Characters panel's threat section); the
+  // viewport explains the refusal when none is.
+  {
+    const char *kindPreview = state.placeAsThreat ? "Threat" : "Agent";
+    if (ImGui::BeginCombo("Place kind##placeKind", kindPreview)) {
+      const bool agentSelected = !state.placeAsThreat;
+      if (ImGui::Selectable("Agent", agentSelected)) {
+        state.placeAsThreat = false;
+      }
+      if (ImGui::Selectable("Threat", state.placeAsThreat)) {
+        state.placeAsThreat = true;
+      }
+      ImGui::EndCombo();
+    }
   }
   ImGui::SameLine();
   if (!canPlace) {
@@ -2372,11 +2519,15 @@ void drawInspector(AppState &state) {
     const AgentPlacement &agent = state.session.placements()[agentIndex];
 
     char header[200];
+    // The kind rides the header (SIM-106): a threat placement reads
+    // "Threat", a character placement "Agent" — the same word the tool
+    // that placed it used.
+    const char *kindWord = agent.isThreat ? "Threat" : "Agent";
     if (agent.label.empty()) {
-      std::snprintf(header, sizeof(header), "Agent %zu", agentIndex);
+      std::snprintf(header, sizeof(header), "%s %zu", kindWord, agentIndex);
     } else {
-      std::snprintf(header, sizeof(header), "%s (Agent %zu)",
-                    agent.label.c_str(), agentIndex);
+      std::snprintf(header, sizeof(header), "%s (%s %zu)",
+                    agent.label.c_str(), kindWord, agentIndex);
     }
     // Stable node ID (hashed from the first argument) with a dynamic
     // header: TreeNodeEx(header, ...) would re-hash the node on every
@@ -2395,45 +2546,85 @@ void drawInspector(AppState &state) {
         state.session.setPlacementLabel(agentIndex, nameBuf);
       }
 
-      // The character definition this agent spawns from. "Observer
-      // (shared)" is kNoCharacterDefinition; the rest are the live
-      // (non-tombstoned) authored definitions, by name. The placement
-      // carries the session index, so the pick lands at the next Apply &
-      // compile — the live character keeps its spawn-time definition until
-      // then (the catalog is immutable per world).
-      const std::vector<CharacterDefinitionSpec> &defs =
-          state.session.characterDefinitions();
-      std::vector<std::string> optionNames;
-      std::vector<std::size_t> optionDefinitions;
-      optionNames.emplace_back("Observer (shared)");
-      optionDefinitions.push_back(kNoCharacterDefinition);
-      for (std::size_t d = 0; d < defs.size(); ++d) {
-        if (!defs[d].deleted) {
-          optionNames.push_back(defs[d].name);
-          optionDefinitions.push_back(d);
-        }
-      }
-      int currentOption = 0;
-      for (std::size_t i = 0; i < optionDefinitions.size(); ++i) {
-        if (optionDefinitions[i] == agent.definition) {
-          currentOption = static_cast<int>(i);
-          break;
-        }
-      }
-      std::vector<const char *> previews;
-      previews.reserve(optionNames.size());
-      for (const std::string &optionName : optionNames) {
-        previews.push_back(optionName.c_str());
-      }
+      // The definition this agent spawns from. Kind-branched (SIM-106): a
+      // character placement picks from the character pool, "Observer
+      // (shared)" (kNoCharacterDefinition) included; a threat placement
+      // picks from the threat pool, where no shared fallback exists (the
+      // sentinel is refused for threats at placement, so it is never an
+      // option here). The placement carries the session index, so the pick
+      // lands at the next Apply & compile — the live agent keeps its
+      // spawn-time definition until then (the catalog is immutable per
+      // world).
       ImGui::SetNextItemWidth(128);
-      if (ImGui::Combo("Character##agent", &currentOption, previews.data(),
-                       static_cast<int>(previews.size()))) {
-        const Status status = state.session.setPlacementDefinition(
-            agentIndex,
-            optionDefinitions[static_cast<std::size_t>(currentOption)]);
-        state.statusMessage = ok(status)
-            ? "character changed - respawns at the next Apply & compile"
-            : "character change refused";
+      if (agent.isThreat) {
+        const std::vector<ThreatDefinitionSpec> &threatDefs =
+            state.session.threatDefinitions();
+        std::vector<std::string> optionNames;
+        std::vector<std::size_t> optionDefinitions;
+        for (std::size_t d = 0; d < threatDefs.size(); ++d) {
+          if (!threatDefs[d].deleted) {
+            optionNames.push_back(threatDefs[d].name);
+            optionDefinitions.push_back(d);
+          }
+        }
+        int currentOption = 0;
+        for (std::size_t i = 0; i < optionDefinitions.size(); ++i) {
+          if (optionDefinitions[i] == agent.definition) {
+            currentOption = static_cast<int>(i);
+            break;
+          }
+        }
+        std::vector<const char *> previews;
+        previews.reserve(optionNames.size());
+        for (const std::string &optionName : optionNames) {
+          previews.push_back(optionName.c_str());
+        }
+        if (!optionNames.empty() &&
+            ImGui::Combo("Threat##agent", &currentOption, previews.data(),
+                         static_cast<int>(previews.size()))) {
+          const Status status = state.session.setPlacementDefinition(
+              agentIndex,
+              optionDefinitions[static_cast<std::size_t>(currentOption)]);
+          state.statusMessage = ok(status)
+              ? "threat changed - respawns at the next Apply & compile"
+              : "threat change refused";
+        } else if (optionNames.empty()) {
+          ImGui::TextDisabled("(no threat definitions - add one first)");
+        }
+      } else {
+        const std::vector<CharacterDefinitionSpec> &defs =
+            state.session.characterDefinitions();
+        std::vector<std::string> optionNames;
+        std::vector<std::size_t> optionDefinitions;
+        optionNames.emplace_back("Observer (shared)");
+        optionDefinitions.push_back(kNoCharacterDefinition);
+        for (std::size_t d = 0; d < defs.size(); ++d) {
+          if (!defs[d].deleted) {
+            optionNames.push_back(defs[d].name);
+            optionDefinitions.push_back(d);
+          }
+        }
+        int currentOption = 0;
+        for (std::size_t i = 0; i < optionDefinitions.size(); ++i) {
+          if (optionDefinitions[i] == agent.definition) {
+            currentOption = static_cast<int>(i);
+            break;
+          }
+        }
+        std::vector<const char *> previews;
+        previews.reserve(optionNames.size());
+        for (const std::string &optionName : optionNames) {
+          previews.push_back(optionName.c_str());
+        }
+        if (ImGui::Combo("Character##agent", &currentOption, previews.data(),
+                         static_cast<int>(previews.size()))) {
+          const Status status = state.session.setPlacementDefinition(
+              agentIndex,
+              optionDefinitions[static_cast<std::size_t>(currentOption)]);
+          state.statusMessage = ok(status)
+              ? "character changed - respawns at the next Apply & compile"
+              : "character change refused";
+        }
       }
 
       // --- Seed (starting state) ---------------------------------------------
@@ -2454,9 +2645,17 @@ void drawInspector(AppState &state) {
           state.seedDraftFatigue = static_cast<int>(agent.seed.fatigue);
         }
         if (agent.spawned) {
-          ImGui::SetNextItemWidth(160.0f);
-          ImGui::SliderInt("Fear", &state.seedDraftFear, 0, 100);
-          const bool fearActive = ImGui::IsItemActive();
+          // Kind-aware (SIM-106): a threat has no fear — the slider is
+          // hidden and the seed's fear axis stays 0 (seedState refuses a
+          // non-zero fear on a threat placement, honestly).
+          bool fearActive = false;
+          if (!agent.isThreat) {
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SliderInt("Fear", &state.seedDraftFear, 0, 100);
+            fearActive = ImGui::IsItemActive();
+          } else {
+            ImGui::TextDisabled("Fear: n/a (threats have no psychology)");
+          }
           ImGui::SetNextItemWidth(160.0f);
           ImGui::SliderInt("Health", &state.seedDraftHealth, 0, 100);
           const bool healthActive = ImGui::IsItemActive();
@@ -2464,7 +2663,9 @@ void drawInspector(AppState &state) {
           ImGui::SliderInt("Fatigue", &state.seedDraftFatigue, 0, 100);
           const bool fatigueActive = ImGui::IsItemActive();
           const AgentStateSeed draftSeed{
-              static_cast<PsychologyValue>(state.seedDraftFear),
+              agent.isThreat
+                  ? static_cast<PsychologyValue>(0)
+                  : static_cast<PsychologyValue>(state.seedDraftFear),
               static_cast<ConditionValue>(state.seedDraftHealth),
               static_cast<ConditionValue>(state.seedDraftFatigue)};
           // Commit-on-release: while a slider is being dragged (active),
@@ -2506,8 +2707,17 @@ void drawInspector(AppState &state) {
       // module's single write path, applied live) and re-applied at every
       // recompile like seeds.
       if (ImGui::TreeNodeEx("Relationships", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (!agent.spawned || !agent.character.valid() ||
-            state.session.world() == nullptr) {
+        if (agent.isThreat) {
+          // The holder guard (SIM-106): only characters hold
+          // relationships — a threat placement answers the honest "not
+          // applicable", never a dressed-up empty editor. Threats ride as
+          // relationship *targets* (SIM-103 widened the target guard to
+          // agents) — author those from a character's inspector.
+          ImGui::TextDisabled(
+              "(threats do not hold relationships - characters only; a "
+              "character can hold one toward this threat)");
+        } else if (!agent.spawned || !agent.character.valid() ||
+                   state.session.world() == nullptr) {
           // The library's contract: pairs need both sides placed —
           // unspawned endpoints refuse without world contact (SIM-075's
           // strict contract): fix the room, recompile, then author.
@@ -2526,15 +2736,15 @@ void drawInspector(AppState &state) {
 
           // The pick, validated at use time: out of range, the selection
           // itself, or an unspawned placement read as unset (removals
-          // reset the pick outright; this is the belt-and-braces).
+          // reset the pick outright; this is the belt-and-braces). The
+          // target guard spans both agent kinds (SIM-103/106): a threat
+          // rides as a relationship target like any other agent.
           int chosenTarget = -1;
           if (state.relDraftTarget >= 0 &&
               state.relDraftTarget < static_cast<int>(placements.size()) &&
               state.relDraftTarget != state.selectedAgent &&
               placements[static_cast<std::size_t>(state.relDraftTarget)]
-                  .spawned &&
-              placements[static_cast<std::size_t>(state.relDraftTarget)]
-                  .character.valid()) {
+                  .spawned) {
             chosenTarget = state.relDraftTarget;
           }
           char targetPreview[192];
@@ -2544,15 +2754,17 @@ void drawInspector(AppState &state) {
                                   static_cast<std::size_t>(chosenTarget))
                             : "(choose target)");
           if (ImGui::BeginCombo("Target##agentRel", targetPreview)) {
-            // Every other placed agent: the library's strict contract needs
-            // both endpoints placed, so unspawned placements are not offered
-            // (and a self-pair never is).
+            // Every other placed agent, both kinds (SIM-103/106): the
+            // library's strict contract needs both endpoints placed, so
+            // unspawned placements are not offered (and a self-pair never
+            // is). The holder stays a character (the panel's guard above);
+            // the target spans characters and threats alike.
             for (std::size_t i = 0; i < placements.size(); ++i) {
               if (static_cast<int>(i) == state.selectedAgent) {
                 continue;
               }
               const AgentPlacement &p = placements[i];
-              if (!p.spawned || !p.character.valid()) {
+              if (!p.spawned) {
                 continue;
               }
               const bool itemSelected =
@@ -2663,8 +2875,10 @@ void drawInspector(AppState &state) {
 
       // The destructive action, next to the rest of the agent's editing
       // surface (moved here from the Perception panel): removes the
-      // placement and drops every draft keyed to the freed index.
-      if (ImGui::Button("Delete selected agent")) {
+      // placement and drops every draft keyed to the freed index. The
+      // label carries the kind (SIM-106).
+      if (ImGui::Button(agent.isThreat ? "Delete selected threat"
+                                       : "Delete selected agent")) {
         state.session.removeAgent(agentIndex);
         state.selectedAgent = -1;
         state.seedDraftOwner = -1; // The freed index is reusable; drop the draft.
@@ -2952,11 +3166,16 @@ void drawModals(AppState &state) {
         state.selectedWall = -1;
         state.selectedAgent = -1;
         state.selectedDefinition = -1;
+        // Nor the threat definition's selection and draft (SIM-106): New
+        // drops the threat pool with the world (session.reset).
+        state.selectedThreatDefinition = -1;
+        state.threatDefinitionDraftOwner = -1;
         state.seedDraftOwner = -1;
         state.objDraftOwner = -1; // Nor the objectives draft.
         resetRelationshipDraft(state); // Nor the pair draft's picks.
         resetScenarioDraft(state); // Nor the scenario draft's picks.
         state.placeAgentMode = false;
+        state.placeAsThreat = false;
         state.session.reset(); // Agents and authored definitions are
                                // transient; New drops them with the world.
         resetPathTool(state);
@@ -3190,12 +3409,15 @@ void drawModals(AppState &state) {
 
 /// \brief Display name for an \c ObservationKind — the log's "reason" field.
 /// Shell-local: it is presentation, not logic, and the enum is closed and
-/// append-only, so the fall-through future-proofs kinds added with
-/// SIM-039/040 (they read "unknown" until given a name here).
+/// append-only, so the fall-through future-proofs kinds added later (they
+/// read "unknown" until given a name here). SIM-040's hearing kind is named
+/// (SIM-106): threat hearing observations read as hearing, not "unknown".
 const char *observationKindName(ObservationKind kind) {
   switch (kind) {
   case ObservationKind::kSameRoom:
     return "same room";
+  case ObservationKind::kHearing:
+    return "hearing"; // SIM-040 D2: same-room hearing, no sightline needed.
   case ObservationKind::kCount:
     break; // Sentinel: never carried by a real observation.
   }
@@ -3275,6 +3497,17 @@ const char *objectiveTypeName(ObjectiveType type) {
       return "investigate";
     case ObjectiveType::kAvoidArea:
       return "avoid area";
+    // The M4 types (SIM-044/045): threats generate these autonomously,
+    // so the Decision panel's candidate rows, the why-log's collection
+    // rows and the play cards' holdings read them verbatim (SIM-106).
+    case ObjectiveType::kAttack:
+      return "attack";
+    case ObjectiveType::kRetreat:
+      return "retreat";
+    case ObjectiveType::kHide:
+      return "hide";
+    case ObjectiveType::kSearchArea:
+      return "search area";
     case ObjectiveType::kCount:
       break; // Sentinel: never a real type; fail closed to "unknown".
   }
@@ -3413,6 +3646,25 @@ const char *generationRuleName(GenerationRuleId rule) {
   switch (rule) {
     case GenerationRuleId::kRemainWithGroup:
       return "remain with group";
+    // The threat rules (SIM-042/044/045): named so a threat's pooled
+    // candidates read as rules, not "unknown" (SIM-106 — the Decision
+    // panel's and why-log's generation rows show these verbatim).
+    case GenerationRuleId::kPursueTarget:
+      return "pursue target";
+    case GenerationRuleId::kInvestigateDisturbance:
+      return "investigate disturbance";
+    case GenerationRuleId::kSearchLastKnown:
+      return "search last known";
+    case GenerationRuleId::kGuardLocation:
+      return "guard location";
+    case GenerationRuleId::kAttackTarget:
+      return "attack target";
+    case GenerationRuleId::kRetreatTarget:
+      return "retreat from target";
+    case GenerationRuleId::kSearchHidden:
+      return "search hidden";
+    case GenerationRuleId::kHideSelf:
+      return "hide self";
     case GenerationRuleId::kCount:
       break; // Sentinel: never a real rule.
   }
@@ -3433,6 +3685,14 @@ const char *actionKindName(ActionKind kind) {
       return "follow";
     case ActionKind::kStop:
       return "stop";
+    // The M4 kinds (SIM-044/045): named so the attack/hide/search beats
+    // read in the turn log and the play window's action log (SIM-106).
+    case ActionKind::kAttack:
+      return "attack";
+    case ActionKind::kHide:
+      return "hide";
+    case ActionKind::kSearch:
+      return "search";
     case ActionKind::kCount:
       break; // Sentinel: never a real kind.
   }
@@ -3514,6 +3774,20 @@ const char *planFailureReasonName(PlanFailureReason reason) {
   return "unknown"; // Fail-closed.
 }
 
+/// \brief The search outcome's name (SIM-045/106) — the M4 search line's
+/// sub-reason table (the planFailureReasonName pattern).
+const char *searchOutcomeReasonName(SearchOutcomeReason reason) {
+  switch (reason) {
+    case SearchOutcomeReason::kFound:
+      return "found";
+    case SearchOutcomeReason::kNoConcealed:
+      return "no concealed contender";
+    case SearchOutcomeReason::kMissed:
+      return "missed";
+  }
+  return "unknown"; // Fail-closed.
+}
+
 const char *actionInterruptReasonName(ActionInterruptReason reason) {
   switch (reason) {
     case ActionInterruptReason::kExplicit:
@@ -3540,6 +3814,8 @@ const char *actionFailureReasonName(ActionFailureReason reason) {
       return "door transition rejected";
     case ActionFailureReason::kMovementInterrupted:
       return "movement interrupted";
+    case ActionFailureReason::kTargetUnavailable:
+      return "target unavailable"; // SIM-044 D8: the world moved under the swing.
   }
   return "unknown"; // Fail-closed.
 }
@@ -3747,6 +4023,30 @@ std::string formatTurnEvent(const TurnEventCollector::Entry &entry,
     text = std::string(labelOf(e->holder)) + " -> " + labelOf(e->target) +
            ": " + relationshipDimensionName(e->dimension) + " " +
            std::to_string(e->before) + " -> " + std::to_string(e->after);
+  } else if (const ThreatDetected *e =
+                 std::get_if<ThreatDetected>(&entry.event)) {
+    // The M4 detection line (SIM-106): the threat spotted the observer —
+    // both sides named (the payload's kinds differ; the label map is the
+    // agent domain, so either token resolves through it).
+    text = std::string(labelOf(e->threat)) + " detected " +
+           labelOf(e->observer);
+  } else if (const AttackResolved *e =
+                 std::get_if<AttackResolved>(&entry.event)) {
+    // The M4 attack line: hit and miss both read (the resolution is the
+    // event; the damage rides only on a hit — a miss deals none).
+    text = std::string(labelOf(e->attacker)) +
+           (e->hit ? " attacked " : " missed ") + labelOf(e->target) +
+           (e->hit ? " (" + std::to_string(e->damage) + " damage)" : "");
+  } else if (const SearchResolved *e =
+                 std::get_if<SearchResolved>(&entry.event)) {
+    // The M4 search line: every outcome publishes (the search resolved;
+    // the outcome says how). A kNoConcealed payload carries the invalid
+    // target marker — the line names the searcher and the outcome only.
+    text = std::string(labelOf(e->searcher)) + " searched (" +
+           searchOutcomeReasonName(e->outcome) + ")" +
+           (e->outcome == SearchOutcomeReason::kNoConcealed
+                ? ""
+                : std::string(" - ") + labelOf(e->target));
   } else {
     text = "<event>";
   }
@@ -3774,6 +4074,9 @@ std::string objectiveTargetText(
   }
   if (std::get_if<StayTarget>(&target) != nullptr) {
     return "stay put";
+  }
+  if (std::get_if<HideTarget>(&target) != nullptr) {
+    return "conceal"; // SIM-108: hide's empty payload, like stay's.
   }
   if (const PointTarget *t = std::get_if<PointTarget>(&target)) {
     char buf[64];
@@ -3824,6 +4127,8 @@ const char *scenarioObjectiveKindName(scenario::ObjectiveKind kind) {
     return "stay";
   case scenario::ObjectiveKind::kInvestigate:
     return "investigate";
+  case scenario::ObjectiveKind::kHide:
+    return "hide";
   }
   return "?"; // Fail-closed.
 }
@@ -3840,6 +4145,11 @@ const char *scenarioObjectiveKindName(scenario::ObjectiveKind kind) {
 // apply at the next Apply & compile, like every other authoring change.
 // ---------------------------------------------------------------------------
 
+/// \brief Forward declaration (SIM-106): the threat definitions section
+/// lives after the character editor in this file; both selection paths of
+/// the Characters panel reach it.
+void drawThreatDefinitionsSection(AppState &state);
+
 void drawCharactersPanel(AppState &state) {
   // The attribute/trait display labels are file-scope now (the Characters
   // panel and the State panel share them — see kAttributeLabel above).
@@ -3848,9 +4158,10 @@ void drawCharactersPanel(AppState &state) {
 
   ImGui::TextDisabled(
       "Authored character definitions - session state (never serialised).\n"
-      "Place agent places the selected definition; none selected places the\n"
-      "shared Observer. Definitions and edits apply at the next Apply &\n"
-      "compile - placed agents respawn from the edited definition.");
+      "Place agent (kind pick: Agent) places the selected definition; none\n"
+      "selected places the shared Observer. Definitions and edits apply at\n"
+      "the next Apply & compile - placed agents respawn from the edited\n"
+      "definition. Threat definitions live below (SIM-106).");
 
   // --- Selection resolution + draft sync ----------------------------------
   // Tombstoned and stale indices resolve to "none" (the Observer fallback),
@@ -3934,7 +4245,11 @@ void drawCharactersPanel(AppState &state) {
 
   // --- Editor (selected definition) ------------------------------------------
   if (sel < 0) {
-    ImGui::TextDisabled("(select a definition to edit)");
+    ImGui::TextDisabled("(select a character definition to edit)");
+    // The threat section rides below even with no character selected (the
+    // two kinds author side by side; SIM-106).
+    ImGui::Separator();
+    drawThreatDefinitionsSection(state);
     return;
   }
   ImGui::Separator();
@@ -4019,6 +4334,259 @@ void drawCharactersPanel(AppState &state) {
           "definition in use - remove or re-place its agents first";
     }
   }
+
+  ImGui::Separator();
+  drawThreatDefinitionsSection(state);
+}
+
+/// \brief The threat definitions section of the Characters panel (SIM-106).
+///
+/// The threat analogue of the character trio above, for the second agent
+/// kind: author, edit and delete the threat definitions the Place-threat
+/// tool places from. Same discipline throughout — the session is the
+/// validated source of truth, the draft absorbs typed values between frames
+/// and writes through \c updateThreatDefinition when it differs (a
+/// rejection leaves the session's copy untouched and says why), deletion
+/// refuses while in use, and edits land at the next Apply & compile.
+///
+/// The widget set mirrors the definition's fields: name, the seven
+/// attributes, the five capability flags, the two senses with their ranges,
+/// the eight runnable priority scales (kAvoidArea's slot stays neutral —
+/// the format refuses that scale by name) and the attack's damage and
+/// accuracy.
+void drawThreatDefinitionsSection(AppState &state) {
+  const auto &defs = state.session.threatDefinitions();
+
+  ImGui::Text("Threat definitions (SIM-106)");
+  ImGui::TextDisabled(
+      "Authored threat definitions - session state (never serialised).\n"
+      "Place threat (kind pick: Threat) places the selected definition -\n"
+      "threats have no shared fallback. Definitions and edits apply at the\n"
+      "next Apply & compile - placed threats respawn from the edit.");
+
+  // --- Selection resolution + draft sync (the character trio's shape) --------
+  int sel = state.selectedThreatDefinition;
+  if (sel < 0 || static_cast<std::size_t>(sel) >= defs.size() ||
+      defs[static_cast<std::size_t>(sel)].deleted) {
+    sel = -1;
+    state.selectedThreatDefinition = -1;
+  }
+  if (sel != state.threatDefinitionDraftOwner) {
+    state.threatDefinitionDraftOwner = sel;
+    if (sel >= 0) {
+      const ThreatDefinitionSpec &spec =
+          defs[static_cast<std::size_t>(sel)];
+      state.threatDefinitionDraftName = spec.name;
+      for (std::size_t i = 0; i < kAttributeCount; ++i) {
+        state.threatDefinitionDraftAttributes[i] =
+            static_cast<int>(spec.attributes.get(kAllAttributes[i]));
+      }
+      state.threatDefinitionDraftCanAttack = spec.capabilities.canAttack;
+      state.threatDefinitionDraftCanHide = spec.capabilities.canHide;
+      state.threatDefinitionDraftCanRetreat = spec.capabilities.canRetreat;
+      state.threatDefinitionDraftCanSearch = spec.capabilities.canSearch;
+      state.threatDefinitionDraftCanGuard = spec.capabilities.canGuard;
+      state.threatDefinitionDraftVision = spec.senses.vision;
+      state.threatDefinitionDraftVisionRange = spec.senses.visionRange;
+      state.threatDefinitionDraftHearing = spec.senses.hearing;
+      state.threatDefinitionDraftHearingRange = spec.senses.hearingRange;
+      state.threatDefinitionDraftPriorityScale = spec.priorityScale;
+      state.threatDefinitionDraftDamage = spec.attack.damage;
+      state.threatDefinitionDraftAccuracy = spec.attack.accuracy;
+    } else {
+      state.threatDefinitionDraftName.clear();
+    }
+  }
+
+  // --- Add -------------------------------------------------------------------
+  if (ImGui::Button("Add threat definition")) {
+    // "threat-N" over the live definitions (tombstones excluded; names are
+    // diagnostic labels and duplicates are allowed). New definitions start
+    // neutral — the widgets below author them.
+    std::size_t live = 0;
+    for (const ThreatDefinitionSpec &d : defs) {
+      live += d.deleted ? 0 : 1;
+    }
+    std::array<AttributeValue, kAttributeCount> neutralAttrs{};
+    neutralAttrs.fill(kNeutralAttributeValue);
+    if (const auto index = state.session.addThreatDefinition(
+            "threat-" + std::to_string(live), neutralAttrs,
+            ThreatCapabilities{}, ThreatSenses{},
+            makeNeutralPriorityScale(), ThreatAttackProperties{})) {
+      state.selectedThreatDefinition = static_cast<int>(*index);
+      state.threatDefinitionDraftOwner = -1; // Force the draft resync.
+      state.statusMessage =
+          "threat definition added - Apply & compile to place from it";
+    } else {
+      state.statusMessage = "threat definition rejected";
+    }
+  }
+
+  // --- List -------------------------------------------------------------------
+  ImGui::Separator();
+  bool anyLive = false;
+  for (const ThreatDefinitionSpec &d : defs) {
+    anyLive = anyLive || !d.deleted;
+  }
+  if (!anyLive) {
+    ImGui::TextDisabled("(no threat definitions yet - add one to place "
+                        "threats)");
+  }
+  for (std::size_t i = 0; i < defs.size(); ++i) {
+    const ThreatDefinitionSpec &spec = defs[i];
+    if (spec.deleted) {
+      continue; // Tombstoned: hidden (the slot stays for index stability).
+    }
+    const bool selected = static_cast<int>(i) == sel;
+    const std::size_t uses = state.session.threatDefinitionUseCount(i);
+    char label[256];
+    std::snprintf(label, sizeof(label), "%s - %zu threat(s)%s",
+                  spec.name.c_str(), uses, uses == 0 ? "" : "  [in use]");
+    if (ImGui::Selectable(label, selected)) {
+      state.selectedThreatDefinition = selected ? -1 : static_cast<int>(i);
+    }
+  }
+
+  // --- Editor (selected definition) ---------------------------------------------
+  if (sel < 0) {
+    ImGui::TextDisabled("(select a threat definition to edit)");
+    return;
+  }
+  ImGui::Separator();
+  char nameBuf[128];
+  std::snprintf(nameBuf, sizeof(nameBuf), "%s",
+                state.threatDefinitionDraftName.c_str());
+  if (ImGui::InputText("Name##threat", nameBuf, IM_ARRAYSIZE(nameBuf))) {
+    state.threatDefinitionDraftName = nameBuf;
+  }
+
+  ImGui::Text("Attributes (0-100)");
+  for (std::size_t i = 0; i < kAttributeCount; ++i) {
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::SliderInt(kAttributeLabel[i],
+                     &state.threatDefinitionDraftAttributes[i],
+                     static_cast<int>(kMinAttributeValue),
+                     static_cast<int>(kMaxAttributeValue));
+  }
+
+  ImGui::Text("Capabilities");
+  ImGui::Checkbox("Can attack", &state.threatDefinitionDraftCanAttack);
+  ImGui::Checkbox("Can hide", &state.threatDefinitionDraftCanHide);
+  ImGui::Checkbox("Can retreat", &state.threatDefinitionDraftCanRetreat);
+  ImGui::Checkbox("Can search", &state.threatDefinitionDraftCanSearch);
+  ImGui::Checkbox("Can guard", &state.threatDefinitionDraftCanGuard);
+
+  ImGui::Text("Senses");
+  ImGui::Checkbox("Vision", &state.threatDefinitionDraftVision);
+  ImGui::SetNextItemWidth(160.0f);
+  ImGui::DragFloat("Vision range (m)",
+                   &state.threatDefinitionDraftVisionRange, 0.5f, 0.0f,
+                   100.0f, "%.1f");
+  ImGui::Checkbox("Hearing", &state.threatDefinitionDraftHearing);
+  ImGui::SetNextItemWidth(160.0f);
+  ImGui::DragFloat("Hearing range (m)",
+                   &state.threatDefinitionDraftHearingRange, 0.5f, 0.0f,
+                   100.0f, "%.1f");
+
+  // The eight runnable priority scales (kAvoidArea's slot is never edited
+  // and never exported — the format refuses that scale by name; it stays
+  // at the neutral value).
+  ImGui::Text("Priority scales (per objective type)");
+  for (int t = 0; t < static_cast<int>(ObjectiveType::kCount); ++t) {
+    const auto type = static_cast<ObjectiveType>(t);
+    if (type == ObjectiveType::kAvoidArea) {
+      continue;
+    }
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::DragFloat(
+        objectiveTypeName(type),
+        &state.threatDefinitionDraftPriorityScale[static_cast<std::size_t>(t)],
+        0.05f, 0.0f, 2.0f, "%.2f");
+  }
+
+  ImGui::Text("Attack");
+  ImGui::SetNextItemWidth(160.0f);
+  ImGui::DragInt("Damage (0-100)", &state.threatDefinitionDraftDamage, 1, 0,
+                 100);
+  ImGui::SetNextItemWidth(160.0f);
+  ImGui::DragFloat("Accuracy (0-1)", &state.threatDefinitionDraftAccuracy,
+                   0.05f, 0.0f, 1.0f, "%.2f");
+
+  // --- Write-through (the character trio's shape) --------------------------------
+  const ThreatDefinitionSpec &spec = defs[static_cast<std::size_t>(sel)];
+  std::array<AttributeValue, kAttributeCount> attrs{};
+  for (std::size_t i = 0; i < kAttributeCount; ++i) {
+    attrs[i] =
+        static_cast<AttributeValue>(state.threatDefinitionDraftAttributes[i]);
+  }
+  ThreatCapabilities caps{};
+  caps.canAttack = state.threatDefinitionDraftCanAttack;
+  caps.canHide = state.threatDefinitionDraftCanHide;
+  caps.canRetreat = state.threatDefinitionDraftCanRetreat;
+  caps.canSearch = state.threatDefinitionDraftCanSearch;
+  caps.canGuard = state.threatDefinitionDraftCanGuard;
+  ThreatSenses senses{};
+  senses.vision = state.threatDefinitionDraftVision;
+  senses.visionRange = state.threatDefinitionDraftVisionRange;
+  senses.hearing = state.threatDefinitionDraftHearing;
+  senses.hearingRange = state.threatDefinitionDraftHearingRange;
+  ThreatAttackProperties attack{};
+  attack.damage = static_cast<ConditionValue>(state.threatDefinitionDraftDamage);
+  attack.accuracy = state.threatDefinitionDraftAccuracy;
+
+  bool draftDiffers = state.threatDefinitionDraftName != spec.name;
+  for (std::size_t i = 0; i < kAttributeCount && !draftDiffers; ++i) {
+    draftDiffers = attrs[i] != spec.attributes.get(kAllAttributes[i]);
+  }
+  draftDiffers = draftDiffers || caps.canAttack != spec.capabilities.canAttack ||
+                 caps.canHide != spec.capabilities.canHide ||
+                 caps.canRetreat != spec.capabilities.canRetreat ||
+                 caps.canSearch != spec.capabilities.canSearch ||
+                 caps.canGuard != spec.capabilities.canGuard;
+  draftDiffers = draftDiffers || senses.vision != spec.senses.vision ||
+                 senses.visionRange != spec.senses.visionRange ||
+                 senses.hearing != spec.senses.hearing ||
+                 senses.hearingRange != spec.senses.hearingRange;
+  draftDiffers =
+      draftDiffers ||
+      state.threatDefinitionDraftPriorityScale != spec.priorityScale;
+  draftDiffers = draftDiffers || attack.damage != spec.attack.damage ||
+                 attack.accuracy != spec.attack.accuracy;
+  if (draftDiffers &&
+      !state.session.updateThreatDefinition(
+          static_cast<std::size_t>(sel), state.threatDefinitionDraftName,
+          attrs, caps, senses, state.threatDefinitionDraftPriorityScale,
+          attack)) {
+    state.statusMessage =
+        "threat definition not updated - check the name, attributes, sense "
+        "ranges, priority scales and attack values";
+  }
+
+  // Delete — the session refuses while in use (the guard lives there); the
+  // button is disabled up front so the refusal is rare, not routine.
+  const std::size_t uses =
+      state.session.threatDefinitionUseCount(static_cast<std::size_t>(sel));
+  if (uses != 0) {
+    ImGui::BeginDisabled();
+  }
+  const bool removeClicked = ImGui::Button("Delete threat definition");
+  if (uses != 0) {
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("in use by %zu threat(s) - remove or re-place them "
+                        "first",
+                        uses);
+  }
+  if (removeClicked) {
+    if (ok(state.session.removeThreatDefinition(
+            static_cast<std::size_t>(sel)))) {
+      state.selectedThreatDefinition = -1;
+      state.threatDefinitionDraftOwner = -1;
+      state.statusMessage = "threat definition removed";
+    } else {
+      state.statusMessage =
+          "threat definition in use - remove or re-place its threats first";
+    }
+  }
 }
 
 void drawPerceptionPanel(AppState &state) {
@@ -4045,9 +4613,14 @@ void drawPerceptionPanel(AppState &state) {
   // to it. Room names come from the compiled blueprint.
   std::map<EntityId, std::string> labelById;
   for (const AgentPlacement &p : placements) {
-    if (p.spawned && p.character.valid()) {
-      labelById[static_cast<EntityId>(p.character)] =
-          p.label.empty() ? std::string("<agent>") : p.label;
+    // Kind-aware (SIM-106): both agent kinds ride the map — the threat's
+    // token upcasts to EntityId like the character's, and the surfaces
+    // below (follow targets, M4 event lines) name either kind.
+    const EntityId token =
+        p.isThreat ? static_cast<EntityId>(p.threat)
+                   : static_cast<EntityId>(p.character);
+    if (p.spawned && token.valid()) {
+      labelById[token] = p.label.empty() ? std::string("<agent>") : p.label;
     }
   }
   std::map<RoomId, std::string> nameByRoom;
@@ -4068,15 +4641,17 @@ void drawPerceptionPanel(AppState &state) {
     // The definition each agent was placed from (SIM-074): the shared
     // Observer is the fallback; a stale or tombstoned index reads as "?"
     // (deletion refuses while in use, so it should not occur). The naming
-    // is file-scope now — the State panel's Authored section shares it.
+    // is file-scope now — the State panel's Authored section shares it —
+    // and kind-aware (SIM-106): a threat row reads the threat pool and
+    // carries the kind tag.
     for (std::size_t i = 0; i < placements.size(); ++i) {
       const AgentPlacement &p = placements[i];
       const bool selected = static_cast<int>(i) == state.selectedAgent;
       char label[192];
-      std::snprintf(label, sizeof(label), "%s (%s)%s",
+      std::snprintf(label, sizeof(label), "%s (%s%s)%s",
                     p.label.empty() ? "<agent>" : p.label.c_str(),
-                    characterDefinitionName(state.session.characterDefinitions(),
-                                            p),
+                    agentDefinitionName(state.session, p),
+                    p.isThreat ? ", threat" : "",
                     p.spawned ? "" : "  [not placed]");
       if (ImGui::Selectable(label, selected)) {
         state.selectedAgent = selected ? -1 : static_cast<int>(i);
@@ -4129,21 +4704,31 @@ void drawPerceptionPanel(AppState &state) {
       const AgentPlacement &sel =
           placements[static_cast<std::size_t>(state.selectedAgent)];
       // Spec vs. live: the spec is the spawn definition; the live readout is
-      // the character's current world state (turns move it). After a crossing
-      // the two differ — showing both is the point.
-      if (sel.spawned && sel.character.valid() &&
-          state.session.world() != nullptr) {
-        if (const CharacterState *cs =
-                findCharacter(*state.session.world(), sel.character)) {
-          const MovementState *ms =
-              findMovement(*state.session.world(), sel.character);
-          ImGui::TextDisabled("    live: (%.1f, %.1f) in %s · %s",
-                              cs->agent.position.x, cs->agent.position.y,
-                              roomNameOf(cs->agent.room),
-                              ms != nullptr &&
-                                          ms->status == MovementStatus::kMoving
-                                  ? "moving"
-                                  : "idle");
+      // the agent's current world state (turns move it). After a crossing
+      // the two differ — showing both is the point. Kind-aware (SIM-106):
+      // both kinds carry an AgentState and a MovementState — the token
+      // upcasts from either kind's own id.
+      if (sel.spawned && state.session.world() != nullptr) {
+        const EntityId liveToken =
+            sel.isThreat ? static_cast<EntityId>(sel.threat)
+                         : static_cast<EntityId>(sel.character);
+        if (liveToken.valid()) {
+          if (const AgentState *agentState =
+                  findAgent(*state.session.world(), liveToken)) {
+            const MovementState *ms =
+                findMovement(*state.session.world(),
+                             sel.isThreat
+                                 ? static_cast<AgentId>(sel.threat)
+                                 : static_cast<AgentId>(sel.character));
+            ImGui::TextDisabled("    live: (%.1f, %.1f) in %s · %s",
+                                agentState->position.x,
+                                agentState->position.y,
+                                roomNameOf(agentState->room),
+                                ms != nullptr &&
+                                            ms->status == MovementStatus::kMoving
+                                    ? "moving"
+                                    : "idle");
+          }
         }
       }
       // The spec half of the readout: the spawn definition the spec carries
@@ -4166,22 +4751,45 @@ void drawPerceptionPanel(AppState &state) {
       // agents return to their seed values like they return to their spec
       // positions.
       {
-        ImGui::TextDisabled("    seed: fear %d · health %d · fatigue %d",
-                            static_cast<int>(sel.seed.fear),
-                            static_cast<int>(sel.seed.health),
-                            static_cast<int>(sel.seed.fatigue));
-        if (sel.spawned && sel.character.valid() &&
-            state.session.world() != nullptr) {
-          const PsychologyState *psy =
-              findPsychologyState(*state.session.world(), sel.character);
-          const PhysicalCondition *cond =
-              findPhysicalCondition(*state.session.world(), sel.character);
-          if (psy != nullptr && cond != nullptr) {
-            ImGui::TextDisabled(
-                "    live: fear %d · health %d · fatigue %d",
-                static_cast<int>(psy->get(PsychologyDimension::kFear)),
-                static_cast<int>(cond->get(PhysicalDimension::kHealth)),
-                static_cast<int>(cond->get(PhysicalDimension::kFatigue)));
+        if (sel.isThreat) {
+          // The kind's honest shape (SIM-106): a threat's seed is health
+          // and fatigue only — the fear axis does not exist for the kind,
+          // so it does not ride the readout.
+          ImGui::TextDisabled("    seed: health %d · fatigue %d",
+                              static_cast<int>(sel.seed.health),
+                              static_cast<int>(sel.seed.fatigue));
+        } else {
+          ImGui::TextDisabled("    seed: fear %d · health %d · fatigue %d",
+                              static_cast<int>(sel.seed.fear),
+                              static_cast<int>(sel.seed.health),
+                              static_cast<int>(sel.seed.fatigue));
+        }
+        if (sel.spawned && state.session.world() != nullptr) {
+          const EntityId stateToken =
+              sel.isThreat ? static_cast<EntityId>(sel.threat)
+                           : static_cast<EntityId>(sel.character);
+          if (stateToken.valid()) {
+            // Kind-aware (SIM-106): the psychology read answers nullopt for
+            // a threat (the component does not exist for the kind) — the
+            // condition half rides for both.
+            const PsychologyState *psy =
+                findPsychologyState(*state.session.world(), stateToken);
+            const PhysicalCondition *cond =
+                findPhysicalCondition(*state.session.world(), stateToken);
+            if (cond != nullptr) {
+              if (psy != nullptr) {
+                ImGui::TextDisabled(
+                    "    live: fear %d · health %d · fatigue %d",
+                    static_cast<int>(psy->get(PsychologyDimension::kFear)),
+                    static_cast<int>(cond->get(PhysicalDimension::kHealth)),
+                    static_cast<int>(cond->get(PhysicalDimension::kFatigue)));
+              } else {
+                ImGui::TextDisabled(
+                    "    live: health %d · fatigue %d",
+                    static_cast<int>(cond->get(PhysicalDimension::kHealth)),
+                    static_cast<int>(cond->get(PhysicalDimension::kFatigue)));
+              }
+            }
           }
         }
       }
@@ -4211,8 +4819,11 @@ void drawPerceptionPanel(AppState &state) {
       const std::size_t selIndex =
           static_cast<std::size_t>(state.selectedAgent);
       const AgentPlacement &sel = placements[selIndex];
-      if (!sel.spawned || !sel.character.valid() ||
-          state.session.world() == nullptr) {
+      // Kind-aware (SIM-106): the readback spans both directions — a
+      // threat holds no pairs of its own (the holder guard), but pairs
+      // felt *toward* it ride here like any other target's. The guard is
+      // the spawn contract for both kinds.
+      if (!sel.spawned || state.session.world() == nullptr) {
         // The library's contract: pairs need both sides placed — unspawned
         // endpoints refuse without world contact (SIM-075's strict
         // contract, extended to pairs): fix the room, recompile, then
@@ -4297,7 +4908,14 @@ void drawPerceptionPanel(AppState &state) {
     } else {
       const AgentPlacement &p =
           placements[static_cast<std::size_t>(state.selectedAgent)];
-      if (!p.spawned || !p.character.valid()) {
+      // Kind-aware (SIM-106): threats carry a KnowledgeBase like any other
+      // agent — the detection story (ThreatDetected, the knowledge records
+      // the R1 shape survives threats unchanged) reads through the same
+      // query. The token upcasts from either kind's own id.
+      const EntityId knowledgeToken =
+          p.isThreat ? static_cast<EntityId>(p.threat)
+                     : static_cast<EntityId>(p.character);
+      if (!p.spawned || !knowledgeToken.valid()) {
         ImGui::TextDisabled("(not placed%s)",
                             p.error.empty() ? "" : p.error.c_str());
       } else if (state.session.world() == nullptr) {
@@ -4306,15 +4924,14 @@ void drawPerceptionPanel(AppState &state) {
         ImGui::TextDisabled("(no world)");
       } else {
         const KnowledgeBase *kb =
-            findKnowledge(*state.session.world(),
-                          static_cast<EntityId>(p.character));
+            findKnowledge(*state.session.world(), knowledgeToken);
         if (kb == nullptr) {
           ImGui::TextDisabled("(no knowledge base on the entity)");
         } else {
           ImGui::Text(
               "entity id %u   ·   %zu known entit%s   ·   %zu room(s)   ·   "
               "log: %zu record(s)",
-              static_cast<unsigned>(p.character.raw()), kb->known.size(),
+              static_cast<unsigned>(knowledgeToken.raw()), kb->known.size(),
               kb->known.size() == 1u ? "y" : "ies", kb->knownRooms.size(),
               kb->observations.size());
           if (kb->known.empty() && kb->observations.empty()) {
@@ -4894,21 +5511,27 @@ void drawScenarioPanel(AppState &state) {
           state.scenarioDraftInstance >= 0 &&
           static_cast<std::size_t>(state.scenarioDraftInstance) <
               placements.size();
+      // The instance label with the kind tag (SIM-106): a threat instance
+      // reads as one in the pick, so the noPlan refusal (the diagnostics
+      // are character-keyed until SIM-066) is visible before the click.
+      auto instanceLabelOf = [&placements](std::size_t p) -> std::string {
+        std::string label =
+            placements[p].label.empty() ? std::string("(no label)")
+                                        : placements[p].label;
+        if (placements[p].isThreat) {
+          label += " (threat)";
+        }
+        return label;
+      };
       const std::string instancePreview =
           instanceValid
-              ? (placements[static_cast<std::size_t>(state.scenarioDraftInstance)]
-                         .label.empty()
-                     ? std::string("(no label)")
-                     : placements[static_cast<std::size_t>(
-                                         state.scenarioDraftInstance)]
-                           .label)
+              ? instanceLabelOf(
+                    static_cast<std::size_t>(state.scenarioDraftInstance))
               : std::string("(pick an instance)");
       if (ImGui::BeginCombo("Instance##scenarioAuthoring",
                             instancePreview.c_str())) {
         for (std::size_t p = 0; p < placements.size(); ++p) {
-          const std::string label =
-              placements[p].label.empty() ? std::string("(no label)")
-                                          : placements[p].label;
+          const std::string label = instanceLabelOf(p);
           const bool selected =
               instanceValid && p == static_cast<std::size_t>(
                                         state.scenarioDraftInstance);
@@ -5086,13 +5709,79 @@ void drawScenarioPanel(AppState &state) {
     }
     ImGui::TreePop();
   }
+  // The threat types (SIM-106): the format's threats[] surface, rendered
+  // from the held document — the type catalogue instances spawn from.
+  if (ImGui::TreeNodeEx("Threat types", 0)) {
+    if (doc->threats.empty()) {
+      ImGui::TextDisabled("(none)");
+    }
+    for (const scenario::ThreatType &threat : doc->threats) {
+      ImGui::BulletText(
+          "%s   ·   bravery %d · intelligence %d · awareness %d · strength %d"
+          " · agility %d · stealth %d · leadership %d",
+          threat.name.c_str(), threat.attributes.bravery,
+          threat.attributes.intelligence, threat.attributes.awareness,
+          threat.attributes.strength, threat.attributes.agility,
+          threat.attributes.stealth, threat.attributes.leadership);
+      std::string caps;
+      if (threat.capabilities.canAttack) {
+        caps += "attack ";
+      }
+      if (threat.capabilities.canHide) {
+        caps += "hide ";
+      }
+      if (threat.capabilities.canRetreat) {
+        caps += "retreat ";
+      }
+      if (threat.capabilities.canSearch) {
+        caps += "search ";
+      }
+      if (threat.capabilities.canGuard) {
+        caps += "guard";
+      }
+      ImGui::TextDisabled("    capabilities: %s",
+                          caps.empty() ? "(none)" : caps.c_str());
+      std::string senses;
+      if (threat.senses.vision) {
+        senses += "vision " + std::to_string(threat.senses.visionRange) +
+                  "m";
+      }
+      if (threat.senses.hearing) {
+        if (!senses.empty()) {
+          senses += " · ";
+        }
+        senses += "hearing " + std::to_string(threat.senses.hearingRange) +
+                  "m";
+      }
+      ImGui::TextDisabled("    senses: %s",
+                          senses.empty() ? "(none)" : senses.c_str());
+      ImGui::TextDisabled("    attack: %d damage · %.2f accuracy",
+                          threat.attack.damage, threat.attack.accuracy);
+    }
+    ImGui::TreePop();
+  }
   if (ImGui::TreeNodeEx("Instances", 0)) {
     for (const scenario::Instance &instance : doc->instances) {
-      ImGui::BulletText(
-          "%s [%s] in %s at (%.1f, %.1f)   ·   fear %d · health %d · fatigue %d",
-          instance.name.c_str(), instance.character.c_str(),
-          instance.room.c_str(), instance.x, instance.y,
-          instance.state.fear, instance.state.health, instance.state.fatigue);
+      // Kind-aware (SIM-106): a threat instance names its threat type and
+      // carries health and fatigue only (the format's state shape for the
+      // kind — no fear axis); a character instance names its character
+      // type and carries the full state.
+      if (!instance.threat.empty()) {
+        ImGui::BulletText(
+            "%s [%s, threat] in %s at (%.1f, %.1f)   ·   health %d · "
+            "fatigue %d",
+            instance.name.c_str(), instance.threat.c_str(),
+            instance.room.c_str(), instance.x, instance.y,
+            instance.state.health, instance.state.fatigue);
+      } else {
+        ImGui::BulletText(
+            "%s [%s] in %s at (%.1f, %.1f)   ·   fear %d · health %d · "
+            "fatigue %d",
+            instance.name.c_str(), instance.character.c_str(),
+            instance.room.c_str(), instance.x, instance.y,
+            instance.state.fear, instance.state.health,
+            instance.state.fatigue);
+      }
       for (const scenario::Objective &objective : instance.objectives) {
         // The target in the format's own vocabulary, ASCII only.
         std::string target;
@@ -5120,23 +5809,24 @@ void drawScenarioPanel(AppState &state) {
   }
 }
 
-// The closed four-kind vocabulary, in the enum's declared order and the
+// The closed five-kind vocabulary, in the enum's declared order and the
 // format's own strings (the loader's objective types — SIM-095's type
-// combo and the holdings rows' type readout).
+// combo and the holdings rows' type readout). hide joined in SIM-108.
 constexpr scenario::ObjectiveKind kObjectiveTypeKinds[] = {
     scenario::ObjectiveKind::kMoveToLocation,
     scenario::ObjectiveKind::kFollow,
     scenario::ObjectiveKind::kStay,
-    scenario::ObjectiveKind::kInvestigate};
+    scenario::ObjectiveKind::kInvestigate,
+    scenario::ObjectiveKind::kHide};
 constexpr const char *kObjectiveTypeLabels[] = {
-    "moveToLocation", "follow", "stay", "investigate"};
+    "moveToLocation", "follow", "stay", "investigate", "hide"};
 
 /// \brief The format's string for an objective type; "<unknown>" outside
-/// the closed four-kind range (a spec can only carry a validated type —
+/// the closed five-kind range (a spec can only carry a validated type —
 /// the loader and the mutator both refuse — but honesty is cheap).
 const char *objectiveTypeLabel(scenario::ObjectiveKind kind) {
   if (kind < scenario::ObjectiveKind::kMoveToLocation ||
-      kind > scenario::ObjectiveKind::kInvestigate) {
+      kind > scenario::ObjectiveKind::kHide) {
     return "<unknown>";
   }
   return kObjectiveTypeLabels[static_cast<int>(kind)];
@@ -5168,8 +5858,12 @@ void drawObjectivesPanel(AppState &state) {
 
   const std::size_t selIndex = static_cast<std::size_t>(state.selectedAgent);
   const AgentPlacement &sel = placements[selIndex];
-  ImGui::Text("Objectives   ·   %s",
-              sel.label.empty() ? "<agent>" : sel.label.c_str());
+  // The kind rides the header (SIM-106): threat objectives author through
+  // the same form — the spec is kind-agnostic, and the threat's runtime
+  // objectives ride the same issuance path.
+  ImGui::Text("Objectives   ·   %s%s",
+              sel.label.empty() ? "<agent>" : sel.label.c_str(),
+              sel.isThreat ? " (threat)" : "");
 
   // --- Holdings list ---------------------------------------------------------
   // The session's specs, read every frame — the panel never caches. Each
@@ -5359,6 +6053,9 @@ void drawObjectivesPanel(AppState &state) {
   case scenario::ObjectiveKind::kStay:
     ImGui::TextDisabled("(stay carries no target)");
     break;
+  case scenario::ObjectiveKind::kHide:
+    ImGui::TextDisabled("(hide carries no target)"); // SIM-108.
+    break;
   }
 
   if (ImGui::Button("Add objective")) {
@@ -5422,6 +6119,9 @@ void drawObjectivesPanel(AppState &state) {
         objective.target.x = state.objDraftX;
         objective.target.y = state.objDraftY;
         break;
+      case scenario::ObjectiveKind::kHide:
+        objective.target.kind = scenario::TargetKind::kNone; // SIM-108.
+        break;
       }
       if (ok(state.session.addPlacementObjective(state.buffer, selIndex,
                                                  objective))) {
@@ -5445,7 +6145,7 @@ void drawObjectivesPanel(AppState &state) {
         raiseMessageDialog(state, "Objective not added",
                            {"The mutator refused the objective - the label "
                             "must be non-empty and unique within the "
-                            "instance, the type must be one of the four, and "
+                            "instance, the type must be one of the five, and "
                             "the target must pair with the type."});
       }
     }
@@ -5470,9 +6170,14 @@ void drawDecisionPanel(AppState &state) {
   // agent's CharacterId upcasts to EntityId) and compiled room names.
   std::map<EntityId, std::string> labelById;
   for (const AgentPlacement &p : placements) {
-    if (p.spawned && p.character.valid()) {
-      labelById[static_cast<EntityId>(p.character)] =
-          p.label.empty() ? std::string("<agent>") : p.label;
+    // Kind-aware (SIM-106): both agent kinds ride the map — the threat's
+    // token upcasts to EntityId like the character's, and the surfaces
+    // below (follow targets, M4 event lines) name either kind.
+    const EntityId token =
+        p.isThreat ? static_cast<EntityId>(p.threat)
+                   : static_cast<EntityId>(p.character);
+    if (p.spawned && token.valid()) {
+      labelById[token] = p.label.empty() ? std::string("<agent>") : p.label;
     }
   }
   std::map<RoomId, std::string> nameByRoom;
@@ -5513,11 +6218,21 @@ void drawDecisionPanel(AppState &state) {
         }
         const AgentPlacement &p =
             placements[static_cast<std::size_t>(state.decisionFollowAgent)];
-        if (!p.spawned || !p.character.valid()) {
+        // The target spans both agent kinds (SIM-103/106): a threat rides
+        // as a follow target like any other agent; the token upcasts from
+        // either kind's own id.
+        if (!p.spawned) {
           ok = false;
           return {};
         }
-        return EntityTarget{static_cast<EntityId>(p.character)};
+        const EntityId targetToken =
+            p.isThreat ? static_cast<EntityId>(p.threat)
+                       : static_cast<EntityId>(p.character);
+        if (!targetToken.valid()) {
+          ok = false;
+          return {};
+        }
+        return EntityTarget{targetToken};
       }
       case ObjectiveType::kStay:
         return StayTarget{};
@@ -5525,6 +6240,8 @@ void drawDecisionPanel(AppState &state) {
         return PointTarget{state.decisionPoint};
       case ObjectiveType::kAvoidArea:
         return AreaTarget{state.decisionPoint, state.decisionRadius};
+      case ObjectiveType::kHide:
+        return HideTarget{}; // SIM-108: no target, like stay.
       case ObjectiveType::kCount:
         break; // Sentinel: never a real type.
     }
@@ -5542,11 +6259,17 @@ void drawDecisionPanel(AppState &state) {
   const bool hasSelection =
       state.selectedAgent >= 0 &&
       state.selectedAgent < static_cast<int>(placements.size());
-  const bool placed = hasSelection &&
-                      placements[static_cast<std::size_t>(state.selectedAgent)]
-                          .spawned &&
-                      placements[static_cast<std::size_t>(state.selectedAgent)]
-                          .character.valid();
+  // Kind-aware (SIM-106): the gate spans both kinds — a threat placement
+  // spawns on its own token, and the decision surfaces (holdings,
+  // generation, the chain) operate on it like any other agent.
+  const bool placed =
+      hasSelection &&
+      (placements[static_cast<std::size_t>(state.selectedAgent)].spawned &&
+       (placements[static_cast<std::size_t>(state.selectedAgent)].isThreat
+            ? placements[static_cast<std::size_t>(state.selectedAgent)]
+                  .threat.valid()
+            : placements[static_cast<std::size_t>(state.selectedAgent)]
+                  .character.valid()));
 
   // The header: whose decisions are on display.
   std::string selectedLabel = "(select an agent in Perception)";
@@ -5665,20 +6388,24 @@ void drawDecisionPanel(AppState &state) {
         const bool hasTarget =
             state.decisionFollowAgent >= 0 &&
             state.decisionFollowAgent < static_cast<int>(placements.size());
+        // Both agent kinds are offered (SIM-103/106 — a threat rides as a
+        // follow target like any other agent), tagged for the pick.
         char preview[192] = "(pick an agent)";
         if (hasTarget) {
           const AgentPlacement &p =
               placements[static_cast<std::size_t>(state.decisionFollowAgent)];
-          std::snprintf(preview, sizeof(preview), "%s%s",
+          std::snprintf(preview, sizeof(preview), "%s%s%s",
                         p.label.empty() ? "<agent>" : p.label.c_str(),
+                        p.isThreat ? " (threat)" : "",
                         p.spawned ? "" : "  [not placed]");
         }
         if (ImGui::BeginCombo("Follow##decision", preview)) {
           for (std::size_t i = 0; i < placements.size(); ++i) {
             const AgentPlacement &p = placements[i];
             char label[192];
-            std::snprintf(label, sizeof(label), "%s%s",
+            std::snprintf(label, sizeof(label), "%s%s%s",
                           p.label.empty() ? "<agent>" : p.label.c_str(),
+                          p.isThreat ? " (threat)" : "",
                           p.spawned ? "" : "  [not placed]");
             const bool itemSelected =
                 static_cast<int>(i) == state.decisionFollowAgent;
@@ -5695,6 +6422,9 @@ void drawDecisionPanel(AppState &state) {
       }
       case ObjectiveType::kStay:
         ImGui::TextDisabled("(no target - staying put)");
+        break;
+      case ObjectiveType::kHide:
+        ImGui::TextDisabled("(no target - concealing)"); // SIM-108.
         break;
       case ObjectiveType::kInvestigate:
         ImGui::DragFloat("Point x##decision", &state.decisionPoint.x, 0.5f,
@@ -6165,6 +6895,21 @@ void drawDecisionPanel(AppState &state) {
                   state.probeContext->psychology->fearFraction),
               static_cast<int>(state.probeContext->condition->health),
               static_cast<int>(state.probeContext->condition->fatigue));
+        } else if (state.probeContext.has_value() &&
+                   state.probeContext->condition.has_value() &&
+                   state.selectedAgent >= 0 &&
+                   static_cast<std::size_t>(state.selectedAgent) <
+                       placements.size() &&
+                   placements[static_cast<std::size_t>(state.selectedAgent)]
+                       .isThreat) {
+          // The kind's honest read (SIM-106): threats have no fear — the
+          // resolver reads the absent axis as 0 (the scoring's own
+          // fail-safe, never a dressed-up fraction), and the condition
+          // half rides like any agent's.
+          ImGui::TextDisabled(
+              "context: fear n/a (threat) · health %d · fatigue %d",
+              static_cast<int>(state.probeContext->condition->health),
+              static_cast<int>(state.probeContext->condition->fatigue));
         } else {
           // The session helpers' fail-safe contract: unreachable for a
           // placed, spawned agent, answered honestly if it ever happens.
@@ -6307,7 +7052,15 @@ void drawDecisionPanel(AppState &state) {
         // The hint is honest per placement state: an unspawned selection
         // records nothing from stepping or the chain (the write guard), so
         // it reads the flag instead of promising records that never come.
-        if (placed) {
+        // A threat reads its own honest empty (SIM-106): the diagnostics
+        // store is character-keyed until SIM-066, so a threat's why-log
+        // stays empty by construction — the panel says so rather than
+        // promising records that never come.
+        if (placements[selIndex].isThreat) {
+          ImGui::TextDisabled(
+              "(threats record no diagnostics - the store is "
+              "character-keyed until SIM-066)");
+        } else if (placed) {
           ImGui::TextDisabled(
               "(no records yet - step a turn or run the chain)");
         } else {
@@ -6836,10 +7589,18 @@ void drawStatePanel(AppState &state) {
 
   const std::size_t selIndex = static_cast<std::size_t>(state.selectedAgent);
   const AgentPlacement &sel = placements[selIndex];
-  ImGui::Text("State   ·   %s",
-              sel.label.empty() ? "<agent>" : sel.label.c_str());
+  // The kind rides the header (SIM-106), the inspector's convention.
+  ImGui::Text("State   ·   %s (%s)",
+              sel.label.empty() ? "<agent>" : sel.label.c_str(),
+              sel.isThreat ? "threat" : "agent");
 
-  if (!sel.spawned || !sel.character.valid()) {
+  // The spawn guard is kind-aware (SIM-106): a threat placement spawns on
+  // its own token — the character token stays invalid by construction, so
+  // checking it would read a spawned threat as "not placed".
+  const EntityId liveToken = sel.isThreat
+                                 ? static_cast<EntityId>(sel.threat)
+                                 : static_cast<EntityId>(sel.character);
+  if (!sel.spawned || !liveToken.valid()) {
     // A fact, not an error: the placement exists but never spawned into
     // the world, so there is no live state to read — the helpers answer
     // nullopt/empty for exactly this, and the panel says so rather than
@@ -6856,7 +7617,12 @@ void drawStatePanel(AppState &state) {
   // --- Psychology -----------------------------------------------------------
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Psychology", ImGuiTreeNodeFlags_DefaultOpen)) {
-    if (const auto psych = state.session.agentPsychology(selIndex)) {
+    if (sel.isThreat) {
+      // The kind's honest answer (SIM-106): threats have no psychology —
+      // the component genuinely does not exist for the kind, so the
+      // readout says so rather than dressing up a zero.
+      ImGui::TextDisabled("(threats have no psychology)");
+    } else if (const auto psych = state.session.agentPsychology(selIndex)) {
       // The value and its fraction: the readout carries both (the
       // fraction is the decision seam's resolver's own arithmetic — the
       // panel shows what the helper answers, it does not recompute it).
@@ -6906,41 +7672,79 @@ void drawStatePanel(AppState &state) {
     ImGui::TreePop();
   }
 
+  // --- Concealment (SIM-045/106) -----------------------------------------------
+  // The hidden flag when the agent carries the component — the kHide
+  // action's write and the detection gate's read (SIM-045). A null answer
+  // means the agent has no ConcealmentState at all (the component does not
+  // exist for it): the readout says nothing rather than dressing up a
+  // false. Both kinds ride — a threat's hide is the concealment story the
+  // search contest reads.
+  if (state.session.world() != nullptr) {
+    if (const ConcealmentState *conceal =
+            findConcealment(*state.session.world(), liveToken)) {
+      ImGui::Separator();
+      if (ImGui::TreeNodeEx("Concealment", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (conceal->hidden) {
+          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.75f, 0.95f, 1.0f));
+          ImGui::Text("hidden - excluded from same-room vision detection");
+          ImGui::PopStyleColor();
+        } else {
+          ImGui::Text("visible");
+        }
+        ImGui::TreePop();
+      }
+    }
+  }
+
   // --- Relationships -----------------------------------------------------------
   ImGui::Separator();
   if (ImGui::TreeNodeEx("Relationships", ImGuiTreeNodeFlags_DefaultOpen)) {
-    // One entry per other spawned placement, in placement-index order —
-    // the complete picture, queried per frame. An absent pair answers
-    // neutral (the library's lazy-entry fill: absence *is* neutral), so
-    // every pair reads, materialised or not.
-    ImGui::TextDisabled("(outgoing, per other agent; an unwritten pair reads neutral)");
-    const auto rels = state.session.agentRelationships(selIndex);
-    if (rels.empty()) {
-      ImGui::TextDisabled("(no other placed agents)");
-    }
-    for (const AgentRelationshipReadout &rel : rels) {
-      // The target's label comes from its placement (the readout carries
-      // the index and the live token); bounds-checked — a held copy's
-      // index can in principle go stale across a removeAgent re-index,
-      // and honesty is cheap.
-      const char *targetLabel = "<agent>";
-      if (rel.targetPlacement < placements.size()) {
-        const AgentPlacement &t = placements[rel.targetPlacement];
-        if (!t.label.empty()) {
-          targetLabel = t.label.c_str();
-        }
+    if (sel.isThreat) {
+      // The kind's honest answer (SIM-106): only characters hold
+      // relationships. Threats ride as targets — the outgoing readout a
+      // character's inspector carries is where they show up.
+      ImGui::TextDisabled("(threats do not hold relationships - characters only)");
+    } else {
+      // One entry per other spawned placement, in placement-index order —
+      // the complete picture, queried per frame. An absent pair answers
+      // neutral (the library's lazy-entry fill: absence *is* neutral), so
+      // every pair reads, materialised or not.
+      ImGui::TextDisabled("(outgoing, per other agent; an unwritten pair reads neutral)");
+      const auto rels = state.session.agentRelationships(selIndex);
+      if (rels.empty()) {
+        ImGui::TextDisabled("(no other placed agents)");
       }
-      std::string dims;
-      for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
-        if (d > 0) {
-          dims += " · ";
+      for (const AgentRelationshipReadout &rel : rels) {
+        // The target's label comes from its placement (the readout carries
+        // the index and the live token); bounds-checked — a held copy's
+        // index can in principle go stale across a removeAgent re-index,
+        // and honesty is cheap.
+        const char *targetLabel = "<agent>";
+        if (rel.targetPlacement < placements.size()) {
+          const AgentPlacement &t = placements[rel.targetPlacement];
+          if (!t.label.empty()) {
+            targetLabel = t.label.c_str();
+          }
         }
-        dims += relationshipDimensionName(kAllRelationshipDimensions[d]);
-        dims += " ";
-        dims += std::to_string(rel.values[d]);
+        std::string dims;
+        for (std::size_t d = 0; d < kRelationshipDimensionCount; ++d) {
+          if (d > 0) {
+            dims += " · ";
+          }
+          dims += relationshipDimensionName(kAllRelationshipDimensions[d]);
+          dims += " ";
+          dims += std::to_string(rel.values[d]);
+        }
+        // The target's kind tag (SIM-106): a threat target reads as one —
+        // bounds-checked like the label above (a held copy's index can in
+        // principle go stale across a removeAgent re-index).
+        const bool targetIsThreat =
+            rel.targetPlacement < placements.size() &&
+            placements[rel.targetPlacement].isThreat;
+        ImGui::Text("toward %s%s", targetLabel,
+                    targetIsThreat ? " (threat)" : "");
+        ImGui::TextWrapped("    %s", dims.c_str());
       }
-      ImGui::Text("toward %s", targetLabel);
-      ImGui::TextWrapped("    %s", dims.c_str());
     }
     ImGui::TreePop();
   }
@@ -6953,38 +7757,105 @@ void drawStatePanel(AppState &state) {
     // agent (no authored definition — SIM-074's fallback) answers the
     // neutral properties the Observer definition carries, until a
     // definition is authored and the agent re-spawns from it.
-    ImGui::TextDisabled("from definition: %s",
-                        characterDefinitionName(
-                            state.session.characterDefinitions(), sel));
-    if (const auto authored = state.session.agentAuthoredProperties(selIndex)) {
-      std::string attrs;
-      for (std::size_t i = 0; i < kAttributeCount; ++i) {
-        if (i > 0) {
-          attrs += " · ";
+    if (sel.isThreat) {
+      // The threat kind (SIM-106): the definition pool is the read source
+      // — the spec the threat spawned from (the session's copy; edits land
+      // at the next compile, matching the world's own cadence). Threats
+      // carry attributes, capabilities, senses and the attack — no
+      // personality half (the character readout's shape does not apply).
+      const auto &threatDefs = state.session.threatDefinitions();
+      const bool hasDef = sel.definition < threatDefs.size() &&
+                          !threatDefs[sel.definition].deleted;
+      ImGui::TextDisabled("from definition: %s (threat)",
+                          hasDef ? threatDefs[sel.definition].name.c_str() : "?");
+      if (hasDef) {
+        const ThreatDefinitionSpec &spec = threatDefs[sel.definition];
+        std::string attrs;
+        for (std::size_t i = 0; i < kAttributeCount; ++i) {
+          if (i > 0) {
+            attrs += " · ";
+          }
+          attrs += kAttributeLabel[i];
+          attrs += " ";
+          attrs += std::to_string(static_cast<int>(spec.attributes.get(kAllAttributes[i])));
         }
-        attrs += kAttributeLabel[i];
-        attrs += " ";
-        attrs += std::to_string(static_cast<int>(authored->attributes[i]));
-      }
-      ImGui::TextWrapped("Attributes (%d-%d): %s",
-                         static_cast<int>(kMinAttributeValue),
-                         static_cast<int>(kMaxAttributeValue),
-                         attrs.c_str());
-      std::string traits;
-      for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
-        if (i > 0) {
-          traits += " · ";
+        ImGui::TextWrapped("Attributes (%d-%d): %s",
+                           static_cast<int>(kMinAttributeValue),
+                           static_cast<int>(kMaxAttributeValue),
+                           attrs.c_str());
+        std::string caps;
+        if (spec.capabilities.canAttack) {
+          caps += "attack · ";
         }
-        traits += kTraitLabel[i];
-        traits += " ";
-        traits += std::to_string(static_cast<int>(authored->personality[i]));
+        if (spec.capabilities.canHide) {
+          caps += "hide · ";
+        }
+        if (spec.capabilities.canRetreat) {
+          caps += "retreat · ";
+        }
+        if (spec.capabilities.canSearch) {
+          caps += "search · ";
+        }
+        if (spec.capabilities.canGuard) {
+          caps += "guard";
+        }
+        ImGui::TextWrapped("Capabilities: %s",
+                           caps.empty() ? "(none)" : caps.c_str());
+        std::string senses;
+        if (spec.senses.vision) {
+          senses += "vision ";
+          senses += std::to_string(static_cast<double>(spec.senses.visionRange));
+          senses += "m";
+        }
+        if (spec.senses.hearing) {
+          if (!senses.empty()) {
+            senses += " · ";
+          }
+          senses += "hearing ";
+          senses +=
+              std::to_string(static_cast<double>(spec.senses.hearingRange));
+          senses += "m";
+        }
+        ImGui::TextWrapped("Senses: %s",
+                           senses.empty() ? "(none)" : senses.c_str());
+        ImGui::Text("Attack: %d damage · %.0f%% accuracy",
+                    static_cast<int>(spec.attack.damage),
+                    static_cast<double>(spec.attack.accuracy) * 100.0);
       }
-      ImGui::TextWrapped("Traits (%d..%d): %s",
-                         static_cast<int>(kMinPersonalityTendency),
-                         static_cast<int>(kMaxPersonalityTendency),
-                         traits.c_str());
     } else {
-      ImGui::TextDisabled("(no authored properties - fail-safe read)");
+      ImGui::TextDisabled("from definition: %s",
+                          characterDefinitionName(
+                              state.session.characterDefinitions(), sel));
+      if (const auto authored = state.session.agentAuthoredProperties(selIndex)) {
+        std::string attrs;
+        for (std::size_t i = 0; i < kAttributeCount; ++i) {
+          if (i > 0) {
+            attrs += " · ";
+          }
+          attrs += kAttributeLabel[i];
+          attrs += " ";
+          attrs += std::to_string(static_cast<int>(authored->attributes[i]));
+        }
+        ImGui::TextWrapped("Attributes (%d-%d): %s",
+                           static_cast<int>(kMinAttributeValue),
+                           static_cast<int>(kMaxAttributeValue),
+                           attrs.c_str());
+        std::string traits;
+        for (std::size_t i = 0; i < kPersonalityTraitCount; ++i) {
+          if (i > 0) {
+            traits += " · ";
+          }
+          traits += kTraitLabel[i];
+          traits += " ";
+          traits += std::to_string(static_cast<int>(authored->personality[i]));
+        }
+        ImGui::TextWrapped("Traits (%d..%d): %s",
+                           static_cast<int>(kMinPersonalityTendency),
+                           static_cast<int>(kMaxPersonalityTendency),
+                           traits.c_str());
+      } else {
+        ImGui::TextDisabled("(no authored properties - fail-safe read)");
+      }
     }
     ImGui::TreePop();
   }

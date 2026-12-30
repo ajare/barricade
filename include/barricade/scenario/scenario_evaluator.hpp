@@ -46,13 +46,22 @@ struct AssertionResult {
 };
 
 /// \brief One instance's world bindings, as established while building the
-/// world: the spawned character (\c invalidId when the instance was refused)
-/// and the label → id map of its given objectives. A vector of these runs
+/// world: the spawned agent (\c invalidId when the instance was refused) and
+/// the label → id map of its given objectives. A vector of these runs
 /// parallel to \c ScenarioDocument::instances — same indices, same order —
 /// so the evaluator can resolve an assertion's instance by name without the
 /// client holding a second mapping.
+///
+/// \c agent is the instance's token whatever its kind (SIM-105: characters
+/// and threats alike) — every agent-scoped surface (the objective set, the
+/// committed-primary sampling) resolves through it. \c character stays
+/// character-typed for the one surface that is character-keyed: the decision
+/// diagnostics behind the \c noPlan verdict (the store records characters
+/// only until SIM-066; a threat binding answers invalid here, and the loader
+/// refuses \c noPlan expectations on threat instances by name anyway).
 struct InstanceBindings {
   CharacterId character = invalidId<CharacterId>();
+  AgentId agent = invalidId<AgentId>();
   std::map<std::string, ObjectiveId> objectives;  ///< label -> id.
 };
 
@@ -69,7 +78,7 @@ public:
   explicit PrimaryTracker(std::size_t instanceCount);
 
   /// Sample every instance's committed set after one step. Call once per
-  /// step, after the step has resolved; instances whose character is
+  /// step, after the step has resolved; instances whose \c agent is
   /// \c invalidId are skipped (they were never spawned).
   void observe(WorldState &world, const std::vector<InstanceBindings> &bindings);
 

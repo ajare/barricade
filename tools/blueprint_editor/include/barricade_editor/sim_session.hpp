@@ -174,9 +174,12 @@
 #include "barricade/world/relationship.hpp"
 #include "barricade/world/scheduler.hpp"
 #include "barricade/world/simulation.hpp"
+#include "barricade/world/threat.hpp"
+#include "barricade/world/threat_objectives.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -238,9 +241,14 @@ struct RelationshipSpec {
 ///
 /// The durable half is the spec — \c label, \c bufferRoom, \c roomName,
 /// \c position, \c definition, \c objectives — which survives recompiles by
-/// being re-spawned (see \c SimSession). The live half — \c character — is
-/// the entity token in the **current** world; it is reset on every
-/// re-apply (a fresh world mints fresh tokens).
+/// being re-spawned (see \c SimSession). The live half — \c character or
+/// \c threat (\c isThreat picks the arm) — is the entity token in the
+/// **current** world; it is reset on every re-apply (a fresh world mints
+/// fresh tokens). Since SIM-106 a placement is a threat as much as a
+/// character: the kind is chosen at placement (the placement tool's kind
+/// choice), and every resolving surface reads the agent-domain token
+/// (\c placementAgent &c.) so the kind-agnostic seams — objectives, the
+/// decision surfaces, relationships-as-target — serve both kinds.
 struct AgentPlacement {
   std::string label;          ///< Diagnostic label shown in the UI.
   std::size_t bufferRoom = 0; ///< Buffer room index (mapped via report.roomIds).
@@ -257,9 +265,13 @@ struct AgentPlacement {
   Vec2 position;              ///< World-space spawn position (strict interior).
 
   /// The authored definition the spec spawns from: an index into \c
-  /// SimSession::characterDefinitions() — a **session** index, never the
-  /// world's \c AgentDefinitionId (a fresh world mints fresh ids). \c
-  /// kNoCharacterDefinition spawns from the shared Observer definition.
+  /// SimSession::characterDefinitions() for a character placement, or into
+  /// \c SimSession::threatDefinitions() for a threat placement (\c isThreat
+  /// picks the pool — the field's meaning is kind-dependent). A **session**
+  /// index, never the world's \c AgentDefinitionId (a fresh world mints
+  /// fresh ids). \c kNoCharacterDefinition spawns from the shared Observer
+  /// definition — character placements only; a threat placement must name a
+  /// threat definition (threats have no shared fallback).
   std::size_t definition = kNoCharacterDefinition;
 
   /// The authored starting runtime state (SIM-075): re-seeded at every
@@ -285,7 +297,23 @@ struct AgentPlacement {
   /// and pass 2 fills it at every re-apply (the live half's discipline).
   std::vector<ObjectiveId> objectiveIds;
 
-  CharacterId character = invalidId<CharacterId>(); ///< Live entity, current world.
+  CharacterId character = invalidId<CharacterId>(); ///< Live character entity (character placements).
+
+  /// The placement's kind (SIM-106): false — a character placement (the
+  /// default; every placement that predates the threats slot) — true — a
+  /// threat placement. The kind is chosen at placement (\c placeAgent's
+  /// \c asThreat) and never changes afterwards: a placement's \c definition
+  /// indexes the kind's definition pool, and the live token below arms
+  /// accordingly.
+  bool isThreat = false;
+
+  /// The live threat entity (threat placements; SIM-106). Invalid on a
+  /// character placement — the arms are exclusive, and the agent-domain
+  /// resolver (\c placementAgent in the implementation) picks the arm by
+  /// \c isThreat. ThreatId upcasts to AgentId/EntityId like CharacterId
+  /// does, so the kind-agnostic seams read both kinds through one token.
+  ThreatId threat = invalidId<ThreatId>();
+
   bool spawned = false;     ///< True iff the spec spawned into the current world.
   std::string error;        ///< Why a re-spawn failed; empty when \c spawned.
 
@@ -330,6 +358,49 @@ struct CharacterDefinitionSpec {
                         ///< reference it (deletion refuses while in use).
 };
 
+/// \brief One authored threat definition (session state, not document
+/// state; SIM-106).
+///
+/// The threat analogue of \c CharacterDefinitionSpec, and the same
+/// doctrine: the durable half of a placed threat's kind — \c name and the
+/// validated properties — registered into the world's catalog at apply time
+/// as the \c ThreatDefinition variant (\c spawnThreat validates against
+/// it), in session order (deterministic ids). Placements reference
+/// definitions by **session index** (\c isThreat placements read
+/// \c SimSession::threatDefinitions()), and edits land in the next apply:
+/// threats re-spawn from the edited definition — the spec holds the index,
+/// not a copy.
+///
+/// Validation happens once, at \c SimSession::addThreatDefinition / \c
+/// updateThreatDefinition (the validate-once posture): the attribute set
+/// through \c AttributeSet::tryCreate (0..100), the sense ranges finite and
+/// non-negative, every priority scale finite, the attack damage inside the
+/// condition channel's bounds and the accuracy finite and non-negative. The
+/// stored instances are always valid; out-of-range input is rejected there,
+/// never clamped.
+///
+/// \c priorityScale holds the engine's per-type array (the runner's
+/// registration shape): the \c kAvoidArea slot stays at the neutral value —
+/// the format refuses that scale by name (the deferred objective type), so
+/// the authoring surface never edits it and the export never emits it. The
+/// scenario document's map form (\c ThreatType::priorityScales) converts at
+/// the session's edges: load maps the eight executable names onto their
+/// slots, export reads the slots back out by name.
+struct ThreatDefinitionSpec {
+  std::string name; ///< Diagnostic label ("Stalker"); duplicates allowed.
+  AttributeSet attributes = AttributeSet::neutral();
+  ThreatCapabilities capabilities; ///< The five permission flags (default: none).
+  ThreatSenses senses;             ///< The authored sensory configuration (default: none).
+  std::array<float, kObjectiveTypeCount>
+      priorityScale = makeNeutralPriorityScale(); ///< Per-type priority scales (neutral).
+  ThreatAttackProperties attack;   ///< Damage/accuracy (default: 0 / never hits).
+  bool deleted = false; ///< Tombstoned by \c
+                        ///< SimSession::removeThreatDefinition: the slot is
+                        ///< kept (indices never shift) but no world definition
+                        ///< is issued and placements never reference it
+                        ///< (deletion refuses while in use).
+};
+
 /// \brief One placed agent's live psychology readout (SIM-077).
 ///
 /// Copy-value state (the \c generatedCandidates copy pattern): the shell
@@ -361,7 +432,10 @@ struct AgentConditionReadout {
 /// deterministic).
 struct AgentRelationshipReadout {
   std::size_t targetPlacement = 0; ///< The target's placement index.
-  CharacterId target{};            ///< The target's live character token.
+  AgentId target{}; ///< The target's live agent token (SIM-106: widened
+                    ///< from CharacterId — threats are relationship targets
+                    ///< too; CharacterId answers upcast to AgentId, so a
+                    ///< character target reads identically).
   /// One value per dimension, \c kAllRelationshipDimensions order.
   std::array<RelationshipValue, kRelationshipDimensionCount> values{};
 };
@@ -497,7 +571,7 @@ class TurnEventCollector {
 /// compile-bound, so the unroutable case is purely defensive).
 std::vector<Vec2> planRoutePreview(const WorldState &world,
                                    const NavigationGraph &nav,
-                                   const Plan &plan, CharacterId agent);
+                                   const Plan &plan, AgentId agent);
 
 /// \brief The outcome of building the session's scenario export (SIM-091):
 /// either the document or the reasons it was refused — \c scenario::LoadResult's
@@ -807,16 +881,23 @@ class SimSession {
   /// \brief Place an agent: spawn it into the current world.
   ///
   /// Requires a compiled world. Maps \c bufferRoom through
-  /// \c report().roomIds and spawns via \c spawnCharacter (which validates the
-  /// strictly-interior position). \c definition is a \c
-  /// characterDefinitions() index (\c kNoCharacterDefinition — the default —
-  /// spawns from the shared Observer definition); an out-of-range or
-  /// deleted-index placement is a failure. On success the spec is appended
-  /// and \c Status::kOk returned; on failure nothing is appended and the
+  /// \c report().roomIds and spawns via \c spawnCharacter (or \c
+  /// spawnThreat when \c asThreat — which validates the strictly-interior
+  /// position identically). \c definition is a definition-pool index —
+  /// \c characterDefinitions() for a character placement, \c
+  /// threatDefinitions() for a threat placement — and \c
+  /// kNoCharacterDefinition spawns from the shared Observer definition
+  /// (character placements only; a threat placement must name a threat
+  /// definition — threats have no shared fallback, so the sentinel is
+  /// refused there); an out-of-range or deleted-index placement is a
+  /// failure. The kind is chosen here and never changes afterwards (the
+  /// placement tool's kind choice). On success the spec is appended and
+  /// \c Status::kOk returned; on failure nothing is appended and the
   /// failure status is returned (the caller surfaces the reason).
   Status placeAgent(std::size_t bufferRoom, const Vec2 &position,
                     std::string label,
-                    std::size_t definition = kNoCharacterDefinition);
+                    std::size_t definition = kNoCharacterDefinition,
+                    bool asThreat = false);
 
   /// \brief Rename a placement (its diagnostic label).
   ///
@@ -830,18 +911,21 @@ class SimSession {
   ///   when the index is out of range.
   Status setPlacementLabel(std::size_t placementIndex, std::string label);
 
-  /// \brief Repoint a placement at a different character definition.
+  /// \brief Repoint a placement at a different definition of its kind.
   ///
   /// Pure spec edit: the placement carries the definition's **session
-  /// index**, and the live character keeps the definition it spawned from
+  /// index**, and the live agent keeps the definition it spawned from
   /// until the next apply re-spawns it from the new one (the catalog is
   /// immutable per world — the same compile-bound discipline as editing a
-  /// definition's values). \c definition is a \c characterDefinitions()
-  /// index or \c kNoCharacterDefinition (the shared Observer); an
-  /// out-of-range or tombstoned index is refused, spec untouched (the same
-  /// guard \c placeAgent applies). Works on unspawned placements too (no
-  /// world contact). The use-count that guards definition deletion follows
-  /// the spec automatically.
+  /// definition's values). \c definition indexes the placement's kind's
+  /// pool — \c characterDefinitions() for a character placement, \c
+  /// threatDefinitions() for a threat placement — or \c
+  /// kNoCharacterDefinition (the shared Observer; character placements
+  /// only); an out-of-range or tombstoned index is refused, spec untouched
+  /// (the same guard \c placeAgent applies). Works on unspawned placements
+  /// too (no world contact). The use-count that guards definition deletion
+  /// follows the spec automatically. The kind itself never changes through
+  /// this surface (a placement's kind is chosen at placement).
   ///
   /// \return \c Status::kOk when the definition is stored; \c
   ///   Status::kFailure when the index is out of range or the definition
@@ -853,7 +937,7 @@ class SimSession {
   ///
   /// Requires a spawned placement: the seed is stored on the placement
   /// (surviving recompiles — every recompile re-seeds) and applied to the
-  /// live character immediately — through the controlled write paths only
+  /// live agent immediately — through the controlled write paths only
   /// ((target − current) deltas via \c applyPsychologyDelta / \c
   /// applyConditionDelta; \c PsychologyChanged / \c PhysicalConditionChanged
   /// ride the bus as designed). An unspawned placement (a broken room or
@@ -863,9 +947,15 @@ class SimSession {
   /// outside 0–100 reject the whole seed, never clamped (validate-once, the
   /// definition-side posture); an out-of-range index changes nothing.
   ///
+  /// **Per-kind (SIM-106)**: a threat placement carries health and fatigue
+  /// only — threats have no \c PsychologyState, so a non-zero \c fear on a
+  /// threat placement's seed is refused (the honest failure: the seed would
+  /// apply nothing to a component that does not exist). Character placements
+  /// are unchanged: the full fear/health/fatigue triple.
+  ///
   /// \return \c Status::kOk when the seed is stored and applied; \c
-  ///   Status::kFailure when the placement is missing, unspawned, or a
-  ///   value is invalid.
+  ///   Status::kFailure when the placement is missing, unspawned, a value
+  ///   is invalid, or a threat placement carries fear.
   Status seedState(std::size_t placementIndex, const AgentStateSeed &seed);
 
   // --- Objective authoring (SIM-093) ----------------------------------------
@@ -876,9 +966,9 @@ class SimSession {
   /// authored order — export writes \c instances[] from it, and every
   /// compile re-issues it into the world (pass 2). Validation mirrors the
   /// loader: the label non-empty and unique within the instance, the type
-  /// from the closed four-kind vocabulary, the target paired with the
+  /// from the closed five-kind vocabulary, the target paired with the
   /// type exactly (\c targetPairsWithType — moveToLocation takes a room,
-  /// follow an instance, investigate a point, stay none). The UI cannot
+  /// follow an instance, investigate a point, stay and hide none). The UI cannot
   /// emit a mismatch; the check is defence in depth, and a rejection
   /// leaves the spec exactly as it was.
   ///
@@ -966,10 +1056,17 @@ class SimSession {
   /// outside 0–100 reject the whole write, never clamped (validate-once,
   /// the definition-side posture); an out-of-range index changes nothing.
   ///
+  /// **Kinds (SIM-106)**: the holder must be a character (only characters
+  /// own a \c RelationshipMap — the core's holder guard); the target may be
+  /// a character **or a threat** (SIM-103 widened the core's target guard to
+  /// the agent domain — a threat feels nothing, but it can be felt toward).
+  /// A threat holder is refused here exactly as \c applyRelationshipDelta
+  /// would refuse it.
+  ///
   /// \return \c Status::kOk when the spec is stored and applied; \c
   ///   Status::kFailure when an index is missing, an endpoint is unspawned,
-  ///   the pair is a self-pair, the dimension is the sentinel, or the value
-  ///   is invalid.
+  ///   the holder is a threat, the pair is a self-pair, the dimension is the
+  ///   sentinel, or the value is invalid.
   Status setRelationship(std::size_t fromPlacement, std::size_t toPlacement,
                          RelationshipDimension dimension,
                          RelationshipValue value);
@@ -1079,6 +1176,95 @@ class SimSession {
   /// out-of-range index answers 0.
   std::size_t characterDefinitionUseCount(std::size_t index) const noexcept;
 
+  // --- Authored threat definitions (SIM-106) --------------------------------
+  //
+  // The threat analogue of the character-definition section above, and the
+  // same doctrine: session state — never serialised into the blueprint (the
+  // blueprint v1 format is rooms + doors; threats ride in scenarios).
+  // Definitions are authored here and registered into the world's catalog
+  // at the next apply as the \c ThreatDefinition variant (\c spawnThreat
+  // validates against it), in session order; threat placements reference
+  // them by **session index** (\c AgentPlacement::isThreat picks the pool),
+  // so edits land in the next Apply & compile and every recompile re-spawns
+  // each threat from the (possibly edited) definition. Threats have no
+  // shared fallback definition — a threat placement must name one (unlike
+  // characters, whose no-definition placement spawns from the Observer).
+
+  /// \brief The authored threat definitions, in session order.
+  ///
+  /// The index into this list is what threat placements carry (\c
+  /// AgentPlacement::definition, \c isThreat placements). Tombstoned
+  /// (deleted) entries stay in place — indices never shift — flagged
+  /// \c deleted; consumers skip them.
+  const std::vector<ThreatDefinitionSpec> &
+  threatDefinitions() const noexcept {
+    return threatDefinitions_;
+  }
+
+  /// \brief Author a threat definition.
+  ///
+  /// Session state: works before compiling; the definition joins the
+  /// world's catalog at the next apply as the \c ThreatDefinition variant,
+  /// in session order (deterministic ids). Validation is validate-once
+  /// (the character trio's posture, extended to the threat's fields): an
+  /// empty name, an attribute outside [0, 100], a sense range that is not
+  /// finite and non-negative, a priority scale that is not finite, or an
+  /// attack damage outside [0, 100] / accuracy that is not finite and
+  /// non-negative rejects the whole definition — nothing is appended, and
+  /// out-of-range input is never clamped. The \c kAvoidArea slot of
+  /// \c priorityScale stays at the neutral value (the format refuses that
+  /// scale by name — the deferred objective type).
+  ///
+  /// \return the session index of the new definition, or \c nullopt when
+  ///   the definition was rejected.
+  std::optional<std::size_t>
+  addThreatDefinition(std::string name,
+                      const std::array<AttributeValue, kAttributeCount>
+                          &attributes,
+                      const ThreatCapabilities &capabilities,
+                      const ThreatSenses &senses,
+                      const std::array<float, kObjectiveTypeCount>
+                          &priorityScale,
+                      const ThreatAttackProperties &attack);
+
+  /// \brief Replace an existing threat definition's name and values.
+  ///
+  /// Re-validates with the same rules as \c addThreatDefinition; a
+  /// rejection leaves the old definition untouched. In-use definitions edit
+  /// freely — placements reference the index, so the edit lands in the next
+  /// apply (from then on every threat spawns from the edited definition;
+  /// the current world keeps the old one until then — the catalog is
+  /// immutable per world).
+  ///
+  /// \return false when the index is out of range, the definition is
+  ///   deleted, or the input is rejected.
+  bool
+  updateThreatDefinition(std::size_t index, std::string name,
+                         const std::array<AttributeValue, kAttributeCount>
+                             &attributes,
+                         const ThreatCapabilities &capabilities,
+                         const ThreatSenses &senses,
+                         const std::array<float, kObjectiveTypeCount>
+                             &priorityScale,
+                         const ThreatAttackProperties &attack);
+
+  /// \brief Remove a threat definition.
+  ///
+  /// Refuses (\c Status::kFailure) when any placement references the
+  /// definition — remove or re-place its threats first — and when the index
+  /// is out of range or the definition is already deleted. Removal
+  /// tombstones the slot: the index stays valid for the list's lifetime
+  /// (placements' references never shift), no world definition is issued,
+  /// and \c placeAgent rejects the index.
+  Status removeThreatDefinition(std::size_t index);
+
+  /// \brief How many placements reference a threat definition (deletion's
+  /// guard).
+  ///
+  /// Counts threat specs whose \c definition is \c index, spawned or not.
+  /// An out-of-range index answers 0.
+  std::size_t threatDefinitionUseCount(std::size_t index) const noexcept;
+
   // --- M3 state reads (SIM-077) ----------------------------------------------
   //
   // Copy-value read helpers over the M3 runtime state (psychology,
@@ -1086,21 +1272,32 @@ class SimSession {
   // placement index — the generatedCandidates copy pattern (the shell may
   // hold results across frames safely). All fail safe: an uncompiled
   // session, an out-of-range index, an unspawned placement or a
-  // registry-dead character answers nullopt (or the empty vector) — never
+  // registry-dead agent answers nullopt (or the empty vector) — never
   // a crash, never a dressed-up guess. The editor stays a pure consumer of
   // the public core API (\c findPsychologyState / \c fearFraction, \c
   // findPhysicalCondition, \c findRelationshipMap, the \c
   // CharacterState::definition → \c AgentCatalog chain); these are the read
   // surface the State panel (SIM-078), the viewport rendering (SIM-079)
   // and the range fix (SIM-080) read through.
+  //
+  // **Kind-aware honesty (SIM-106)**: a threat placement reads through the
+  // same helpers, and the answers are the kind's own — condition reads
+  // (threats carry a \c PhysicalCondition) and the relationship targets a
+  // threat answers as any other target; psychology, the relationship
+  // holder surface, the personality half of the authored readout and the
+  // detection-gate perception range answer the honest "not applicable"
+  // (nullopt / empty) for threats, because the component or formula
+  // genuinely does not exist for the kind — never a dressed-up zero.
 
   /// \brief \c placementIndex's live psychology: the fear value and its
   /// [0, 1] fraction (SIM-077).
   ///
   /// Resolved through \c findPsychologyState / \c fearFraction. \c
   /// nullopt at every fail-safe step (no world, out-of-range index,
-  /// unspawned placement, registry-dead character, missing component —
-  /// unreachable for a spawned character, answered honestly).
+  /// unspawned placement, registry-dead agent, missing component —
+  /// unreachable for a spawned character, answered honestly) — and for a
+  /// **threat placement** (SIM-106): threats carry no \c PsychologyState,
+  /// so fear is not applicable, and the honest answer is nullopt.
   std::optional<AgentPsychologyReadout>
   agentPsychology(std::size_t placementIndex) const;
 
@@ -1108,7 +1305,9 @@ class SimSession {
   /// fatigue (SIM-077).
   ///
   /// Resolved through \c findPhysicalCondition; the same fail-safe
-  /// contract as \c agentPsychology.
+  /// contract as \c agentPsychology. Kind-agnostic (SIM-106): both agent
+  /// kinds carry a \c PhysicalCondition, so threats read health and
+  /// fatigue through this surface exactly as characters do.
   std::optional<AgentConditionReadout>
   agentCondition(std::size_t placementIndex) const;
 
@@ -1122,6 +1321,13 @@ class SimSession {
   /// answer no entry. The empty vector at every fail-safe step (no world,
   /// out-of-range index, unspawned holder, registry-dead holder, missing
   /// component) — and whenever the holder has no other spawned placement.
+  ///
+  /// **Kinds (SIM-106)**: the holder must be a character (only characters
+  /// own a \c RelationshipMap) — a threat placement answers the empty
+  /// vector, the honest "not applicable". Targets may be characters **or
+  /// threats** (SIM-103 widened the core's target guard): a threat target
+  /// reads through the same surface, its \c target field carrying the
+  /// agent-domain token.
   ///
   /// Like \c generatedCandidates, treat the result as a per-frame query:
   /// a \c removeAgent re-indexing between frames can make a held copy's
@@ -1138,7 +1344,12 @@ class SimSession {
   /// neutral properties (the Observer definition's own content) until
   /// SIM-074 authors a definition and the agent re-spawns from it.
   /// \c nullopt at every fail-safe step (no world, out-of-range index,
-  /// unspawned placement, registry-dead character, unresolved definition).
+  /// unspawned placement, registry-dead agent, unresolved definition) —
+  /// and for a **threat placement** (SIM-106): the readout's personality
+  /// half does not exist for the kind, and dressing it up as data would
+  /// misrepresent it; a threat's authored properties read through the
+  /// definition spec (\c threatDefinitions()[\c placement.definition]) —
+  /// session state, no world required.
   std::optional<AgentAuthoredReadout>
   agentAuthoredProperties(std::size_t placementIndex) const;
 
@@ -1161,6 +1372,12 @@ class SimSession {
   /// the component reads above there is no missing-component step:
   /// awareness lives in the definition chain, so the resolver's
   /// fail-closed neutral is the fail-safe.
+  ///
+  /// **Threats (SIM-106)**: nullopt — the formula is the character
+  /// detection gate's own calculation, and a threat's perception is its
+  /// authored sensory configuration (\c ThreatSenses: vision/hearing
+  /// flags and ranges), not an awareness-scaled circle. The rendering
+  /// surface reads a threat's sight from its definition's senses.
   std::optional<float>
   agentEffectivePerceptionRange(std::size_t placementIndex) const;
 
@@ -1565,14 +1782,17 @@ class SimSession {
   /// again.
   void reapplyRelationships();
 
-  /// \brief Write a seed into a live character through the controlled paths
-  /// only (the scenario runner's seeding pattern): (target − current)
-  /// deltas via \c applyPsychologyDelta / \c applyConditionDelta — clamped,
-  /// announced, never a direct component write. A zero delta writes nothing
-  /// (and publishes nothing): a seed equal to the live value is an honest
-  /// no-op.
-  void applySeed(WorldState &world, CharacterId character,
-                 const AgentStateSeed &seed);
+  /// \brief Write a placement's seed into its live agent through the
+  /// controlled paths only (the scenario runner's seeding pattern):
+  /// (target − current) deltas via \c applyPsychologyDelta / \c
+  /// applyConditionDelta — clamped, announced, never a direct component
+  /// write. A zero delta writes nothing (and publishes nothing): a seed
+  /// equal to the live value is an honest no-op. The placement carries the
+  /// kind (SIM-106): the psychology path is character-domain (a threat's
+  /// seed never carries fear), the condition path is agent-domain (both
+  /// kinds carry a PhysicalCondition). The caller guarantees the placement
+  /// is spawned and the token live.
+  void applySeed(WorldState &world, const AgentPlacement &placement);
 
   /// \brief Write one relationship dimension into a live pair through the
   /// module's single write path (SIM-076): (target − current) delta via \c
@@ -1581,7 +1801,7 @@ class SimSession {
   /// itself ("a delta from neutral"); a live pair's delta lands exactly on
   /// it. A zero delta writes nothing (and publishes nothing): absence stays
   /// neutral rather than materialising a stored zero (the lazy-entry rule).
-  void applyRelationship(WorldState &world, CharacterId from, CharacterId to,
+  void applyRelationship(WorldState &world, EntityId from, EntityId to,
                          RelationshipDimension dimension,
                          RelationshipValue value);
 
@@ -1686,6 +1906,17 @@ class SimSession {
   /// for definitions added since the last apply). Rebuilt with every
   /// apply; the placement-side answer to "which definition is this".
   std::vector<AgentDefinitionId> definitionIds_;
+
+  /// Authored threat definitions (SIM-106): the threat analogue of \c
+  /// definitions_ — session state, in session order, the indices threat
+  /// placements carry. Tombstoned entries stay in place (indices never
+  /// shift), flagged \c deleted.
+  std::vector<ThreatDefinitionSpec> threatDefinitions_;
+  /// Parallel to \c threatDefinitions_: the catalog id each live threat
+  /// definition carries in the **current** world (invalid for tombstoned
+  /// entries and for definitions added since the last apply). Rebuilt with
+  /// every apply.
+  std::vector<AgentDefinitionId> threatDefinitionIds_;
   int generation_ = 0;                ///< \c stepPerception calls since apply.
   int turnCount_ = 0;                 ///< Turns started since apply.
 

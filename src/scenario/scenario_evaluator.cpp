@@ -23,11 +23,11 @@ PrimaryTracker::PrimaryTracker(std::size_t instanceCount)
 void PrimaryTracker::observe(WorldState &world,
                              const std::vector<InstanceBindings> &bindings) {
   for (std::size_t i = 0; i < bindings.size() && i < primarySeen_.size(); ++i) {
-    if (bindings[i].character == invalidId<CharacterId>()) {
+    if (bindings[i].agent == invalidId<AgentId>()) {
       continue;  // The instance was never spawned.
     }
     const ObjectiveSet *set =
-        world.objectives().findSet(world, bindings[i].character);
+        world.objectives().findSet(world, bindings[i].agent);
     if (set == nullptr || !set->primary.has_value()) {
       continue;
     }
@@ -141,6 +141,11 @@ std::vector<AssertionResult> evaluateVerdicts(
         // carries it; a later completion voids the expectation, exactly as
         // for planFailed.
         bool noPlanSeen = false;
+        // The diagnostics store is character-keyed (until SIM-066): a threat
+        // binding carries an invalid character here and skips the scan, which
+        // is the honest answer — and the loader refuses noPlan expectations
+        // on threat instances by name, so the skip is only observable on a
+        // hand-built document.
         const CharacterId character =
             instanceIndex < bindings.size() ? bindings[instanceIndex].character
                                             : invalidId<CharacterId>();

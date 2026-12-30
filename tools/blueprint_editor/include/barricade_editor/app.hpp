@@ -144,6 +144,14 @@ struct AppState {
   /// existing agent selects it. See sim_session.hpp.
   bool placeAgentMode = false;
 
+  /// The Place-agent tool's kind (SIM-106): false = a character placement
+  /// (places from the character definition pool, the shared Observer
+  /// fallback included), true = a threat placement (places from the threat
+  /// definition pool — threats have no shared fallback, so no usable
+  /// selection refuses the click with an explanation). The toolbar owns the
+  /// toggle; the viewport owns the click.
+  bool placeAsThreat = false;
+
   // --- Character definitions (SIM-074) ---------------------------------------
   // Session state the Characters panel authors; never serialised. The
   // selection is what Place agent places from; the draft absorbs the
@@ -181,6 +189,65 @@ struct AppState {
     return static_cast<std::size_t>(selectedDefinition);
   }
 
+  // --- Threat definitions (SIM-106) ------------------------------------------
+  // Session state the Characters panel's threat section authors; never
+  // serialised. The mirror of the character-definition block above, for
+  // the threat kind: the selection is what Place threat places from; the
+  // draft absorbs the panel's typed values and writes them through to the
+  // session (the validated source of truth) when valid. See sim_session.hpp
+  // (the authored threat definitions).
+
+  /// Index into \c session.threatDefinitions() of the definition the
+  /// threat section edits and Place threat places from (-1 = none).
+  /// Tombstoned and stale indices resolve to none
+  /// (\c placeThreatDefinitionIndex).
+  int selectedThreatDefinition = -1;
+
+  /// The selected threat definition's draft values: the editing widgets own
+  /// these (imgui needs stable addresses across frames). Synced from the
+  /// session when \c threatDefinitionDraftOwner differs from
+  /// \c selectedThreatDefinition, and written through via
+  /// \c SimSession::updateThreatDefinition when they differ from the
+  /// session's copy.
+  std::string threatDefinitionDraftName;
+  std::array<int, kAttributeCount> threatDefinitionDraftAttributes{};
+  // The capability flags (the engine's ThreatCapabilities field order).
+  bool threatDefinitionDraftCanAttack = false;
+  bool threatDefinitionDraftCanHide = false;
+  bool threatDefinitionDraftCanRetreat = false;
+  bool threatDefinitionDraftCanSearch = false;
+  bool threatDefinitionDraftCanGuard = false;
+  // The authored senses (the engine's ThreatSenses — float ranges, the
+  // engine's own width; imgui's DragFloat wants float*).
+  bool threatDefinitionDraftVision = false;
+  float threatDefinitionDraftVisionRange = 0.0f;
+  bool threatDefinitionDraftHearing = false;
+  float threatDefinitionDraftHearingRange = 0.0f;
+  /// The priority scales, indexed by ObjectiveType (the engine's array
+  /// shape). The \c kAvoidArea slot is never edited and never exported —
+  /// the format refuses that scale by name (the deferred objective type);
+  /// it stays at the neutral value.
+  std::array<float, kObjectiveTypeCount> threatDefinitionDraftPriorityScale{};
+  // The attack configuration (the engine's ThreatAttackProperties).
+  int threatDefinitionDraftDamage = 0;
+  float threatDefinitionDraftAccuracy = 0.0f;
+  int threatDefinitionDraftOwner = -1;
+
+  /// \brief The threat definition index the Place-threat tool places from:
+  /// the selected authored threat definition, or \c kNoCharacterDefinition
+  /// when nothing usable is selected — tombstoned and stale indices resolve
+  /// to the sentinel, which a threat placement refuses (threats have no
+  /// shared fallback definition; the viewport explains).
+  std::size_t placeThreatDefinitionIndex() const noexcept {
+    const auto &defs = session.threatDefinitions();
+    if (selectedThreatDefinition < 0 ||
+        static_cast<std::size_t>(selectedThreatDefinition) >= defs.size() ||
+        defs[static_cast<std::size_t>(selectedThreatDefinition)].deleted) {
+      return kNoCharacterDefinition;
+    }
+    return static_cast<std::size_t>(selectedThreatDefinition);
+  }
+
   // --- Starting-state draft (SIM-075) ----------------------------------------
   // The selected placement's seed draft: fear/health/fatigue (0–100). The
   // widgets own these (imgui needs stable addresses across frames); synced
@@ -196,7 +263,7 @@ struct AppState {
 
   // --- Objectives draft (SIM-095) ------------------------------------------
   // The selected placement's new-objective draft: the label, the type (an
-  // index into the four-kind vocabulary, in the enum's declared order),
+  // index into the five-kind vocabulary, in the enum's declared order),
   // and the target triple. The widgets own these (imgui needs stable
   // addresses across frames); reset when \c objDraftOwner differs from
   // \c selectedAgent (the seed/relationship draft pattern:
@@ -205,7 +272,7 @@ struct AppState {
   // is held as a placement index (the relationship draft's pattern) and
   // resolved to its label at Add.
   std::string objDraftLabel;
-  int objDraftType = 0;      ///< Index into the four-kind vocabulary.
+  int objDraftType = 0;      ///< Index into the five-kind vocabulary.
   std::string objDraftRoom;  ///< kRoom: the room's name.
   int objDraftInstance = -1; ///< kInstance: the followed placement index.
   double objDraftX = 0.0;    ///< kPoint: the point's x.
