@@ -224,22 +224,24 @@ void guardLocation(const WorldState &world, ThreatId threat,
     return; // Capability gate: the threat does not guard.
   }
   const KnowledgeBase *kb = findKnowledge(world, threat);
-  if (kb == nullptr) {
-    return; // No knowledge: trivially no fresh belief.
+  if (kb != nullptr) {
+    for (const auto &[token, entry] : kb->known) {
+      if (token == EntityId(threat)) {
+        continue; // Self.
+      }
+      if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
+        continue; // Not a character: beliefs about other threats do not
+                  // suppress guarding.
+      }
+      if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
+        return; // A fresh character belief: something fresher wants the
+                // threat (pursue/search); guarding stands down.
+      }
+    }
   }
-  for (const auto &[token, entry] : kb->known) {
-    if (token == EntityId(threat)) {
-      continue; // Self.
-    }
-    if (findCharacter(world, CharacterId(token.raw())) == nullptr) {
-      continue; // Not a character: beliefs about other threats do not
-                // suppress guarding.
-    }
-    if (!factIsStale(entry, KnowledgeFact::kRoom, world.now())) {
-      return; // A fresh character belief: something fresher wants the
-              // threat (pursue/search); guarding stands down.
-    }
-  }
+  // No fresh character belief — or no knowledge base at all, which is
+  // trivially no fresh belief (and matches the kGuardLocation premise
+  // case): the negative trigger holds, so guard.
   const GenerationRule &rule =
       generationRuleFor(GenerationRuleId::kGuardLocation);
   out.push_back(ObjectiveCandidate{

@@ -246,11 +246,11 @@ std::vector<std::string> dumpPool(const WorldState &world, AgentId owner) {
     return lines;
   }
   for (const ObjectiveCandidate &candidate : *candidates) {
-    lines.push_back("pool(rule=" +
-                    std::to_string(static_cast<int>(candidate.rule)) +
-                    ",type=" +
-                    std::to_string(static_cast<int>(candidate.definition.type)) +
-                    ",pri=" + std::to_string(candidate.priority) + ")");
+    const int ruleId = static_cast<int>(candidate.rule);
+    const int typeId = static_cast<int>(candidate.definition.type);
+    lines.push_back("pool(rule=" + std::to_string(ruleId) + ",type=" +
+                    std::to_string(typeId) + ",pri=" +
+                    std::to_string(candidate.priority) + ")");
   }
   return lines;
 }
@@ -477,7 +477,8 @@ TEST_CASE("Threat objectives: pursue commits through the shared lifecycle",
 
   // One kFollow committed through the shared manager: source kInternal, the
   // row's (scale-neutral) priority, targeting the character.
-  const ObjectiveEntry *follow = findHeld(world, seeker, ObjectiveType::kFollow);
+  const ObjectiveEntry *follow =
+      findHeld(world, seeker, ObjectiveType::kFollow);
   REQUIRE(follow != nullptr);
   REQUIRE(follow->instance.source == ObjectiveSource::kInternal);
   REQUIRE(follow->instance.owner == AgentId(seeker));
@@ -612,8 +613,10 @@ TEST_CASE("Threat objectives: investigate disturbance",
   REQUIRE(std::get<PointTarget>(investigate->instance.target).point.x == 6.0f);
   REQUIRE(std::get<PointTarget>(investigate->instance.target).point.y == 5.0f);
 
-  // Two hearings: the delivery-order tail wins. Move the character and hear
-  // it again — the log carries both, the rule takes the tail.
+  // Two hearings: the held kInvestigate is untouched. Move the character and
+  // hear it again — the type is already held, so dedup suppresses the second
+  // candidate before the rule's tail selection is consulted (that pin lives
+  // in the next case).
   REQUIRE(setLocation(world, guard, fx.roomA, {7.0f, 6.0f}) == Status::kOk);
   fx.settle();
   fx.perceiveAndResolve();
@@ -623,6 +626,46 @@ TEST_CASE("Threat objectives: investigate disturbance",
   investigate = findHeld(world, ear, ObjectiveType::kInvestigate);
   REQUIRE(investigate != nullptr);
   REQUIRE(std::get<PointTarget>(investigate->instance.target).point.x == 6.0f);
+}
+
+TEST_CASE("Threat objectives: investigate takes the delivery-order tail",
+          "[threat-objectives]") {
+  // §5.4's "two hearings → the delivery-order tail wins" pin, isolated from
+  // the dedup case above: the threat hears the character twice BEFORE any
+  // generation, so its objective set is empty when the rule runs. The
+  // committed kInvestigate must target the SECOND (tail) hearing's position,
+  // proving the rule reads hearings.back() — a front() regression would
+  // target the first hearing instead and this case would fail.
+  ThreatObjectivesFixture fx;
+  SIM_HARNESS_CONTEXT(fx.harness);
+  WorldState &world = fx.world();
+
+  ThreatAuthored earOnly;
+  earOnly.hearing = true;
+  earOnly.hearingRange = 10.0f;
+  const AgentDefinitionId earDef = fx.addThreatDef(earOnly, "Ear");
+  const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
+  const CharacterId character = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
+  fx.perceiveAndResolve();
+  fx.settle();
+
+  // Hearing #1 at {6, 5}. Move the character and hear it again: hearing #2
+  // at {7, 6}. The log now carries both, in delivery order.
+  REQUIRE(setLocation(world, character, fx.roomA, {7.0f, 6.0f}) ==
+          Status::kOk);
+  fx.settle();
+  fx.perceiveAndResolve();
+  REQUIRE(recentHearings(world, ear, world.now()).size() == 2u);
+
+  // Empty set, two hearings: the rule fires once, at the delivery-order
+  // tail — {7, 6}, the second hearing — not the first ({6, 5}).
+  fx.generateAndResolve();
+  const ObjectiveEntry *investigate =
+      findHeld(world, ear, ObjectiveType::kInvestigate);
+  REQUIRE(investigate != nullptr);
+  REQUIRE(investigate->instance.source == ObjectiveSource::kInternal);
+  REQUIRE(std::get<PointTarget>(investigate->instance.target).point.x == 7.0f);
+  REQUIRE(std::get<PointTarget>(investigate->instance.target).point.y == 6.0f);
 }
 
 TEST_CASE("Threat objectives: investigate window boundaries",
@@ -649,7 +692,8 @@ TEST_CASE("Threat objectives: investigate window boundaries",
   REQUIRE(recentHearings(world, ear, stamp).size() == 1u);
 
   // Age exactly the window: still recent (the complement of factIsStale's
-  // strictly-past rule). The investigate rule fires on it.
+  // strictly-past rule). The investigate rule's input query still returns
+  // the hearing at equal age.
   REQUIRE(world.advance(SimDuration{kKnowledgeStaleDuration}) == Status::kOk);
   REQUIRE(recentHearings(world, ear, world.now()).size() == 1u);
 
@@ -678,7 +722,8 @@ TEST_CASE("Threat objectives: the search gate", "[threat-objectives]") {
     REQUIRE(investigate != nullptr);
     REQUIRE(std::get<PointTarget>(investigate->instance.target).point.x ==
             6.0f);
-    REQUIRE(std::get<PointTarget>(investigate->instance.target).point.y == 5.0f);
+    REQUIRE(std::get<PointTarget>(investigate->instance.target).point.y ==
+            5.0f);
     // Pursue does NOT fire: the belief places the character elsewhere.
     REQUIRE(findHeld(world, threat, ObjectiveType::kFollow) == nullptr);
   }
@@ -888,9 +933,11 @@ TEST_CASE("Threat objectives: the no-leak battery", "[threat-objectives]") {
   //     held target, bit-identically.
   REQUIRE(setLocation(world, guard, fx.roomB, {15.0f, 5.0f}) == Status::kOk);
   fx.settle();
-  const std::vector<std::string> before = dumpHoldings(world, {AgentId(seeker)});
+  const std::vector<std::string> before =
+      dumpHoldings(world, {AgentId(seeker)});
   fx.generateAndResolve();
-  const std::vector<std::string> after = dumpHoldings(world, {AgentId(seeker)});
+  const std::vector<std::string> after =
+      dumpHoldings(world, {AgentId(seeker)});
   REQUIRE(after == before); // byte-identical: the moved truth leaked nowhere
   // And the authoritative position is untouched by the candidate.
   const AgentState *truth = findAgent(world, guard);

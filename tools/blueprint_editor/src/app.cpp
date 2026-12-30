@@ -4563,7 +4563,7 @@ void drawTurnPanel(AppState &state) {
       "updateFear: fear recovery toward calm (SIM-033)",
       "updateGroupFear: group fear influence and reassurance (SIM-034)",
       "generatePersonalObjectives: per-agent self-generated objectives",
-      "generateThreatObjectives: per-threat self-generated objectives (SIM-042)",
+      "generateThreatObjectives: per-threat self-generated objectives",
       "runDecisionLoop: selection + reconciliation (the M2 pipeline)"};
 
   // --- Status line ----------------------------------------------------------
@@ -4711,7 +4711,8 @@ void drawTurnPanel(AppState &state) {
           }
 
           ImGui::TableSetColumnIndex(2);
-          const char *desc = sys < 10 ? kSystemDesc[sys] : "a registered system";
+          const char *desc =
+              sys < 10 ? kSystemDesc[sys] : "a registered system";
           if (systemPast) {
             ImGui::TextDisabled("%s  - done", desc);
           } else {

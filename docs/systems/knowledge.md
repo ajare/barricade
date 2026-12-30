@@ -212,11 +212,13 @@ M1 knowledge is deliberately small:
 - No per-definition memory policy (SIM-041 D6, owner ruling): retention
   and depth are uniform until a ticket rules otherwise.
 - The threat-AI consumer contract (SIM-041 D6): decision surfaces read
-  belief queries only — `findKnownEntity`, `factIsStale`,
-  `recentHearings`; authoritative locations (`findAgent`) are never
-  threat-AI input. **SIM-042 is now the consumer** — the threat generation
-  rules read exactly these belief queries and never `findAgent` (the
-  contract, now exercised; SIM-043's action systems inherit it).
+  belief queries — `findKnownEntity`, `factIsStale`, `recentHearings` —
+  for every fact about a **target**; a target's authoritative location
+  (`findAgent`) is never threat-AI input. **SIM-042 is now the consumer** —
+  the threat generation rules read exactly these belief queries for target
+  information. `findAgent` appears only for the generating threat's **own**
+  state (its room) and as a liveness/kind gate — never as a target's
+  location (SIM-042 D3.3). SIM-043's action systems inherit the contract.
 - The update ordering beside perception, movement and decisions — and the
   snapshot-fairness guarantees around it — is SIM-016's, not this ticket's
   (resolved: [turn-resolution.md](turn-resolution.md)).

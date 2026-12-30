@@ -182,9 +182,12 @@ makeNeutralPriorityScale() noexcept {
 /// guarantees a default-constructed definition carries it, and non-finite
 /// entries fail closed to 1.0 at the arithmetic site (the scoring
 /// normaliser's posture — a NaN scale must never poison a committed
-/// priority). The scale never touches the manager's committed-priority
-/// validation (the product of two finite values is finite by
-/// construction).
+/// priority). A **negative** scale is the one value that passes through:
+/// it would invert the ordering the multiplicative form exists to
+/// preserve, and nothing validates it at authoring time yet (SIM-063 owns
+/// the tuning and may add a clamp). The scale never touches the manager's
+/// committed-priority validation (the product of two finite values is
+/// finite by construction).
 ///
 /// This is the knob SIM-063's archetypes tune ("slow persistent pursuer" =
 /// a high \c kFollow scale; "sound-investigating threat" = a high
@@ -193,8 +196,7 @@ makeNeutralPriorityScale() noexcept {
 /// extend this struct (sim-042 proposal D4's landing zone).
 struct ThreatObjectivePreferences {
   std::array<float, kObjectiveTypeCount>
-      priorityScale = makeNeutralPriorityScale(); ///< Per-type priority
-                                                  ///< scale; neutral 1.0.
+      priorityScale = makeNeutralPriorityScale(); ///< Per-type priority scale.
 };
 
 /// \brief Threat properties: the authored content of a threat definition.

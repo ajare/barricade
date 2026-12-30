@@ -658,10 +658,14 @@ one functional editor fix §7.2 records. The load-bearing pieces:
    `blueprint_editor` GUI target is gated off (`BARRICADE_EDITOR_HAS_GUI`) in
    this build environment, so this change is correct-by-construction but not
    compile-verified here; `editor_lib` (the tested core) is unaffected.
-3. **Test-suite case count.** §5 planned twelve cases; the suite ships thirteen
-   — §5.4's investigate coverage split into "investigate disturbance" (the rule
-   + the delivery-order tail) and "investigate window boundaries" (the
-   inclusiveness pin), for clarity.
+3. **Test-suite case count.** §5 planned twelve cases; the suite ships fourteen.
+   §5.4's investigate coverage split into "investigate disturbance" (the rule +
+   the dedup suppression) and "investigate window boundaries" (the
+   inclusiveness pin); a third case, "investigate takes the delivery-order
+   tail", was added in review — the quality review's M1 found §5.4's
+   tail-selection pin was carried by comment only (the block actually pinned
+   dedup), so the new case pins `hearings.back()` against a `front()`
+   regression.
 4. **Count pin.** `tests/test_objective_generation.cpp`'s
    `kGenerationRuleCount == 1u` → `== 5u` — the documented append step; the
    table-invariant battery (finite priorities, coverage, order) extends over the
@@ -691,15 +695,74 @@ one functional editor fix §7.2 records. The load-bearing pieces:
 
 ### 7.3 Review rounds
 
-*(To be filled: the two reviewer rounds and the integrated findings.)*
+Two independent read-only reviews ran against the uncommitted change surface
+(HEAD `d48134f`), following the SIM-041 two-reviewer pattern. Both re-built and
+re-ran the suite and confirmed it green before reporting.
+
+**Round 1 — ticket conformance.** Does the code do what the proposal ruled?
+Verdict: **conforms on all six axes** — D1–D6, the §3 change map, the §4
+contracts, the §5 test plan, the Q1–Q3 rulings, and the no-dormant-stubs /
+no-scope-creep rules. No code change was required; every required fix was
+documentation, and all of it landed in this record: the status line and §7 were
+stale (they now reflect the ruling and the implementation); the §3 map's
+`events.hpp` "No change" row and its omission of `src/world/plan_manager.cpp`
+were imprecise (§7.2 deviations 5–6); and the map's "8 test files / 22 sites"
+re-typing prediction overpredicted — only two files changed via the implicit
+upcast (§7.2 deviation 7).
+
+**Round 2 — code quality & safety.** Is the code correct, deterministic,
+fail-closed and convention-compliant? Verdict: **no Critical findings** — no
+UB, no dangling, no determinism leak; fail-closed discipline holds and the
+belief-vs-truth separation was verified line by line. One Major and a batch of
+Minor/Nit items; disposition:
+
+- **M1 (Major) — fixed.** §5.4's "delivery-order tail wins" pin was carried by
+  comment only; the block actually pinned dedup, so a `back()`→`front()`
+  regression would have passed the suite. Added the dedicated case "investigate
+  takes the delivery-order tail" (fresh threat, two hearings, empty set → the
+  committed `kInvestigate` must target the second hearing) and corrected the
+  dedup block's comment.
+- **m1 — follow-up.** The four new `rulePremiseHolds` threat cases have no
+  direct test coverage. They are inert today (no threat consumer invokes them)
+  and were verified consistent with the rule bodies; SIM-043 wires threat
+  collection and is the natural home for that regression net.
+- **m2 — fixed.** `knowledge.md`'s consumer-contract bullet overclaimed "never
+  `findAgent`"; the rules do call it for the generating threat's own room.
+  Reworded to match D3.3 (belief queries for all target information;
+  `findAgent` only for own state / the liveness-and-kind gate).
+- **m3 — fixed.** 80-column violations on new/changed lines (four test lines,
+  two `app.cpp` lines, plus `threat_objectives.cpp`'s include comment) all
+  re-wrapped.
+- **m4 — fixed.** `guardLocation`'s `kb == nullptr` branch declined the
+  candidate while its comment and the matching premise case said the trigger
+  holds. The no-knowledge case now falls through to emit the guard candidate,
+  matching the premise and the negative-trigger semantics. Unreachable today
+  (`spawnThreat` always attaches a KB), so behaviourally inert.
+- **m5 — documented, not changed.** A negative finite preference scale passes
+  the fail-closed arithmetic and would invert the table's ordering. D5 as ruled
+  pins only non-finite → 1.0; widening it is a behaviour change reserved to the
+  owner. `threat.hpp` now records the gap and points at SIM-063 (which owns the
+  tuning) to add a clamp.
+- **m6 — follow-up.** The determinism test is sound but thin vs the SIM-020
+  precedent (single run, vacuous pool comparison, string-vs-bit priority
+  compare; entt-order independence is pinned by review, not test). §5.12's
+  stated property is met for the single-run case; the multi-run / pool /
+  bit-level refinements are recorded for a determinism-hardening pass.
+- **Nits fixed:** n1 (`ObjectiveAbandoned`'s `owner` comment realigned to the
+  struct's comment column, trimmed to stay within 80 cols), n3 (window-boundary
+  comment reworded to what is actually asserted), n5 (`priorityScale` doxygen
+  collapsed to a single trailing brief). Not actioned: n2 (case-count drift —
+  now §7.2 item 3), n4 (`planOwnerCharacter`'s SIM-043 caveat — §7.2 item 6),
+  n6 (pre-existing missing EOF newline in `objective_generation.hpp`, outside
+  this diff).
 
 ### 7.4 Verification
 
 - `barricade_core` and `barricade_tests` build clean — the only warnings are
   the four pre-existing `-Wmissing-designated-field-initializers` in
   `test_sim_session.cpp` (no new warnings).
-- Full suite green: **741 test cases / 271,881 assertions**. The new
-  `[threat-objectives]` suite contributes 13 cases / 385 assertions; the
+- Full suite green: **742 test cases / 271,897 assertions**. The new
+  `[threat-objectives]` suite contributes 14 cases / 401 assertions; the
   proposal's gate baseline was 728 cases / 271,488 assertions.
-- `./tests/barricade_tests "[threat-objectives]"` — 13 cases / 385 assertions,
+- `./tests/barricade_tests "[threat-objectives]"` — 14 cases / 401 assertions,
   all green.

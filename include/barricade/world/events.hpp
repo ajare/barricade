@@ -237,7 +237,7 @@ struct ObjectiveCompleted {
 /// what the world needs recorded is the ending.
 struct ObjectiveAbandoned {
   ObjectiveId objective;         ///< The objective that was abandoned.
-  AgentId owner;             ///< Whose objective it is (SIM-042: any agent).
+  AgentId owner;                 ///< Whose objective (SIM-042: any agent).
   ObjectiveAbandonReason reason; ///< Why (objective_instance.hpp).
 };
 
