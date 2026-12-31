@@ -1,0 +1,63 @@
+{
+  "format": "barricade.scenario",
+  "version": 1,
+  "name": "the-quiet-hour",
+  "notes": "SIM-048 sound exercise. The mansion, one night, one guard posted to listen rather than look. Marlow (stealth 90) slips out of the Library and Hale (stealth 10) out of the Ballroom, both bound for the Garden by the Living room and Conservatory spine; the watchman covers the Conservatory with hearing tuned to the route. Marlow's footsteps stay under the watchman's budget and the escape holds; Hale's boots carry and draw the investigation. The pin: Marlow reaches the Garden. Whether the watchman's ear catches Hale, and what he does with it, is the trace's business — the quiet hour's verdict is not. The watchman is posted at the Conservatory's south-west corner rather than at the Garden door: from there the door-to-door corridor sits 5.4–5.9 m away — outside his 4 m vision's effective reach against the louder runner (~5.4 m) but inside that runner's 7.44 m footstep reach — so the ear catches Hale while the eye stays shut and the investigation fires; Marlow's quieter 4.56 m footsteps never reach the corner. (One honesty note for the trace: doors do creak. The planner opens each closed door on the route, and the kDoor emission — range 8, louder than any footstep — is what the watchman actually catches from Marlow at the corner, not a footstep. That hearing installs a belief, belief outranks investigation, and the watchman lands a single blow on Marlow before the escape is through; Marlow still reaches the Garden and the pin holds. Hale's own door emissions stay under the door-penalty budget, so the corridor carries his footstep stream — the investigation the quiet hour is really about.)",
+  "seed": 48,
+  "run": { "turnLimit": 80 },
+  "blueprint": { "file": "../../resources/mansion-ground-floor.blueprint.json" },
+  "characters": [
+    {
+      "name": "Marlow",
+      "attributes": { "bravery": 65, "intelligence": 55, "awareness": 70, "strength": 50, "agility": 75, "stealth": 90, "leadership": 40 },
+      "personality": { "riskPreference": 20, "sociability": 10, "caution": -20, "emotionalStability": 10 }
+    },
+    {
+      "name": "Hale",
+      "attributes": { "bravery": 55, "intelligence": 60, "awareness": 55, "strength": 45, "agility": 45, "stealth": 10, "leadership": 55 },
+      "personality": { "riskPreference": -10, "sociability": 30, "caution": 20, "emotionalStability": 30 }
+    }
+  ],
+  "threats": [
+    {
+      "name": "watchman",
+      "attributes": { "bravery": 70, "intelligence": 55, "awareness": 65, "strength": 70, "agility": 60, "stealth": 45, "leadership": 0 },
+      "capabilities": { "canAttack": true, "canHide": false, "canRetreat": false, "canSearch": true, "canGuard": false },
+      "senses": { "vision": true, "visionRange": 4.0, "hearing": true, "hearingRange": 10.0 },
+      "priorityScales": { "moveToLocation": 1.0, "follow": 1.0, "stay": 1.0, "investigate": 1.5, "attack": 1.25, "retreat": 1.0, "hide": 1.0, "searchArea": 1.25 },
+      "attack": { "damage": 12, "accuracy": 0.5 }
+    }
+  ],
+  "instances": [
+    {
+      "name": "marlow-1",
+      "character": "Marlow",
+      "room": "Library",
+      "position": [12.0, 4.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "garden-run", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "hale-1",
+      "character": "Hale",
+      "room": "Ballroom",
+      "position": [22.0, 8.0],
+      "state": { "fear": 0, "health": 100, "fatigue": 0 },
+      "objectives": [
+        { "label": "garden-run", "type": "moveToLocation", "target": { "room": "Garden" } }
+      ]
+    },
+    {
+      "name": "watchman-1",
+      "threat": "watchman",
+      "room": "Conservatory",
+      "position": [5.5, 5.5],
+      "state": { "health": 100, "fatigue": 0 }
+    }
+  ],
+  "assertions": [
+    { "check": "objectiveOutcome", "instance": "marlow-1", "objective": "garden-run", "expect": "completed" }
+  ]
+}

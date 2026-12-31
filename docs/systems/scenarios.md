@@ -299,6 +299,14 @@ timid scullery maid and the housekeeper in the burglar's room and asserts all
 three complete their flight to the Garden — the timid maid's fear climb being
 the differentiation on display.
 
+`tests/scenarios/encounter-quiet-hour.json` (SIM-109) is the third mansion
+encounter and the format's first sound-propagation exercise: its watchman is
+posted with `hearing: true` — every other scenario's threat authors `hearing:
+false` — covering the Conservatory so the budget-of-metres acoustics decide what
+he catches. The verdict still pins one escape, the quiet character's; whether the
+watchman's ear catches the loud one, and what he does with it, is the trace's
+business.
+
 ## Code layout
 
 The format is a client-facing contract, so its rules live in the core (SIM-088)

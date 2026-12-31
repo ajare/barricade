@@ -75,6 +75,27 @@ ObjectiveType objectiveTypeByName(const std::string &name) {
   return ObjectiveType::kCount;
 }
 
+/// The trace name for an engine objective type (SIM-109). The trace's
+/// objective table is keyed by authored labels; a generated (threat)
+/// objective would otherwise print as a bare "#<id>". This maps the type
+/// onto the scenario vocabulary so the trace reads, e.g.,
+/// "watchman-1:investigate" — the sound mechanic made visible.
+const char *objectiveTypeTraceName(ObjectiveType type) {
+  switch (type) {
+    case ObjectiveType::kMoveToLocation: return "moveToLocation";
+    case ObjectiveType::kFollow: return "follow";
+    case ObjectiveType::kStay: return "stay";
+    case ObjectiveType::kInvestigate: return "investigate";
+    case ObjectiveType::kAvoidArea: return "avoidArea";
+    case ObjectiveType::kAttack: return "attack";
+    case ObjectiveType::kRetreat: return "retreat";
+    case ObjectiveType::kHide: return "hide";
+    case ObjectiveType::kSearchArea: return "searchArea";
+    case ObjectiveType::kCount: break;
+  }
+  return "objective";
+}
+
 }  // namespace
 
 RunResult runScenario(const ScenarioDocument &document, bool trace) {
@@ -435,6 +456,32 @@ RunResult runScenario(const ScenarioDocument &document, bool trace) {
       break;
     }
     if (trace) {
+      // SIM-109: name generated (unauthored) objectives by type so the
+      // trace shows what a threat actually committed — "watchman-1:
+      // investigate" instead of a bare "#<id>". Authored labels already
+      // in the table win; this only fills the gaps. Sampled after the
+      // step, so an objective born this turn is named before its own
+      // ObjectiveStarted line is formatted.
+      for (std::size_t bi = 0; bi < bindings.size(); ++bi) {
+        if (bindings[bi].agent == invalidId<AgentId>()) continue;
+        std::string owner = "?";
+        if (const auto nameIt = traceNames.agents.find(bindings[bi].agent.raw());
+            nameIt != traceNames.agents.end()) {
+          owner = nameIt->second;
+        }
+        const ObjectiveSet *set =
+            world.objectives().findSet(world, bindings[bi].agent);
+        if (set == nullptr) continue;
+        auto fill = [&](const ObjectiveEntry &entry) {
+          const auto raw = entry.instance.id.raw();
+          if (traceNames.objectives.count(raw) != 0) return;
+          traceNames.objectives[raw] =
+              owner + ":" + objectiveTypeTraceName(entry.instance.definition.type);
+        };
+        if (set->primary.has_value()) fill(*set->primary);
+        for (const auto &sec : set->secondaries)
+          if (sec.has_value()) fill(*sec);
+      }
       const auto &entries = harness.recorder().entries();
       auto it = entries.begin();
       std::advance(it, static_cast<std::ptrdiff_t>(mark));

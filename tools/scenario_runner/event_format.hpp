@@ -117,8 +117,18 @@ struct Formatter {
            lookup(names.rooms, e.destination.raw()) + "}";
   }
   std::string operator()(const ObservationMade &e) const {
+    // SIM-109: the verb follows the observation kind. The kind= suffix
+    // already carries the enum, but "saw" misleads on a hearing record —
+    // a kHearing observation reads "heard", a kMessage one "received".
+    const char *verb = "saw";
+    switch (e.observation.reason) {
+      case ObservationKind::kHearing: verb = "heard"; break;
+      case ObservationKind::kMessage: verb = "received"; break;
+      case ObservationKind::kSameRoom: break;
+      case ObservationKind::kCount: break;
+    }
     return "ObservationMade{" + lookup(names.agents, e.observation.observer.raw()) +
-           " saw " + lookup(names.agents, e.observation.observed.raw()) + " in " +
+           " " + verb + " " + lookup(names.agents, e.observation.observed.raw()) + " in " +
            lookup(names.rooms, e.observation.room.raw()) + " @" +
            point(e.observation.position) + " kind=" +
            std::to_string(static_cast<int>(e.observation.reason)) + "}";
