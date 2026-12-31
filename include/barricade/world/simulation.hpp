@@ -20,7 +20,10 @@
 /// Phase 4 of the step lifecycle (system update) runs, in this order:
 /// 1. \c updateMovement (SIM-012) — every moving agent consumes its
 ///    movement budget for the turn; positions, door crossings and
-///    arrivals are final for the turn when it returns.
+///    arrivals are final for the turn when it returns. SIM-048: each
+///    agent whose position changed emits one footstep sound at its
+///    post-consumption position (stealth-modulated range; a still agent
+///    is silent — D9's recorded sub-ruling).
 /// 2. \c updateActions (SIM-027) — the executor starts, progresses and
 ///    clears actions against the **finalized** movement facts: every
 ///    arrival and interruption of the turn is already published, so the
@@ -28,7 +31,11 @@
 ///    own world writes (\c startMovement, door transitions,
 ///    \c cancelMovement) and its decision-chain calls (\c advanceStep /
 ///    \c failPlan / progress) are not observations, so nothing it does can
-///    leak into the perception sampling that follows.
+///    leak into the perception sampling that follows. SIM-048: successful
+///    door transitions and resolved attacks (hit or miss) also emit sound
+///    records (kDoor/kImpact at the actor's/attacker's position) —
+///    published directly by the sound module and resolved by \c
+///    resolveObservations below, like the share pass's records.
 /// 3. \c updatePerception (SIM-013) — every observer samples the
 ///    post-movement world and publishes \c ObservationMade events.
 /// 4. \c resolveObservations (SIM-014) — this turn's \c ObservationMade
@@ -67,7 +74,10 @@
 ///    D2 cascade bound, one pass per turn), records every gate evaluation
 ///    in decision diagnostics, nudges receivers' fear on admitted danger
 ///    warnings, and publishes justified help requests into the world's
-///    pending store. It runs after the belief installation and the fear
+///    pending store. SIM-048: each sender whose gate admitted content also
+///    emits one voice sound at its position (kVoice — volume is the dial;
+///    the voice records resolve through the same mid-phase self-resolve). It
+///    runs after the belief installation and the fear
 ///    passes and before generation, so message-derived beliefs feed
 ///    generation and the decision loop in the same turn; ascending token
 ///    order, no randomness consumed, the fairness argument extends

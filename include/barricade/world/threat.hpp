@@ -160,15 +160,23 @@ struct ThreatCapabilities {
 /// component iff its flag is true and its range is finite and positive —
 /// the mapping is fail-closed at the authoring boundary, and the garbage
 /// never reaches a detection gate. Vision feeds the \c kSameRoom rule's
-/// base range; hearing is the \c kHearing kind's radius (same-room, no
-/// sightline — the acoustic hook; full sound propagation is SIM-048's).
+/// base range. Hearing (SIM-048): the \c kHearing kind's radius is the
+/// threat's **listener sensitivity** over the neutral anchor — it hears a
+/// sound iff the sound's remaining budget is non-negative against \c range ×
+/// (hearingRange / kDefaultHearingRange). The authoring surface is unchanged
+/// (the same \c ThreatSenses fields); only the documented meaning shifted
+/// from "hears entities up to R metres" to "listener sensitivity".
 /// Zero/false means "no such sense" — the fail-closed direction, enforced
 /// at spawn: a threat that authors nothing detects nothing.
 struct ThreatSenses {
   bool vision = false;        ///< The threat sees (SIM-040).
   float visionRange = 0.0f;   ///< Vision range in metres (SIM-040).
   bool hearing = false;       ///< The threat hears (SIM-040).
-  float hearingRange = 0.0f;  ///< Hearing range in metres (SIM-040).
+  float hearingRange = 0.0f;  ///< Listener sensitivity's numerator (SIM-048):
+                              ///< heard iff a sound's remaining budget ≤
+                              ///< range × (this / kDefaultHearingRange). The
+                              ///< authored radius reinterpreted as sensitivity
+                              ///< (SIM-040's field, SIM-048's meaning).
 };
 
 /// \brief The neutral scale factory: every entry 1.0 — constexpr, usable

@@ -60,6 +60,7 @@ add_executable(barricade_tests
   test_action_execution.cpp
   test_perception.cpp
   test_knowledge.cpp
+  test_sound.cpp
   test_simulation.cpp
   test_scenario_format.cpp
 )

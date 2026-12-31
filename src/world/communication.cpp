@@ -13,6 +13,7 @@
 #include "barricade/world/physical_condition.hpp"
 #include "barricade/world/psychology.hpp"
 #include "barricade/world/relationship.hpp"
+#include "barricade/world/sound.hpp" // emitSound (SIM-048 D6.4/D10)
 #include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -322,6 +323,34 @@ void updateCommunication(WorldState &world) {
       (void)accumulateFear(world,
                            CharacterId(decision.record.receiver.raw()),
                            static_cast<PsychologyValue>(kDangerFearNudge));
+    }
+  }
+
+  // SIM-048 D6.4/D10: voice — one kVoice per sender per pass whose gate
+  // admitted content (a sender whose gate withheld everything stays
+  // silent). Emission follows admission; the sender's position is the
+  // source. Ascending sender order (decisions are sorted by sender
+  // ascending, so each sender's admitted decisions are contiguous) —
+  // deterministic. The voice records ride the pass's own self-resolve
+  // below (D2's cadence — installed before generation reads them).
+  {
+    EntityId lastVoiced{}; // Invalid sentinel initially.
+    bool haveLast = false;
+    for (const ShareDecision &decision : decisions) {
+      if (!decision.record.admitted) {
+        continue;
+      }
+      const EntityId senderId = decision.sender; // CharacterId -> EntityId.
+      if (haveLast && senderId == lastVoiced) {
+        continue; // This sender already voiced this pass.
+      }
+      lastVoiced = senderId;
+      haveLast = true;
+      if (const AgentState *senderState = findAgent(world, senderId)) {
+        emitSound(world, SoundSpec{SoundCategory::kVoice, senderId,
+                                   senderState->room, senderState->position,
+                                   kVoiceSoundRange});
+      }
     }
   }
 

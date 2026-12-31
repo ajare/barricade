@@ -2,7 +2,9 @@
 // SIM-045: the [hiding] suite — the §5 verification battery.
 //
 // The proposal's §5 test plan, case by case: the vision gate's symmetric
-// concealment skip (AC4) and the hearing-untouched seam (D3), the hide
+// concealment skip (AC4) and the concealment-acoustics seam (D3 —
+// re-founded by SIM-048 D4: concealment does not muffle noise; hearing
+// is noise arrival), the hide
 // lifecycle and the order's idempotence (AC1/D4/D11), the three reveal
 // paths (D2 — movement crossing, landed attack, search discovery), the
 // search contest's three outcomes with the graded observation (AC2/AC3/
@@ -84,6 +86,7 @@
 #include "barricade/world/plan.hpp"
 #include "barricade/world/room.hpp"
 #include "barricade/world/simulation.hpp"
+#include "barricade/world/sound.hpp"
 #include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 #include "support/event_recorder.hpp"
@@ -786,22 +789,28 @@ TEST_CASE("Hiding: the vision gate — a hidden character is unseen by "
 }
 
 // ---------------------------------------------------------------------------
-// Case 2 (§5.2, D3): hearing is NOT concealment-protection — a hidden
-// character within a hearing threat's radius is still heard via
-// kHearing, and the belief channel fills (detectHearing untouched —
-// SIM-048's audibility policy owns the seam).
+// Case 2 (§5.2, D3 — re-founded by SIM-048 D4's concealment ruling):
+// hearing is noise-arrival detection, and concealment does not muffle
+// noise. A sound at a concealed character's position is still heard (the
+// write site never reads ConcealmentState), the belief channel fills, and
+// the record rides reason kHearing with the flat confidence. The
+// footstep-emission integration — a concealed MOVING agent's footstep
+// (stealth-modulated), and the still-agent silence that gives hide its
+// acoustic teeth — is pinned in test_sound.cpp (SIM-048 §5 tests 10/11,
+// D6.1/D9); this case pins the concealment-acoustics policy at the write
+// site and the belief channel.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Hiding: hearing is untouched — a hidden character in a "
-          "hearing threat's radius is still heard, and the belief "
-          "forms",
+TEST_CASE("Hiding: concealment does not muffle noise — a sound at a hidden "
+          "character is still heard, and the belief forms",
           "[hiding]") {
   PerceptionWorld fx(kHidingSeed);
   SIM_HARNESS_CONTEXT(fx.harness);
   WorldState &world = fx.world();
 
-  // A hearer with a 6 m radius, no vision (the rule's radius-only
-  // admit — the pin isolates hearing).
+  // A hearer with a 6 m authored radius — sensitivity 6/10 = 0.6 under
+  // SIM-048 D4 (the authored radius is the sensitivity numerator) — no
+  // vision (the pin isolates hearing).
   ThreatShape earShape;
   earShape.hearing = true;
   earShape.hearingRange = 6.0f;
@@ -811,26 +820,21 @@ TEST_CASE("Hiding: hearing is untouched — a hidden character in a "
   const CharacterId hidden = fx.spawnCharacterAt(fx.a, {6.0f, 5.0f});
   setHidden(world, EntityId(hidden), true);
 
-  // The rule: the hidden character is heard (4 m < 6 m). The raw rule
-  // answers geometry only — the system stamps time, confidence and
-  // reason before publishing (perception R5), so the stamping pins
-  // ride the events below.
-  const std::vector<Observation> heard =
-      detectHearing(world, EntityId(ear));
-  REQUIRE(heard.size() == 1u);
-  REQUIRE(heard[0].observed == EntityId(hidden));
-
-  // The system composes: the belief forms through the knowledge
-  // channel — hiding does not stop the hearing belief.
+  // The noise model: a 10 m-range footstep at the CONCEALED character's
+  // position — capacity 10 × 0.6 = 6.0, budget 4.0 — is heard.
+  // Concealment does not muffle (D4's recorded ruling: the write site
+  // never reads ConcealmentState).
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, hidden, fx.a,
+                             Vec2{6.0f, 5.0f}, 10.0f});
   fx.perceiveAndResolve();
   const KnownEntity *belief =
       findKnownEntity(world, EntityId(ear), EntityId(hidden));
   REQUIRE(belief != nullptr);
   REQUIRE(belief->lastKnownRoom == fx.a);
 
-  // The stamped observation: reason kHearing, and the FLAT confidence —
-  // only the search contest grades (D5; the vision path stays 1.0
-  // too).
+  // The published record: reason kHearing, the sound's room and position,
+  // and the FLAT confidence — only the search contest grades (D5; the
+  // vision path stays 1.0 too).
   bool heardStamped = false;
   for (const ObservationMade &made :
        fx.recorder().ofType<ObservationMade>()) {
@@ -839,15 +843,29 @@ TEST_CASE("Hiding: hearing is untouched — a hidden character in a "
       continue;
     }
     REQUIRE(obs.reason == ObservationKind::kHearing);
+    REQUIRE(obs.room == fx.a);
+    REQUIRE(obs.position.x == 6.0f);
     REQUIRE(bitsEqual(obs.confidence, kDefaultObservationConfidence));
     heardStamped = true;
   }
   REQUIRE(heardStamped);
 
-  // The radius still gates (hearing's own boundary — untouched by
-  // concealment): 7.5 m > 6 m — nothing, hidden or not.
+  // The budget still gates (hearing's own boundary — untouched by
+  // concealment): 7.5 m > 6.0 capacity — nothing, hidden or not.
   setLocation(world, hidden, fx.a, Vec2{9.5f, 5.0f});
-  REQUIRE(detectHearing(world, EntityId(ear)).empty());
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, hidden, fx.a,
+                             Vec2{9.5f, 5.0f}, 10.0f});
+  fx.perceiveAndResolve();
+  std::size_t beyondCapacity = 0;
+  for (const ObservationMade &made :
+       fx.recorder().ofType<ObservationMade>()) {
+    const Observation &obs = made.observation;
+    if (obs.observer == EntityId(ear) && obs.observed == EntityId(hidden) &&
+        obs.position.x == 9.5f) {
+      ++beyondCapacity;
+    }
+  }
+  REQUIRE(beyondCapacity == 0u);
 
   // The vision control: a VISION-ONLY threat does not observe the
   // hidden character — no belief forms (the gate is the only channel,

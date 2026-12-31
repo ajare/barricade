@@ -935,9 +935,10 @@ void renderViewportPanel(AppState &state) {
           // The threat's own sense range (SIM-106): the vision range its
           // definition authors, in the threat's violet — the detection
           // footprint reads spatially. No group-fear circle: threats carry
-          // no fear to influence. Hearing draws no circle: the detection
-          // gate reads vision, so a hearing range has no spatial rule yet
-          // to draw honestly.
+          // no fear to influence. Hearing draws no circle: since SIM-048
+          // hearing is a noise-arrival budget (reach depends on the sound's
+          // range, the doors between, and the listener's sensitivity), not a
+          // fixed radius — no single circle represents it honestly.
           const auto &threatDefs = state.session.threatDefinitions();
           if (sel.definition < threatDefs.size() &&
               !threatDefs[sel.definition].deleted &&

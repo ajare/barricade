@@ -29,6 +29,7 @@
 #include "barricade/world/movement.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/room.hpp"
+#include "barricade/world/sound.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include "support/harness_catch.hpp"
@@ -393,6 +394,14 @@ TEST_CASE("Threat knowledge: spawn attaches an empty KnowledgeBase; sense "
     REQUIRE(kb->knownRooms.empty());
   }
 
+  // SIM-048: hearing needs a sound source — the still guard emits
+  // nothing on its own, so the test drives the write site directly: the
+  // guard's footstep at its position (the ear, radius 10 → sensitivity
+  // 1.0, hears it at 2 m ≤ 6). The movement emission's own pin lives in
+  // test_sound.cpp.
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, guardB, fx.roomB,
+                             Vec2{16.0f, 5.0f}, 6.0f});
+
   REQUIRE(fx.harness.runSteps(1) == Status::kOk);
 
   // The vision threat: the guard is known; the hearing query answers
@@ -401,9 +410,9 @@ TEST_CASE("Threat knowledge: spawn attaches an empty KnowledgeBase; sense "
   REQUIRE(seerBelief != nullptr);
   REQUIRE(recentHearings(world, seer, world.now()).empty());
 
-  // The hearing threat: the guard is known (knowledge does not ask which
-  // sense delivered — SIM-014's channel); the hearing record is in the
-  // log and the query.
+  // The hearing threat: the heard footstep makes the guard known (the
+  // record is in the log and the query — knowledge does not ask which
+  // sense delivered — SIM-014's channel).
   REQUIRE(findKnownEntity(world, ear, guardB) != nullptr);
   const std::vector<Observation> earHeard =
       recentHearings(world, ear, world.now());
@@ -593,7 +602,13 @@ TEST_CASE("Threat knowledge: heard disturbances surface through the query",
   const ThreatId ear = fx.spawnThreatAt(earDef, {1.5f, 8.0f});
   const CharacterId stranded = fx.spawnGuardAt({10.5f, 8.0f});
 
-  REQUIRE(fx.harness.runSteps(1) == Status::kOk);
+  // SIM-048: hearing is noise arrival — the write site drives it (the
+  // still character is silent on its own): the stranded character's
+  // footstep at its position. No line-of-sight test: the 9 m budget ≤
+  // 12 × 1.0 even with the notch walls between the arms.
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, stranded, fx.room,
+                             Vec2{10.5f, 8.0f}, 12.0f});
+  world.events().resolve(world);
 
   const KnowledgeBase *kb = findKnowledge(world, ear);
   REQUIRE(kb != nullptr);
@@ -644,7 +659,11 @@ TEST_CASE("Threat knowledge: heard disturbances surface through the query",
     const ThreatId eyes = fx2.spawnThreatAt(eyesDef, {1.5f, 8.0f});
     const CharacterId stranded = fx2.spawnGuardAt({10.5f, 8.0f});
 
-    REQUIRE(fx2.harness.runSteps(1) == Status::kOk);
+    // The same sound, emitted (SIM-048): with no ear there is no record
+    // at all — the capability gate answers, not the walls.
+    emitSound(world2, SoundSpec{SoundCategory::kFootstep, stranded,
+                                fx2.room, Vec2{10.5f, 8.0f}, 12.0f});
+    world2.events().resolve(world2);
 
     const KnowledgeBase *kb2 = findKnowledge(world2, eyes);
     REQUIRE(kb2 != nullptr);
@@ -661,10 +680,11 @@ TEST_CASE("Threat knowledge: heard disturbances surface through the query",
 
 TEST_CASE("Threat knowledge: senses are independent channels",
           "[threat-knowledge]") {
-  // The hearing radius gate, knowledge-side: the near target is inside
-  // it (belief + hearing record), the far target outside it (no belief,
-  // no record) — the radius is the pure authored value (SIM-040 D5
-  // rides).
+  // The sensitivity gate, knowledge-side (SIM-048 re-founds the radius
+  // gate): the authored radius over the neutral anchor (6/10 = 0.6;
+  // capacity 8 × 0.6 = 4.8 m) — the near emission (4.5 m) is heard, the
+  // far one (7.5 m) is not. The characters are stationary (still =
+  // silent), so the test emits each footstep directly.
   {
     ThreatKnowledgeFixture fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -676,7 +696,11 @@ TEST_CASE("Threat knowledge: senses are independent channels",
     const CharacterId nearTarget = fx.spawnGuardAt(fx.roomA, {6.5f, 5.0f});
     const CharacterId farTarget = fx.spawnGuardAt(fx.roomA, {9.5f, 5.0f});
 
-    REQUIRE(fx.harness.runSteps(1) == Status::kOk);
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, nearTarget,
+                               fx.roomA, Vec2{6.5f, 5.0f}, 8.0f});
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, farTarget,
+                               fx.roomA, Vec2{9.5f, 5.0f}, 8.0f});
+    world.events().resolve(world);
 
     REQUIRE(findKnownEntity(world, ear, nearTarget) != nullptr);
     REQUIRE(findKnownEntity(world, ear, farTarget) == nullptr);
@@ -687,7 +711,8 @@ TEST_CASE("Threat knowledge: senses are independent channels",
   }
 
   // The vision threat sees at 8 m with clear LOS and never hears: no
-  // hearing record exists to surface.
+  // hearing record exists to surface — even with a sound beside the
+  // character (SIM-048: the capability gate, not the silence).
   {
     ThreatKnowledgeFixture fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -698,15 +723,18 @@ TEST_CASE("Threat knowledge: senses are independent channels",
     const ThreatId eyes = fx.spawnThreatAt(eyesDef, fx.roomA, {1.0f, 5.0f});
     const CharacterId guard = fx.spawnGuardAt(fx.roomA, {9.0f, 5.0f});
 
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                               Vec2{9.0f, 5.0f}, 12.0f});
     REQUIRE(fx.harness.runSteps(1) == Status::kOk);
 
     REQUIRE(findKnownEntity(world, eyes, guard) != nullptr);
     REQUIRE(recentHearings(world, eyes, world.now()).empty());
   }
 
-  // First-kind-wins (R6), knowledge-side: a both-senses threat records
-  // a visible character as kSameRoom only — so its hearing query stays
-  // empty for seen characters.
+  // A visible, STATIONARY character yields exactly one record — the
+  // vision claim (SIM-048: the perception loop no longer samples
+  // kHearing, and a still character emits no sound; a heard sound
+  // publishes OUTSIDE the loop's dedup, SIM-048 D4).
   {
     ThreatKnowledgeFixture fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -739,7 +767,13 @@ TEST_CASE("Threat knowledge: senses are independent channels",
     const ThreatId both = fx.spawnThreatAt(bothDef, {1.5f, 8.0f});
     const CharacterId stranded = fx.spawnGuardAt({10.5f, 8.0f});
 
-    REQUIRE(fx.harness.runSteps(1) == Status::kOk);
+    // SIM-048: the sound module publishes the record — the stranded
+    // character's footstep (the 9 m budget, no LOS test, ≤ 12 × 1.0);
+    // the sightline stays blocked, so the kHearing record is the only
+    // one.
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, stranded, fx.room,
+                               Vec2{10.5f, 8.0f}, 12.0f});
+    world.events().resolve(world);
 
     const std::vector<Observation> heard =
         recentHearings(world, both, world.now());
@@ -888,6 +922,11 @@ TEST_CASE("Threat knowledge: destroying entities keeps the knowledge "
       addThreatDefinition(world, "Ear", sensesWith(false, 0.0f, true, 10.0f));
   const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
   const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
+  // SIM-048: the hearing record comes from the write site — the still
+  // character is silent on its own, so the test emits its footstep
+  // directly (2 m ≤ 6 × 1.0).
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                             Vec2{6.0f, 5.0f}, 6.0f});
   REQUIRE(fx.harness.runSteps(1) == Status::kOk);
   REQUIRE(findKnownEntity(world, ear, guard) != nullptr);
   const std::size_t records = findKnowledge(world, ear)->observations.size();
@@ -989,16 +1028,20 @@ TEST_CASE("Threat knowledge: two identical runs produce bit-identical "
     ThreatId watcher;
     REQUIRE(spawnThreat(world, bothDef, room, {1.5f, 8.0f}, watcher) ==
             Status::kOk);
-    // The right arm: sightline blocked, heard (kHearing record).
+    // The right arm: sightline blocked — SIM-048: the write site emits
+    // the stranded character's footstep (the 9 m budget, no LOS test, ≤
+    // 12 × 1.0), and the sound module publishes the kHearing record.
     CharacterId stranded;
     REQUIRE(spawnCharacter(world, guardDef, room, {10.5f, 8.0f}, stranded) ==
             Status::kOk);
-    // The left arm: in sight — R6's first-kind-wins gives the kSameRoom
-    // claim and supersedes any hearing claim for the pair.
+    // The left arm: in sight — the vision claim (the perception loop's
+    // only kind now; SIM-048's sound records publish outside it).
     CharacterId nearby;
     REQUIRE(spawnCharacter(world, guardDef, room, {2.0f, 2.0f}, nearby) ==
             Status::kOk);
 
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, stranded, room,
+                               Vec2{10.5f, 8.0f}, 12.0f});
     REQUIRE(harness.runSteps(3) == Status::kOk);
     return dumpKnowledge(world);
   };

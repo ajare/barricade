@@ -338,8 +338,11 @@ component (`ConcealmentState`), attached at spawn for both agent kinds
 and never detached; kind-agnostic by construction (a symmetry ruling —
 threats and characters conceal through the same state). Concealment is
 **same-room concealment**: a hidden agent is excluded from same-room
-vision detection (the gate lives in perception's same-room rule; hearing
-is untouched — no noise model exists to gate, SIM-048's orbit). The state
+vision detection (the gate lives in perception's same-room rule). SIM-048
+ruled the acoustic side (D4): concealment does **not** muffle noise —
+hide's acoustic teeth come from **silence** (a concealed, motionless
+agent emits nothing), not from muffling; a concealed *moving* agent's
+footsteps are still heard (stealth-modulated). The state
 ends through exactly **three reveal paths**, each a write site in its
 owning module: room-changing movement (crossing into a different room
 blows cover), a landed attack (a hit reveals the victim; a miss leaves
@@ -350,6 +353,23 @@ search contest itself (the seeded roll that decides discovery) is the
 action executor's resolution, not concealment's — the component is inert
 data; the gate reads it, the reveal paths write it.
 _Avoid_: invisibility, camouflage, stealth (the attribute)
+
+### Acoustics
+
+**Sound**:
+An acoustic fact about a place: a position, an intensity (metres of
+audibility) and a time (SIM-048). Sounds are emitted through one write
+site (`emitSound` — no sound store, no system), propagate through the
+built topology — distance within rooms and door-crossing penalties
+consume the budget, walls block, openings attenuate — and are heard by
+agents holding the hearing sense as **noise arrivals**: a listener hears a
+sound iff the budget remaining on the cheapest route to them is
+non-negative, scaled by the listener's sensitivity. Propagation is
+instantaneous (the simulation does not model distances where the speed of
+sound is a factor). Four categories ship — door, impact, footstep, voice;
+the voice is a sound, not a channel: hearing a voice is a disturbance
+about the sender, never the message.
+_Avoid_: noise (the arrival mechanism is hearing's term)
 
 ### Perception
 
@@ -362,7 +382,12 @@ authoritative world state. SIM-045 extends the channel by usage: a
 successful search discovery publishes an observation of the same record
 shape (the executor is its publisher; graded confidence — the contest's
 probability — is the field's first grader), and the belief handler
-installs it unchanged.
+installs it unchanged. SIM-047 adds message records (reason `kMessage`,
+published by the share pass) and SIM-048 adds hearing records (reason
+`kHearing`, published by the sound module) whose room/position are the
+**sound's** — where it came from, not what was observed — and whose
+`observed` may be the invalid sentinel for a sound with no detected
+source.
 _Avoid_: sensor reading, sighting, detection report
 
 ### Beliefs
@@ -379,8 +404,9 @@ An agent's belief that something was heard at a place: a hearing
 observation within the agent's retention window (SIM-041). Disturbances are
 point beliefs, not entity facts — they answer "where did I hear something?",
 never "what is where" (that is knowledge). The wider sense of the term — a
-sound whose source was not detected — belongs to SIM-048's acoustic model
-and is not shipped.
+sound whose source was not detected — ships with SIM-048's acoustic model:
+a hearing record's `observed` may be the invalid sentinel, so a
+disturbance can answer "I heard something at P" with no entity behind it.
 _Avoid_: clue, alarm
 
 ### Communication

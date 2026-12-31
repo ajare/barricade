@@ -117,7 +117,13 @@ winding. No hash order, no pointer values.
 
 ## Boundaries
 
-- **No door events**: nothing publishes or subscribes door changes yet.
+- **No door events**: door transitions remain event-bus-silent — nothing
+  publishes or subscribes door changes. SIM-048 added an acoustic
+  consumer, not an event: the executor's completion of a successful
+  `kOpenDoor`/`kCloseDoor` emits a `kDoor` sound through the sound module
+  (a consumer of door state, not a door event —
+  [sound.md](sound.md)). Door *state* is also the acoustic topology: the
+  live `DoorStatus` sets the crossing penalty for sound propagation.
 - **No locks, keys or damage**: the statuses exist; the operations do not.
 - **No physical traversal**: SIM-009 provides `isPassable` as the query
   surface. SIM-011 consumes doors for navigation *planning* — weighted
@@ -137,6 +143,8 @@ winding. No hash order, no pointer values.
 - Related: [blueprint-compilation.md](blueprint-compilation.md) (the
   edit/runtime split), [rooms.md](rooms.md) (rooms, environment
   ownership), [navigation.md](navigation.md) (SIM-011 routing through
-  doors), [world-state.md](world-state.md) (SIM-003 ownership),
+  doors), [sound.md](sound.md) (SIM-048 — door state as the acoustic
+  crossing penalty),
+  [world-state.md](world-state.md) (SIM-003 ownership),
   [entity-system.md](entity-system.md) (SIM-002 scope rule),
   `CONTEXT.md` (Door glossary)

@@ -2,9 +2,11 @@
 //
 // Covers the ticket's acceptance criteria and the §5 verification plan of
 // docs/proposals/sim-040-threat-perception.md: threats detect characters
-// according to their capabilities (authored vision ranges, hearing radius
-// with no sightline); detection is not omniscient (no-sense threats detect
-// nothing; rooms and ranges gate); different threat types can have
+// according to their capabilities (authored vision ranges; hearing is
+// noise-arrival detection — SIM-048 retired the entity-radius rule and
+// re-pinned it through the sound module's emitSound); detection is not
+// omniscient (no-sense threats detect nothing; rooms and ranges gate);
+// different threat types can have
 // different sensory capabilities (one setup, distinct streams);
 // observations are available to threat knowledge systems (the shipped
 // belief channel fills the threat's KnowledgeBase). Also pins the design
@@ -29,6 +31,7 @@
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/room.hpp"
+#include "barricade/world/sound.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include "support/harness_catch.hpp"
@@ -220,6 +223,25 @@ const Observation &obsAt(const EventRecorder::Entry &entry) {
   return std::get<ObservationMade>(entry.event).observation;
 }
 
+/// The recorded ObservationMade entries naming one (observer, observed)
+/// pair, in delivery order (the noise-model batteries filter this way —
+/// several emissions share one world, and the records accumulate).
+std::vector<const Observation *> observedPairs(const SimHarness &harness,
+                                               EntityId observer,
+                                               EntityId observed) {
+  std::vector<const Observation *> out;
+  for (const auto &entry : harness.recorder().entries()) {
+    if (!std::holds_alternative<ObservationMade>(entry.event)) {
+      continue;
+    }
+    const Observation &o = obsAt(entry);
+    if (o.observer == observer && o.observed == observed) {
+      out.push_back(&o);
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -354,107 +376,238 @@ TEST_CASE("Threat perception: effectiveRangeFrom parameterises the one "
 }
 
 // ---------------------------------------------------------------------------
-// D2 — detectHearing: radius-only, no sightline
+// SIM-048 — hearing IS noise-arrival detection: emitSound publishes the
+// kHearing records; the detectHearing entity-radius rule retired with it
+// (owner ruling Q-A). Budgets, sensitivity and doorways replace the radius.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("Threat perception: detectHearing admits by radius with no "
-          "sightline",
+TEST_CASE("Threat perception: hearing is noise arrival — budgets and "
+          "sensitivity replace the entity-radius rule",
           "[threat-perception]") {
   ThreatPerceptionFixture fx;
   SIM_HARNESS_CONTEXT(fx.harness);
   WorldState &world = fx.world();
   auto &registry = world.entities().enttRegistry();
 
-  // A hearer with a 6 m radius, at (2,5) in room A.
+  // A hearer with a 6 m authored radius — sensitivity 6/10 = 0.6 (the
+  // authored radius is the sensitivity NUMERATOR now, SIM-048 D4), at
+  // (2,5) in room A. A 10 m-range sound gives it 6.0 m of capacity.
   const AgentDefinitionId hearerDef =
       addThreatDefinition(world, "Hearer",
                           sensesWith(false, 0.0f, true, 6.0f));
   const ThreatId hearer = fx.spawnThreatAt(hearerDef, fx.roomA, {2.0f, 5.0f});
 
-  // Within radius → a candidate, geometry fields filled (the system
-  // stamps the rest — R5).
+  // Within capacity → the record: reason kHearing, observed/room/position
+  // the SOUND's (the deliberate schema extension, SIM-048 D5), time the
+  // emission time (instantaneous propagation, Q-C), confidence flat at
+  // the default in v1 (D5's sanctioned fallback).
   {
     const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
-    const std::vector<Observation> heard = detectHearing(world, hearer);
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                               Vec2{6.0f, 5.0f}, 10.0f});
+    world.events().resolve(world);
+    const std::vector<const Observation *> heard =
+        observedPairs(fx.harness, hearer, guard);
     REQUIRE(heard.size() == 1u);
-    REQUIRE(heard[0].observer == hearer);
-    REQUIRE(heard[0].observed == guard);
-    REQUIRE(heard[0].room == fx.roomA);
-    REQUIRE(heard[0].position.x == 6.0f);
-    REQUIRE(heard[0].position.y == 5.0f);
-    // Candidate records carry their defaults until the system stamps them.
-    REQUIRE(heard[0].confidence == kDefaultObservationConfidence);
-    setLocation(world, guard, fx.roomA, Vec2{8.5f, 5.0f}); // 6.5 m > 6 m
-    REQUIRE(detectHearing(world, hearer).empty());
-    setLocation(world, guard, fx.roomA, Vec2{8.0f, 5.0f}); // exactly 6 m
-    REQUIRE(detectHearing(world, hearer).size() == 1u); // inclusive boundary
-    // Park the guard beyond the radius, so the blocks that follow see
-    // only their own injected state.
-    setLocation(world, guard, fx.roomA, Vec2{9.5f, 5.0f});
+    REQUIRE(heard[0]->reason == ObservationKind::kHearing);
+    REQUIRE(heard[0]->room == fx.roomA); // the sound's room
+    REQUIRE(heard[0]->position.x == 6.0f);
+    REQUIRE(heard[0]->position.y == 5.0f);
+    REQUIRE(heard[0]->confidence == kDefaultObservationConfidence);
+    REQUIRE(heard[0]->time == world.now());
+    // Beyond capacity: 6.5 m > 6.0 — nothing.
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                               Vec2{8.5f, 5.0f}, 10.0f});
+    world.events().resolve(world);
+    REQUIRE(observedPairs(fx.harness, hearer, guard).size() == 1u);
+    // The boundary is inclusive: exactly 6.0 m → heard.
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                               Vec2{8.0f, 5.0f}, 10.0f});
+    world.events().resolve(world);
+    REQUIRE(observedPairs(fx.harness, hearer, guard).size() == 2u);
   }
 
-  // Self-observation is excluded (the rule-level exclusion, R4).
+  // Sensitivity scales each listener's capacity — the neutral-anchor
+  // theorem (SIM-048 D4): one 3 m sound, three listeners at 3 m. Neutral
+  // (radius 10 → sensitivity 1.0) hears exactly the range; a 2×-radius
+  // listener (20 → 2.0) hears; a half-radius listener (5 → 0.5) does not.
+  {
+    ThreatPerceptionFixture fx2;
+    SIM_HARNESS_CONTEXT(fx2.harness);
+    WorldState &world2 = fx2.world();
+    const CharacterId source = fx2.spawnGuardAt(fx2.roomA, {5.0f, 5.0f});
+    const AgentDefinitionId neutralDef = addThreatDefinition(
+        world2, "NeutralEar", sensesWith(false, 0.0f, true, 10.0f));
+    const AgentDefinitionId wideDef =
+        addThreatDefinition(world2, "WideEar",
+                            sensesWith(false, 0.0f, true, 20.0f));
+    const AgentDefinitionId halfDef =
+        addThreatDefinition(world2, "HalfEar",
+                            sensesWith(false, 0.0f, true, 5.0f));
+    const ThreatId neutral =
+        fx2.spawnThreatAt(neutralDef, fx2.roomA, {8.0f, 5.0f});
+    const ThreatId wide = fx2.spawnThreatAt(wideDef, fx2.roomA, {2.0f, 5.0f});
+    const ThreatId half = fx2.spawnThreatAt(halfDef, fx2.roomA, {2.0f, 5.0f});
+    emitSound(world2, SoundSpec{SoundCategory::kImpact, source, fx2.roomA,
+                                Vec2{5.0f, 5.0f}, 3.0f});
+    world2.events().resolve(world2);
+    REQUIRE(observedPairs(fx2.harness, neutral, source).size() == 1u); // 3.0 ≤ 3.0
+    REQUIRE(observedPairs(fx2.harness, wide, source).size() == 1u);    // 3.0 ≤ 6.0
+    REQUIRE(observedPairs(fx2.harness, half, source).empty());         // 3.0 > 1.5
+    (void)half;
+  }
+
+  // Self-exclusion: the emitter never hears its own sound (SIM-048 D4) —
+  // a lone threat emitting at its own position hears nothing, whatever
+  // the range.
   {
     ThreatPerceptionFixture solo;
     SIM_HARNESS_CONTEXT(solo.harness);
     const AgentDefinitionId def = addThreatDefinition(
         solo.world(), "Solo", sensesWith(false, 0.0f, true, 10.0f));
     const ThreatId lone = solo.spawnThreatAt(def, solo.roomA, {5.0f, 5.0f});
-    REQUIRE(detectHearing(solo.world(), lone).empty());
+    emitSound(solo.world(), SoundSpec{SoundCategory::kImpact, lone,
+                                      solo.roomA, Vec2{5.0f, 5.0f}, 100.0f});
+    solo.world().events().resolve(solo.world());
+    for (const EventRecorder::Entry &entry : observations(solo.harness)) {
+      REQUIRE(obsAt(entry).observer != lone);
+    }
   }
 
-  // The room barrier: hearing never crosses rooms (SIM-048's territory) —
-  // even with a radius wide enough to span both rooms, the room compare
-  // gates first.
+  // Fail-closed (the unchanged posture): the listener set is exactly the
+  // kHearing holders with a usable radius — no default-wide ear.
   {
-    ThreatPerceptionFixture split;
-    SIM_HARNESS_CONTEXT(split.harness);
-    const AgentDefinitionId def = addThreatDefinition(
-        split.world(), "WideEar", sensesWith(false, 0.0f, true, 100.0f));
-    const ThreatId listener =
-        split.spawnThreatAt(def, split.roomA, {2.0f, 5.0f});
-    const CharacterId other = split.spawnGuardAt(split.roomB, {12.0f, 5.0f});
-    const std::vector<Observation> heard =
-        detectHearing(split.world(), listener);
-    REQUIRE(heard.empty()); // the barrier holds regardless of separation
-    (void)other;
-  }
-
-  // Non-finite separation fails the gate CLOSED (the seam-injection case;
-  // every public write path validates strictly-finite positions).
-  {
+    // A character's {kSameRoom} attach: the capability gate excludes it.
+    // A component-less entity (no Senses) and a possessed kind with no
+    // authored radius entry (rangeFor answers 0) sit at (4,5), and the
+    // sound lands right beside all three.
     const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
-    registry.get<CharacterState>(enttHandle(guard))
-        .agent.position.x = std::numeric_limits<float>::quiet_NaN();
-    REQUIRE(detectHearing(world, hearer).empty());
-  }
-
-  // An observer without Senses answers empty (fail-safe — the rule never
-  // throws for invalid input).
-  {
     const EntityId bare = world.entities().create();
     registry.emplace<AgentState>(enttHandle(bare),
                                  AgentState{fx.roomA, {4.0f, 5.0f}});
-    REQUIRE(detectHearing(world, bare).empty());
-  }
-
-  // A possessed kind with no authored radius entry detects nothing
-  // (rangeFor's absent-entry default for kHearing is 0 — no default-wide
-  // ear).
-  {
     const EntityId earless = world.entities().create();
     registry.emplace<AgentState>(enttHandle(earless),
                                  AgentState{fx.roomA, {4.0f, 5.0f}});
     registry.emplace<Senses>(enttHandle(earless),
                              Senses{{ObservationKind::kHearing}, {}});
-    REQUIRE(detectHearing(world, earless).empty());
+    emitSound(world, SoundSpec{SoundCategory::kImpact, guard, fx.roomA,
+                               Vec2{4.0f, 5.0f}, 10.0f});
+    world.events().resolve(world);
+    for (const EventRecorder::Entry &entry : observations(fx.harness)) {
+      const Observation &o = obsAt(entry);
+      REQUIRE_FALSE(o.observer == guard);   // characters hear nothing
+      REQUIRE_FALSE(o.observer == bare);    // no Senses, no ear
+      REQUIRE_FALSE(o.observer == earless); // radius 0, no ear
+    }
   }
 
-  // The hook's whole character: in the U-room, a sightline between the
-  // arms is BLOCKED by the notch walls — vision (same observer, same
-  // room, within range) admits nothing, while hearing admits the pair.
-  // A dedicated U-room world (the fixture's room A is square — the U
-  // geometry needs its own blueprint entry).
+  // Non-finite separation fails the gate CLOSED (the seam-injection case;
+  // every public write path validates strictly-finite positions): the
+  // arrival budget goes non-finite and the poisoned listener hears
+  // nothing — even from a sound at its own position with a huge range.
+  {
+    const ThreatId poisoned =
+        fx.spawnThreatAt(hearerDef, fx.roomA, {6.0f, 5.0f});
+    registry.get<AgentState>(enttHandle(poisoned)).position.x =
+        std::numeric_limits<float>::quiet_NaN();
+    const CharacterId source = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
+    emitSound(world, SoundSpec{SoundCategory::kImpact, source, fx.roomA,
+                               Vec2{6.0f, 5.0f}, 100.0f});
+    world.events().resolve(world);
+    for (const EventRecorder::Entry &entry : observations(fx.harness)) {
+      REQUIRE_FALSE(obsAt(entry).observer == poisoned);
+    }
+  }
+
+  // Fail-safe at the write site (§4.4/§5 test 18): garbage specs produce
+  // no arrivals and never throw.
+  {
+    ThreatPerceptionFixture fx3;
+    SIM_HARNESS_CONTEXT(fx3.harness);
+    WorldState &world3 = fx3.world();
+    const CharacterId source = fx3.spawnGuardAt(fx3.roomA, {5.0f, 5.0f});
+    const AgentDefinitionId def = addThreatDefinition(
+        world3, "Listener", sensesWith(false, 0.0f, true, 10.0f));
+    fx3.spawnThreatAt(def, fx3.roomA, {8.0f, 5.0f});
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    emitSound(world3, SoundSpec{SoundCategory::kImpact, source, fx3.roomA,
+                                Vec2{nan, 5.0f}, 10.0f}); // NaN position
+    emitSound(world3, SoundSpec{SoundCategory::kImpact, source, fx3.roomA,
+                                Vec2{5.0f, 5.0f}, nan}); // NaN range
+    emitSound(world3, SoundSpec{SoundCategory::kImpact, source, fx3.roomA,
+                                Vec2{5.0f, 5.0f}, -5.0f}); // negative range
+    emitSound(world3, SoundSpec{SoundCategory::kImpact, source, fx3.roomA,
+                                Vec2{5.0f, 5.0f}, inf}); // infinite range
+    emitSound(world3, SoundSpec{SoundCategory::kImpact, source, RoomId(999),
+                                Vec2{5.0f, 5.0f}, 10.0f}); // unknown room
+    world3.events().resolve(world3);
+    REQUIRE(observations(fx3.harness).empty()); // nothing arrived
+  }
+
+  // The room barrier, RE-FOUNDED by SIM-048: hearing now crosses rooms
+  // through connected doorways — and ONLY through them.
+  // (a) No doorway: the shared wall carries no acoustic edge, so a sound
+  // in room B never reaches room A — not even with a 100 m radius
+  // (sensitivity 10 → capacity 10 × range) and a 100 m sound.
+  {
+    const AgentDefinitionId wideEarDef = addThreatDefinition(
+        world, "WideEar", sensesWith(false, 0.0f, true, 100.0f));
+    const ThreatId listener =
+        fx.spawnThreatAt(wideEarDef, fx.roomA, {2.0f, 5.0f});
+    const CharacterId inB = fx.spawnGuardAt(fx.roomB, {12.0f, 5.0f});
+    emitSound(world, SoundSpec{SoundCategory::kImpact, inB, fx.roomB,
+                               Vec2{12.0f, 5.0f}, 100.0f});
+    world.events().resolve(world);
+    REQUIRE(observedPairs(fx.harness, listener, inB).empty());
+  }
+
+  // (b) A doorway carries the sound — and the door STATE is the
+  // attenuation: source (12,5) in room B → door (10,5) is 2 m; the open
+  // penalty is 2 m, the closed penalty 8 m; door → listener (2,5) in
+  // room A is 8 m. Capacity 12 × 1.0 = 12: CLOSED → 18 m, not heard;
+  // OPEN → 12 m, heard (inclusive). The record's room is the SOUND's.
+  {
+    SimHarness doorHarness(kThreatPerceptionSeed);
+    WorldState &doorWorld = doorHarness.world();
+    const RoomId roomA = addRoom(doorWorld, roomSquare(0.0f, 0.0f), "A");
+    const RoomId roomB = addRoom(doorWorld, roomSquare(10.0f, 0.0f), "B");
+    REQUIRE(doorWorld.blueprint().addDoor(roomA, 1, 0.5f, 1.0f) ==
+            Status::kOk);
+    doorWorld.environment().compile(doorWorld.blueprint());
+    const AgentDefinitionId guardDef = addCharacterDefinition(doorWorld);
+    const AgentDefinitionId earDef = addThreatDefinition(
+        doorWorld, "DoorEar", sensesWith(false, 0.0f, true, 10.0f));
+    ThreatId listener;
+    REQUIRE(spawnThreat(doorWorld, earDef, roomA, Vec2{2.0f, 5.0f},
+                        listener) == Status::kOk);
+    CharacterId source;
+    REQUIRE(spawnCharacter(doorWorld, guardDef, roomB, Vec2{12.0f, 5.0f},
+                           source) == Status::kOk);
+
+    // Closed (the compile's reset state): 2 + 8 + 8 = 18 > 12 — nothing.
+    emitSound(doorWorld, SoundSpec{SoundCategory::kImpact, source, roomB,
+                                   Vec2{12.0f, 5.0f}, 12.0f});
+    doorWorld.events().resolve(doorWorld);
+    REQUIRE(observedPairs(doorHarness, listener, source).empty());
+
+    // Open: 2 + 2 + 8 = 12 ≤ 12 — heard through the doorway.
+    REQUIRE(doorWorld.environment().openDoor(roomA, 1, 0.5f) ==
+            Status::kOk);
+    emitSound(doorWorld, SoundSpec{SoundCategory::kImpact, source, roomB,
+                                   Vec2{12.0f, 5.0f}, 12.0f});
+    doorWorld.events().resolve(doorWorld);
+    const std::vector<const Observation *> heard =
+        observedPairs(doorHarness, listener, source);
+    REQUIRE(heard.size() == 1u);
+    REQUIRE(heard[0]->room == roomB); // the SOUND's room, not the listener's
+  }
+
+  // The hook's whole character, re-founded: in the U-room, a sightline
+  // between the arms is BLOCKED by the notch walls — vision (same room,
+  // within range) admits nothing — while a sound needs NO line-of-sight
+  // (the no-LOS posture is inherited verbatim, SIM-048 D3): the threat
+  // hears the emission at the stranded character's position.
   {
     SimHarness uHarness(kThreatPerceptionSeed);
     WorldState &uWorld = uHarness.world();
@@ -462,7 +615,7 @@ TEST_CASE("Threat perception: detectHearing admits by radius with no "
     uWorld.environment().compile(uWorld.blueprint());
     const AgentDefinitionId uGuard = addCharacterDefinition(uWorld);
     // Both senses, both radii wide enough to span the arms (9 m apart):
-    // the vision/half contrast is the room's walls, not the ranges.
+    // the vision/hearing contrast is the room's walls, not the ranges.
     const AgentDefinitionId uDef = addThreatDefinition(
         uWorld, "UWatcher", sensesWith(true, 10.0f, true, 10.0f));
     ThreatId watcher;
@@ -475,19 +628,23 @@ TEST_CASE("Threat perception: detectHearing admits by radius with no "
     // Vision: same room, within range — but the sightline crosses the
     // notch walls (x = 3 and x = 9 at y = 8): blocked.
     REQUIRE(detectSameRoom(uWorld, watcher).empty());
-    // Hearing: no sightline test — admitted.
-    const std::vector<Observation> heard = detectHearing(uWorld, watcher);
+    // Hearing: no sightline test — the 9 m budget ≤ 12 × 1.0: admitted.
+    emitSound(uWorld, SoundSpec{SoundCategory::kFootstep, stranded, uRoom,
+                                Vec2{10.5f, 8.0f}, 12.0f});
+    uWorld.events().resolve(uWorld);
+    const std::vector<const Observation *> heard =
+        observedPairs(uHarness, watcher, stranded);
     REQUIRE(heard.size() == 1u);
-    REQUIRE(heard[0].observed == stranded);
-    REQUIRE(heard[0].room == uRoom);
+    REQUIRE(heard[0]->room == uRoom);
   }
 
-  // D5: the radius is the pure authored value — no attribute modulation
-  // on either side (unlike vision's effectiveRangeFrom terms). Both
-  // discriminators use the SAME 6 m radius: a maximally-aware hearer
-  // (awareness 100 would widen a vision range to 7.8 m) still stops at
-  // 6 m, and a maximally-stealthy target (stealth 100 would shrink a
-  // vision range to 4.2 m) is still heard at 4.5 m.
+  // D5, re-founded: the listener's sensitivity is the PURE authored value
+  // over the anchor — no attribute modulation on the listener side (an
+  // awareness-100 threat does NOT hear 1.3× farther), and the write site
+  // reads no source attribute either: a stealth-100 source's emission is
+  // heard at the same distance as a neutral one. (The footstep RANGE's
+  // stealth modulation is the movement emitter's — SIM-048 D4 — pinned
+  // in test_sound.cpp.)
   {
     ThreatProperties sharpProps = sensesWith(false, 0.0f, true, 6.0f);
     auto sharp = AttributeSet::tryCreate({50, 50, 100, 50, 50, 50, 50});
@@ -498,33 +655,36 @@ TEST_CASE("Threat perception: detectHearing admits by radius with no "
     const ThreatId sharpEar =
         fx.spawnThreatAt(sharpDef, fx.roomA, {2.0f, 5.0f});
 
+    // Capacity at range 6: 6 × 0.6 = 3.6 m. 3.5 m — heard; 4.2 m — NOT
+    // (an awareness-widened capacity would be 3.6 × 1.3 = 4.68 and hear
+    // it): the listener's attributes do not touch the sensitivity.
+    const CharacterId near = fx.spawnGuardAt(fx.roomA, {5.5f, 5.0f});
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, near, fx.roomA,
+                               Vec2{5.5f, 5.0f}, 6.0f});
+    world.events().resolve(world);
+    REQUIRE(observedPairs(fx.harness, sharpEar, near).size() == 1u);
+    const CharacterId farther = fx.spawnGuardAt(fx.roomA, {6.2f, 5.0f});
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, farther, fx.roomA,
+                               Vec2{6.2f, 5.0f}, 6.0f});
+    world.events().resolve(world);
+    REQUIRE(observedPairs(fx.harness, sharpEar, farther).empty());
+
+    // The source side: stealth 100 does not gate the write site — the
+    // emission's range is the emitter's input, not a function of the
+    // source's attributes. 4.5 m ≤ 6.0 (capacity at range 10): heard.
     CharacterProperties slinkProps;
     auto slink = AttributeSet::tryCreate({50, 50, 50, 50, 50, 100, 50});
     REQUIRE(slink.has_value());
     slinkProps.attributes = std::move(*slink);
     const AgentDefinitionId slinkDef =
         addCharacterDefinition(world, "Slink", slinkProps);
-    CharacterId nearTarget; // 4.5 m ≤ 6 — heard
+    CharacterId slinkSrc;
     REQUIRE(spawnCharacter(world, slinkDef, fx.roomA, Vec2{6.5f, 5.0f},
-                           nearTarget) == Status::kOk);
-    CharacterId farTarget; // 7.5 m > 6 — not heard
-    REQUIRE(spawnCharacter(world, slinkDef, fx.roomA, Vec2{9.5f, 5.0f},
-                           farTarget) == Status::kOk);
-
-    // The far target is beyond the radius for EVERY observer in the room
-    // (the hearer's awareness cannot widen a hearing radius); the near
-    // target is inside it (the target's stealth cannot shrink it). Other
-    // room occupants (the earlier blocks' entities) are irrelevant —
-    // neither discriminator depends on them.
-    const std::vector<Observation> heard = detectHearing(world, sharpEar);
-    bool heardNear = false;
-    for (const Observation &o : heard) {
-      REQUIRE(o.observed != farTarget); // no awareness widening
-      if (o.observed == nearTarget) {
-        heardNear = true;
-      }
-    }
-    REQUIRE(heardNear); // no stealth shrinking
+                           slinkSrc) == Status::kOk);
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, slinkSrc, fx.roomA,
+                               Vec2{6.5f, 5.0f}, 10.0f});
+    world.events().resolve(world);
+    REQUIRE(observedPairs(fx.harness, sharpEar, slinkSrc).size() == 1u);
   }
 }
 
@@ -729,7 +889,11 @@ TEST_CASE("Threat perception: ThreatDetected fires for threat-to-character "
     REQUIRE(recognition < observedGuardToThreat);
   }
 
-  // Hearing detections are recognised too — recognition is sense-agnostic.
+  // SIM-048: hearing no longer rides recognition — recognition is
+  // vision's event (SIM-040 D8's gate is the perception system's, and
+  // the sound module never publishes ThreatDetected, SIM-048 D4). A
+  // heard sound installs the kHearing record and NOTHING else on the
+  // recognition channel.
   {
     ThreatPerceptionFixture fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -738,13 +902,15 @@ TEST_CASE("Threat perception: ThreatDetected fires for threat-to-character "
                             sensesWith(false, 0.0f, true, 10.0f));
     const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
     const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
+    // The character's footstep: 2 m ≤ 6 × 1.0 — heard (the character is
+    // stationary, so the test drives the write site directly; the
+    // movement emission's own pin lives in test_sound.cpp).
+    emitSound(fx.world(), SoundSpec{SoundCategory::kFootstep, guard,
+                                    fx.roomA, Vec2{6.0f, 5.0f}, 6.0f});
     REQUIRE(fx.harness.runSteps(1) == Status::kOk);
-    const std::vector<EventRecorder::Entry> detections =
-        threatDetections(fx.harness);
-    REQUIRE(detections.size() == 1u);
-    const ThreatDetected &event = std::get<ThreatDetected>(detections[0].event);
-    REQUIRE(event.threat == ear);
-    REQUIRE(event.observer == guard);
+    REQUIRE(observedPairs(fx.harness, ear, guard).size() == 1u);
+    // ...but no recognition rides it.
+    REQUIRE(threatDetections(fx.harness).empty());
   }
 
   // Cadence (D8): a continuing detection re-emits EVERY step — no
@@ -830,7 +996,11 @@ TEST_CASE("Threat perception: detection is not omniscient — senses, rooms "
     REQUIRE(guardSawThreat);
   }
 
-  // Hearing does not cross rooms — even a 100 m radius.
+  // Walls block the noise model: with no doorway between the rooms, a
+  // sound in room B never reaches a listener in room A — not even with a
+  // 100 m authored radius (sensitivity 10, capacity 10 × range) and a
+  // 100 m sound (SIM-048 D3: doors are the single source of acoustic
+  // connection; a shared wall carries no edge).
   {
     ThreatPerceptionFixture fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -838,6 +1008,8 @@ TEST_CASE("Threat perception: detection is not omniscient — senses, rooms "
         fx.world(), "WideEar", sensesWith(false, 0.0f, true, 100.0f));
     const ThreatId listener = fx.spawnThreatAt(wideEar, fx.roomA, {2.0f, 5.0f});
     const CharacterId guard = fx.spawnGuardAt(fx.roomB, {12.0f, 5.0f});
+    emitSound(fx.world(), SoundSpec{SoundCategory::kImpact, guard, fx.roomB,
+                                    Vec2{12.0f, 5.0f}, 100.0f});
     REQUIRE(fx.harness.runSteps(1) == Status::kOk);
     for (const EventRecorder::Entry &entry : observations(fx.harness)) {
       REQUIRE(obsAt(entry).observer != listener);
@@ -876,7 +1048,8 @@ TEST_CASE("Threat perception: different threat types produce different "
 
   // One character at (5,5); three threat types around it: wide vision
   // (sees, 3 m), narrow vision (3 m radius — the character is 4 m away,
-  // unseen), hearing (5 m radius — hears at 2 m).
+  // unseen), hearing (5 m authored radius → sensitivity 0.5 — hears the
+  // character's footstep at 2 m).
   const AgentDefinitionId wideDef =
       addThreatDefinition(world, "Wide", sensesWith(true, 10.0f, false, 0.0f));
   const AgentDefinitionId narrowDef =
@@ -888,6 +1061,13 @@ TEST_CASE("Threat perception: different threat types produce different "
   const ThreatId narrow = fx.spawnThreatAt(narrowDef, fx.roomA, {9.0f, 5.0f});
   const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {7.0f, 5.0f});
   const CharacterId guard = fx.spawnGuardAt(fx.roomA, {5.0f, 5.0f});
+
+  // SIM-048: hearing needs a sound source — the still character emits
+  // nothing on its own, so the test emits its footstep directly (2 m ≤
+  // 6 × 0.5 = 3.0; the movement emission's own pin lives in
+  // test_sound.cpp).
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                             Vec2{5.0f, 5.0f}, 6.0f});
 
   REQUIRE(fx.harness.runSteps(1) == Status::kOk);
 
@@ -920,14 +1100,17 @@ TEST_CASE("Threat perception: different threat types produce different "
   REQUIRE(earHears == 1u);
   REQUIRE(earReasonHearing);
 
-  // Recognition follows the capabilities: two detections (wide, ear),
-  // none from the narrow seer.
+  // Recognition follows VISION only (SIM-048 D4: no ThreatDetected
+  // rides sound records — recognition is the perception system's
+  // classification of its own candidates): the wide seer's detection,
+  // and the ear's heard footstep publishes NO recognition.
   const std::vector<EventRecorder::Entry> detections =
       threatDetections(fx.harness);
-  REQUIRE(detections.size() == 2u);
-  for (const EventRecorder::Entry &entry : detections) {
-    const ThreatDetected &event = std::get<ThreatDetected>(entry.event);
-    REQUIRE((event.threat == wide || event.threat == ear));
+  REQUIRE(detections.size() == 1u);
+  {
+    const ThreatDetected &event =
+        std::get<ThreatDetected>(detections[0].event);
+    REQUIRE(event.threat == wide);
     REQUIRE(event.observer == guard);
   }
 }
@@ -970,8 +1153,10 @@ TEST_CASE("Threat perception: observations reach the threat's KnowledgeBase "
     REQUIRE(kb->knownRooms.count(fx.roomA) == 1u);
   }
 
-  // Hearing-sourced knowledge: the same channel fills the same beliefs —
-  // knowledge does not ask which sense delivered.
+  // Hearing-sourced knowledge, re-founded (SIM-048): the sound module
+  // publishes the same channel — a footstep at the character's position
+  // fills the same belief slots; knowledge does not ask which sense
+  // delivered.
   {
     ThreatPerceptionFixture fx;
     SIM_HARNESS_CONTEXT(fx.harness);
@@ -981,8 +1166,13 @@ TEST_CASE("Threat perception: observations reach the threat's KnowledgeBase "
                             sensesWith(false, 0.0f, true, 10.0f));
     const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
     const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
+    REQUIRE(fx.harness.runSteps(1) == Status::kOk); // flush the spawns
 
-    REQUIRE(fx.harness.runSteps(1) == Status::kOk);
+    // The footstep: 2 m ≤ 6 × 1.0 — heard; the record rides the shipped
+    // channel and the handler installs it like any observation.
+    emitSound(fx.world(), SoundSpec{SoundCategory::kFootstep, guard,
+                                    fx.roomA, Vec2{6.0f, 5.0f}, 6.0f});
+    fx.world().events().resolve(fx.world());
 
     const KnownEntity *belief = findKnownEntity(fx.world(), ear, guard);
     REQUIRE(belief != nullptr);
@@ -1002,15 +1192,17 @@ TEST_CASE("Threat perception: observations reach the threat's KnowledgeBase "
 }
 
 // ---------------------------------------------------------------------------
-// D10 + R6 — stamping, and first-kind-wins across the two kinds
+// D10 + R6 (SIM-048-refounded) — stamping, and one record per pair
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Threat perception: observations are stamped — time, confidence, "
           "reason — and first-kind-wins",
           "[threat-perception]") {
   // A threat with BOTH senses and a character within both ranges: one
-  // observation for the pair, claimed by vision (kSameRoom is declared
-  // first — R6's declaration order is the priority order).
+  // observation for the pair, the vision claim (SIM-048: the perception
+  // loop no longer samples kHearing — the sound module publishes outside
+  // it — and the still character emits nothing, so no hearing record
+  // exists to compete with or coexist alongside).
   ThreatPerceptionFixture fx;
   SIM_HARNESS_CONTEXT(fx.harness);
   const AgentDefinitionId bothDef = addThreatDefinition(
@@ -1026,7 +1218,7 @@ TEST_CASE("Threat perception: observations are stamped — time, confidence, "
       continue;
     }
     ++threatObservations;
-    REQUIRE(o.reason == ObservationKind::kSameRoom); // vision wins (R6)
+    REQUIRE(o.reason == ObservationKind::kSameRoom); // vision's claim (R6)
     REQUIRE(o.time == fx.world().now());             // R5: stamped
     REQUIRE(o.confidence == kDefaultObservationConfidence); // constant (D10)
     REQUIRE(o.room == fx.roomA);
@@ -1045,8 +1237,11 @@ TEST_CASE("Threat perception: observations are stamped — time, confidence, "
   REQUIRE(bothEvent.threat == both);
   REQUIRE(bothEvent.observer == guard);
 
-  // A hearing-only observer stamps kHearing — the reason names the
-  // admitting capability (R2), and the stamping is the one system path.
+  // A hearing-only observer's records are stamped by the WRITE SITE
+  // (SIM-048): emitSound stamps time = the emission time (instantaneous
+  // propagation, Q-C) and confidence flat at the default in v1 (D5's
+  // sanctioned fallback) — the record publishes fully stamped, reason
+  // kHearing.
   {
     ThreatPerceptionFixture fx2;
     SIM_HARNESS_CONTEXT(fx2.harness);
@@ -1055,7 +1250,10 @@ TEST_CASE("Threat perception: observations are stamped — time, confidence, "
                             sensesWith(false, 0.0f, true, 8.0f));
     const ThreatId ear = fx2.spawnThreatAt(earDef, fx2.roomA, {4.0f, 5.0f});
     const CharacterId guard = fx2.spawnGuardAt(fx2.roomA, {6.0f, 5.0f});
-    REQUIRE(fx2.harness.runSteps(1) == Status::kOk);
+    // 2 m ≤ 6 × 0.8 = 4.8 — heard.
+    emitSound(fx2.world(), SoundSpec{SoundCategory::kFootstep, guard,
+                                     fx2.roomA, Vec2{6.0f, 5.0f}, 6.0f});
+    fx2.world().events().resolve(fx2.world());
     bool sawHearingRecord = false;
     for (const EventRecorder::Entry &entry : observations(fx2.harness)) {
       const Observation &o = obsAt(entry);
@@ -1064,7 +1262,7 @@ TEST_CASE("Threat perception: observations are stamped — time, confidence, "
       }
       sawHearingRecord = true;
       REQUIRE(o.reason == ObservationKind::kHearing);
-      REQUIRE(o.time == fx2.world().now());
+      REQUIRE(o.time == fx2.world().now()); // stamped at emission (Q-C)
       REQUIRE(o.confidence == kDefaultObservationConfidence);
     }
     REQUIRE(sawHearingRecord);

@@ -8,7 +8,7 @@
 /// The perception system's public surface: the \c ObservationKind capability
 /// enum, the \c Observation record, the per-agent \c Senses component, the
 /// observables seam (\c findObservables), the detection rules
-/// (\c detectSameRoom, \c detectHearing) and the per-step system entry point
+/// (\c detectSameRoom) and the per-step system entry point
 /// (\c updatePerception). Perception is the simulation's first step away
 /// from omniscience: agents never read world state through it — they
 /// receive \c Observation records, snapshots of what their senses admitted.
@@ -19,12 +19,15 @@
 /// detection rule that implements it (one free function per kind, dispatched
 /// fail-closed), and the \c reason recorded in the observation it produces
 /// (proposal R2). M1 ships one kind, \c kSameRoom: same-room vision with a
-/// range limit and wall line-of-sight; SIM-040 adds \c kHearing: same-room
-/// acoustic detection by radius, no sightline. Adding a kind is a two-place
-/// change (enum member + \c kAllObservationKinds entry) plus its rule
-/// function; declaration order in the array is evaluation order, and R6
-/// makes that order the priority order (first kind wins per target per
-/// step — vision claims a target before hearing does).
+/// range limit and wall line-of-sight; SIM-040 adds \c kHearing; SIM-047 adds
+/// \c kMessage; SIM-048 retires the hearing rule, making \c kHearing and \c
+/// kMessage **module-published** kinds (their modules publish their records;
+/// the perception loop skips them — \c ruleForKind answers null). Adding a
+/// kind is a two-place change (enum member + \c kAllObservationKinds entry)
+/// plus its rule function or its publishing module. R6's first-kind-wins
+/// dedup is scoped to the perception run: a rule-less kind publishes outside
+/// the loop, so a vision record and a sound record for the same pair can
+/// coexist (SIM-048 D4).
 ///
 /// \par The pipeline
 /// \c updatePerception walks every entity that has \c Senses (observers are
@@ -106,12 +109,16 @@ enum class ObservationKind {
              ///< room's walls block). The base range is the observer's
              ///< \c Senses configuration for this kind, defaulting to \c
              ///< kPerceptionRange (SIM-040 D1/D3).
-  kHearing, ///< Same-room hearing (SIM-040 D2): shared room, within the
-            ///< observer's authored hearing radius, **no line-of-sight
-            ///< requirement** — sound does not need a sightline. No acoustic
-            ///< model (cross-room, attenuation and noise are SIM-048's);
-            ///< the radius is the pure authored value (no attribute
-            ///< modulation — SIM-040 D5).
+  kHearing, ///< Noise-arrival hearing (SIM-048): the acoustic model
+            ///< (sound.hpp) — a sound propagates through connected spaces and
+            ///< is heard where the budget remains, scaled by the listener's
+            ///< sensitivity. The SIM-040 entity-radius rule retired with it:
+            ///< this kind is now **module-published** (like kMessage) — the
+            ///< sound module's emitSound publishes its records, the perception
+            ///< loop skips it (ruleForKind answers null), and \c
+            ///< Senses::has(kHearing) is the capability gate the sound module
+            ///< reads. Fail-closed: no radius set (or non-finite) means no
+            ///< hearing.
   kMessage, ///< A communication delivery (SIM-047): the record rode the
              ///< observation channel from another agent, not from a
              ///< detection capability. The one kind with **no rule
@@ -403,29 +410,16 @@ bool hasLineOfSight(const WorldState &world, RoomId room, const Vec2 &from,
 std::vector<Observation> detectSameRoom(const WorldState &world,
                                         EntityId observer);
 
-/// \brief The \c kHearing rule: candidates detected by same-room hearing
-/// (SIM-040 D2).
+/// \brief SIM-048: the \c kHearing rule (\c detectHearing) is **retired**.
 ///
-/// The acoustic hook, in R4's shape: pure, read-only, fail-safe, candidate
-/// records out. The observer must resolve through \c findAgent; its radius
-/// is \c Senses::rangeFor's answer for \c kHearing — the pure authored
-/// value, no attribute modulation (D5) — and a missing component, an
-/// absent/zero/non-finite radius answers **empty** (fail-closed: there is
-/// no default-wide ear). Targets come from \c findObservables in ascending
-/// token order. A target is a candidate iff it is not the observer, shares
-/// the observer's room, and lies within the radius (inclusive). **No line
-/// of sight test** — sound does not need a sightline; a wall around a
-/// corner does not muffle a room. No acoustic model (cross-room,
-/// attenuation, noise are SIM-048's). **Concealment does not gate hearing
-/// this ticket** (SIM-045): no noise model exists to gate (SIM-048's
-/// orbit), and the radius stays the pure authored value (SIM-040 D5).
-/// Non-finite separations fail the gate **closed**, as everywhere.
-///
-/// Output: candidate records with the geometry fields filled; \c time,
-/// \c confidence and \c reason carry their defaults until the system stamps
-/// them (R5).
-std::vector<Observation> detectHearing(const WorldState &world,
-                                       EntityId observer);
+/// The noise model replaced the entity-radius hearing rule (owner ruling
+/// Q-A): hearing **is** noise-arrival detection, published by the sound
+/// module (\c sound.hpp's \c emitSound) exactly as \c kMessage is published by
+/// the communication pass. \c kHearing is now a held-but-rule-less kind — \c
+/// ruleForKind answers null for it, and the perception loop skips it; the
+/// capability gate (\c Senses::has(kHearing), read by the sound module) is
+/// what remains of hearing on this surface. The authored \c kHearing radius is
+/// re-documented as listener **sensitivity** (threat.hpp's \c ThreatSenses).
 
 // ---------------------------------------------------------------------------
 // The system

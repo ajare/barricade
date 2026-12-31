@@ -16,6 +16,7 @@
 #include "barricade/world/environment.hpp"
 #include "barricade/world/events.hpp"
 #include "barricade/world/room.hpp"
+#include "barricade/world/sound.hpp"
 #include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -731,7 +732,27 @@ void updateMovement(WorldState &world) {
   std::sort(moving.begin(), moving.end());
 
   for (const AgentId id : moving) {
+    // SIM-048 D6.1: footsteps — one kFootstep per agent per step whose
+    // position changed, emitted at the post-consumption position. The
+    // position is read before and after the consumption; a zero-distance
+    // step emits nothing (still = silent, D9's recorded sub-ruling). The
+    // emission hangs off the step's finalisation, not the per-leg
+    // CharacterMoved — one emission across multiple legs or a crossing.
+    // Stealth modulates the range (D4): the agent's own definition through
+    // the centralised resolver, fail-closed to neutral (a threat — no
+    // attribute set — emits at base range).
+    const AgentState *before = findAgent(world, id);
+    const Vec2 beforePos = before != nullptr ? before->position : Vec2{};
     processAgent(world, id);
+    const AgentState *after = findAgent(world, id);
+    if (after == nullptr || beforePos == after->position) {
+      continue; // Not an agent any more, or it did not move: silent.
+    }
+    const float stealth =
+        attributeFractionsOf(world, id)
+            [static_cast<std::size_t>(AttributeKind::kStealth)];
+    emitSound(world, SoundSpec{SoundCategory::kFootstep, id, after->room,
+                               after->position, footstepSoundRange(stealth)});
   }
 }
 

@@ -29,6 +29,7 @@
 #include "barricade/world/objective_generation.hpp"
 #include "barricade/world/perception.hpp"
 #include "barricade/world/room.hpp"
+#include "barricade/world/sound.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include "support/harness_catch.hpp"
@@ -597,8 +598,13 @@ TEST_CASE("Threat objectives: investigate disturbance",
   const AgentDefinitionId earDef = fx.addThreatDef(earOnly, "Ear");
   const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
   const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
-  fx.perceiveAndResolve();
-  fx.settle();
+  // SIM-048: hearing is noise arrival — the still character is silent on
+  // its own, so the test drives the write site directly: the character's
+  // footstep at its position (2 m ≤ 6 × 1.0). The mechanism the rule
+  // consumes (the hearing log) is unchanged.
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                             Vec2{6.0f, 5.0f}, 6.0f});
+  fx.resolveAll();
 
   // The hearing is recorded.
   REQUIRE(recentHearings(world, ear, world.now()).size() == 1u);
@@ -613,13 +619,15 @@ TEST_CASE("Threat objectives: investigate disturbance",
   REQUIRE(std::get<PointTarget>(investigate->instance.target).point.x == 6.0f);
   REQUIRE(std::get<PointTarget>(investigate->instance.target).point.y == 5.0f);
 
-  // Two hearings: the held kInvestigate is untouched. Move the character and
-  // hear it again — the type is already held, so dedup suppresses the second
-  // candidate before the rule's tail selection is consulted (that pin lives
-  // in the next case).
+  // Two hearings: the held kInvestigate is untouched. Move the character
+  // and emit its second footstep — the type is already held, so dedup
+  // suppresses the second candidate before the rule's tail selection is
+  // consulted (that pin lives in the next case).
   REQUIRE(setLocation(world, guard, fx.roomA, {7.0f, 6.0f}) == Status::kOk);
   fx.settle();
-  fx.perceiveAndResolve();
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                             Vec2{7.0f, 6.0f}, 6.0f});
+  fx.resolveAll();
   REQUIRE(recentHearings(world, ear, world.now()).size() == 2u);
   // The held kInvestigate is untouched (dedup: the type is already held).
   fx.generateAndResolve();
@@ -646,15 +654,21 @@ TEST_CASE("Threat objectives: investigate takes the delivery-order tail",
   const AgentDefinitionId earDef = fx.addThreatDef(earOnly, "Ear");
   const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
   const CharacterId character = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
-  fx.perceiveAndResolve();
+  // Hearing #1 at {6, 5} (SIM-048: driven at the write site — the still
+  // character emits nothing on its own): the footstep at its position.
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, character, fx.roomA,
+                             Vec2{6.0f, 5.0f}, 6.0f});
+  fx.resolveAll();
   fx.settle();
 
-  // Hearing #1 at {6, 5}. Move the character and hear it again: hearing #2
-  // at {7, 6}. The log now carries both, in delivery order.
+  // Move the character and emit hearing #2 at {7, 6}: the log now
+  // carries both, in delivery order.
   REQUIRE(setLocation(world, character, fx.roomA, {7.0f, 6.0f}) ==
           Status::kOk);
   fx.settle();
-  fx.perceiveAndResolve();
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, character, fx.roomA,
+                             Vec2{7.0f, 6.0f}, 6.0f});
+  fx.resolveAll();
   REQUIRE(recentHearings(world, ear, world.now()).size() == 2u);
 
   // Empty set, two hearings: the rule fires once, at the delivery-order
@@ -682,7 +696,12 @@ TEST_CASE("Threat objectives: investigate window boundaries",
   const AgentDefinitionId earDef = fx.addThreatDef(earOnly, "Ear");
   const ThreatId ear = fx.spawnThreatAt(earDef, fx.roomA, {4.0f, 5.0f});
   const CharacterId guard = fx.spawnGuardAt(fx.roomA, {6.0f, 5.0f});
-  fx.perceiveAndResolve();
+  // SIM-048: driven at the write site (the still character emits nothing
+  // on its own): the footstep at the character's position (2 m ≤ 6 ×
+  // 1.0).
+  emitSound(world, SoundSpec{SoundCategory::kFootstep, guard, fx.roomA,
+                             Vec2{6.0f, 5.0f}, 6.0f});
+  fx.resolveAll();
   fx.settle();
 
   // The hearing installed a belief about the character (the sound source).

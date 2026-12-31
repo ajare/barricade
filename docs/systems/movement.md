@@ -103,9 +103,24 @@ Finishing the last crossing **arrives**: status `kIdle`, plan cleared,
 `MovementCompleted` publishes. The character stays exactly where the
 arrival point put it.
 
-Finishing the last crossing **arrives**: status `kIdle`, plan cleared,
-`MovementCompleted` publishes. The character stays exactly where the
-arrival point put it.
+## Footsteps: the acoustic consequence (SIM-048)
+
+Movement is the simulation's largest noise producer, and SIM-048 hangs an
+emission off the step's finalisation: each agent whose position changed
+during the step emits **one `kFootstep`** through the sound module's
+single write site (`emitSound`), at its **post-consumption position**,
+with range `kFootstepSoundRange` × the stealth term (`footstepSoundRange`
+— the centred multiplier: neutral ×1.0 at stealth 50, ×0.7 at 100, ×1.3
+at 0; [sound.md](sound.md)). One emission per agent per step even across
+multiple legs or a doorway crossing — the emission hangs off the step's
+finalisation, not the per-leg `CharacterMoved`. A zero-distance step emits
+nothing: **still = silent** (D9's recorded sub-ruling). Emission order
+follows the movement walk's ascending token order.
+
+The movement-forced door opening at a crossing emits **no** `kDoor` — the
+door creak belongs to the action-driven transition (the executor's
+completion block, [doors.md](doors.md)); a movement crossing that forces
+a door open is routine and silent (v1 — recorded in SIM-048 §1.3).
 
 ## Door policy (R2)
 
@@ -219,7 +234,9 @@ is geometry, not speed, and stays a constant. See
   roll (Q4-A ruled it out). The "no evasion mechanic exists" claim this
   boundary once carried is obsolete.
 - **No door events**: the doors.md boundary stands; restoration is
-  silent bookkeeping.
+  silent bookkeeping — and a movement-forced crossing emits no `kDoor`
+  sound either (SIM-048's recorded v1 quirk, above). Movement's acoustic
+  output is the footstep only (SIM-048).
 - **No multi-floor or elevation**: one shared coordinate plane
   (characters.md).
 - **Extension points**: the per-agent time anchor (a future stamina system
@@ -235,7 +252,8 @@ is geometry, not speed, and stays a constant. See
   budget, D9), `docs/proposals/sim-043-threat-planning-and-movement.md`
   (the agent-scope generalisation),
   `docs/proposals/sim-045-hiding-and-detection.md` (the crossing-flip
-  reveal, D2)
+  reveal, D2), `docs/proposals/sim-048-sound-propagation.md` (the
+  footstep emission site, D6.1)
 - Tests: `tests/test_movement.cpp` (tag `[movement]`),
   `tests/test_attribute_modifiers.cpp` (the speed arithmetic and arrival
   timing),
@@ -245,6 +263,7 @@ is geometry, not speed, and stays a constant. See
   order this system runs first in — SIM-016),
   [navigation.md](navigation.md) (the routes movement consumes),
   [doors.md](doors.md) (the door layer crossings resolve against),
+  [sound.md](sound.md) (the footstep emission and the acoustic model),
   [characters.md](characters.md) (the position invariant movement writes
   through), [rooms.md](rooms.md) (the interiors legs are validated
   against), [world-state.md](world-state.md) (SIM-003 ownership),

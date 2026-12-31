@@ -2,11 +2,14 @@
 // kind (D2), the authored range table on Senses (D3), the parameterised
 // range calculation (D4) and the ThreatDetected recognition emission
 // (D8); SIM-045 added the concealment gate to detectSameRoom (a hidden
-// target is skipped — hearing untouched, SIM-048's orbit). See
-// perception.hpp for the observation pipeline, the capability
-// model (R1-R6) and the detection rules' contracts;
-// docs/proposals/sim-013-basic-perception.md and
-// docs/proposals/sim-040-threat-perception.md for the design rationale;
+// target is skipped — hearing untouched at the time); SIM-048 retired the
+// hearing rule (detectHearing) — the noise model replaced the entity-radius
+// rule, and kHearing records are now published by the sound module (sound.cpp)
+// like SIM-047's kMessage. See perception.hpp for the observation pipeline,
+// the capability model (R1-R6) and the detection rules' contracts;
+// docs/proposals/sim-013-basic-perception.md,
+// docs/proposals/sim-040-threat-perception.md and
+// docs/proposals/sim-048-sound-propagation.md for the design rationale;
 // docs/systems/perception.md for the system view.
 
 #include "barricade/world/perception.hpp"
@@ -49,7 +52,13 @@ ObservationRule ruleForKind(ObservationKind kind) noexcept {
     case ObservationKind::kSameRoom:
       return &detectSameRoom;
     case ObservationKind::kHearing:
-      return &detectHearing;
+      // SIM-048: the hearing rule retired — the noise model replaced the
+      // entity-radius rule (owner ruling Q-A). kHearing records are published
+      // directly by the sound module (sound.cpp's emitSound), never sampled by
+      // perception; the capability gate (Senses::has(kHearing)) is what the
+      // sound module reads. Null is the right answer — the SIM-047 kMessage
+      // precedent, generalised.
+      break;
     case ObservationKind::kMessage:
       // SIM-047: the one kind with no rule function — message records are
       // published directly by the communication pass (the sender's gated
@@ -244,67 +253,6 @@ std::vector<Observation> detectSameRoom(const WorldState &world,
   return out;
 }
 
-std::vector<Observation> detectHearing(const WorldState &world,
-                                       EntityId observer) {
-  std::vector<Observation> out;
-
-  // Existence first, fail-safe — the vision rule's shape: a missing or
-  // non-agent observer hears nothing; invalid tokens never reach geometry.
-  const AgentState *observerState = findAgent(world, observer);
-  if (observerState == nullptr) {
-    return out;
-  }
-
-  // SIM-040 D2/D5: the radius is the pure authored value — no attribute
-  // modulation (kStealthVisibilityWeight is a visibility term; awareness→
-  // hearing is unruled — recorded for the ticket that rules it). Fail-
-  // closed: rangeFor has already sanitised non-finite to 0, and a
-  // zero/absent radius (or a missing component) detects nothing — there
-  // is no default-wide ear.
-  const Senses *observerSenses = findSenses(world, observer);
-  const float radius =
-      observerSenses != nullptr
-          ? observerSenses->rangeFor(ObservationKind::kHearing)
-          : 0.0f;
-  if (radius <= 0.0f) {
-    return out;
-  }
-
-  // Targets from the observables seam (R1), ascending token order — the
-  // rule's output order is deterministic by construction.
-  for (const EntityId target : findObservables(world)) {
-    if (target == observer) {
-      continue; // Self-observation is a rule-level exclusion (R4).
-    }
-    const AgentState *targetState = findAgent(world, target);
-    if (targetState == nullptr) {
-      continue; // Defensive: the seam answers observable entities only.
-    }
-
-    // Same room: one id compare. M4 detection never crosses rooms —
-    // cross-room sound, attenuation and noise are SIM-048's.
-    if (targetState->room != observerState->room) {
-      continue;
-    }
-
-    // Radius gate: inclusive boundary, the same shape as the vision
-    // gate's — fail-closed on non-finite separation (seam-injected
-    // positions only; every public write path validates). No line-of-
-    // sight test: sound does not need a sightline (SIM-040 D2).
-    const float separation =
-        distance(observerState->position, targetState->position);
-    if (!std::isfinite(separation) || separation > radius) {
-      continue;
-    }
-
-    // Candidate record: geometry fields only; the system stamps time,
-    // confidence and reason before publishing (R5).
-    out.push_back(Observation{observer, target, targetState->room,
-                              targetState->position});
-  }
-  return out;
-}
-
 void updatePerception(WorldState &world) {
   auto &registry = world.entities().enttRegistry();
 
@@ -349,7 +297,11 @@ void updatePerception(WorldState &world) {
       }
       const ObservationRule rule = ruleForKind(kind);
       if (rule == nullptr) {
-        continue; // Unreachable for the wired enum; fail-safe.
+        // SIM-048: kHearing and kMessage are held-but-rule-less kinds —
+        // their records are published by their modules (sound.cpp /
+        // communication.cpp), never sampled here. The skip is the designed
+        // path for them; kCount's null is the fail-safe.
+        continue;
       }
       for (Observation candidate : rule(world, observer)) {
         const bool alreadyClaimed = std::find(observedThisStep.begin(),

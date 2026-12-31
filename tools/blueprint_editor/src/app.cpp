@@ -3429,7 +3429,7 @@ const char *observationKindName(ObservationKind kind) {
   case ObservationKind::kSameRoom:
     return "same room";
   case ObservationKind::kHearing:
-    return "hearing"; // SIM-040 D2: same-room hearing, no sightline needed.
+    return "hearing"; // SIM-048: noise-arrival hearing (sound module), not same-room radius.
   case ObservationKind::kCount:
     break; // Sentinel: never carried by a real observation.
   }
@@ -4536,7 +4536,7 @@ void drawThreatDefinitionsSection(AppState &state) {
                    100.0f, "%.1f");
   ImGui::Checkbox("Hearing", &state.threatDefinitionDraftHearing);
   ImGui::SetNextItemWidth(160.0f);
-  ImGui::DragFloat("Hearing range (m)",
+  ImGui::DragFloat("Hearing sensitivity",
                    &state.threatDefinitionDraftHearingRange, 0.5f, 0.0f,
                    100.0f, "%.1f");
 
@@ -5802,8 +5802,7 @@ void drawScenarioPanel(AppState &state) {
         if (!senses.empty()) {
           senses += " · ";
         }
-        senses += "hearing " + std::to_string(threat.senses.hearingRange) +
-                  "m";
+        senses += "hearing " + std::to_string(threat.senses.hearingRange);
       }
       ImGui::TextDisabled("    senses: %s",
                           senses.empty() ? "(none)" : senses.c_str());
@@ -7914,7 +7913,6 @@ void drawStatePanel(AppState &state) {
           senses += "hearing ";
           senses +=
               std::to_string(static_cast<double>(spec.senses.hearingRange));
-          senses += "m";
         }
         ImGui::TextWrapped("Senses: %s",
                            senses.empty() ? "(none)" : senses.c_str());

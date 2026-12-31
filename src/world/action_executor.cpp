@@ -39,6 +39,7 @@
 #include "barricade/world/psychology.hpp"     // accumulateFear (SIM-044)
 #include "barricade/world/random_service.hpp" // RandomStream::chance (SIM-044)
 #include "barricade/world/relationship.hpp"   // applyRelationshipDelta
+#include "barricade/world/sound.hpp"          // emitSound (SIM-048)
 #include "barricade/world/threat.hpp"
 #include "barricade/world/world_state.hpp"
 
@@ -443,6 +444,15 @@ AttackResolutionOutcome resolveAttack(WorldState &world, AgentId attacker,
   //     the world change precedes ActionCompleted). Misses publish too
   //     (hit = false, damage 0 — the attack resolved).
   world.events().publish(AttackResolved{attacker, target, hit, damage});
+  // SIM-048 D6.3: the swing is audible — kImpact at the attacker's
+  // position, hit OR miss (a miss is still a swing). The attacker is the
+  // source; the emission rides the same house order (the resolution's
+  // writes, the event, then the sound — before the caller's finishComplete).
+  if (const AgentState *attackerState = findAgent(world, attacker)) {
+    emitSound(world, SoundSpec{SoundCategory::kImpact, attacker,
+                               attackerState->room, attackerState->position,
+                               kImpactSoundRange});
+  }
   return AttackResolutionOutcome::kResolved;
 }
 
@@ -924,6 +934,18 @@ void ActionExecutor::tryCompleteTimed(WorldState &world,
       finishFailed(world, agent, record,
                    ActionFailureReason::kDoorTransitionRejected, bridgeToPlan);
       return;
+    }
+    // SIM-048 D6.2: the door creaks — kDoor at the actor's position/room,
+    // after the successful transition (the world change precedes the sound;
+    // a rejected transition above emitted nothing and returns — no
+    // transition, no creak). The actor is the source (a heard creak is a
+    // belief about the actor — what kInvestigate consumes). The door
+    // position (wall lerp) was considered and refused for v1: geometry work
+    // no consumer reads.
+    if (const AgentState *actorState = findAgent(world, agent)) {
+      emitSound(world, SoundSpec{SoundCategory::kDoor, agent,
+                                 actorState->room, actorState->position,
+                                 kDoorSoundRange});
     }
   }
   finishComplete(world, agent, record, bridgeToPlan);

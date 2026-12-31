@@ -82,6 +82,7 @@ add_library(barricade_core STATIC
   src/world/relationship.cpp
   src/world/room.cpp
   src/world/simulation.cpp
+  src/world/sound.cpp
   src/world/threat.cpp
   src/world/threat_objectives.cpp
   src/world/world_state.cpp

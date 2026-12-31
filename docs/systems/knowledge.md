@@ -38,8 +38,10 @@ Knowledge is **not a class** — it is a component and free functions over
   query (SIM-041): the observer's `kHearing`-reason observations within
   the retention window, in delivery order, copied by value. The log
   already tracked every delivery; this is the surface that makes the
-  hearing half of it consumable. See *Threat knowledge and disturbances*
-  below.
+  hearing half of it consumable. Since SIM-048 the query has its first
+  real producer: `kHearing` records are published by the sound module's
+  `emitSound`, not sampled by perception ([sound.md](sound.md)). See
+  *Threat knowledge and disturbances* below.
 
 ## The update path
 
@@ -74,6 +76,12 @@ Properties the path pins:
   keeps a seam-injected older record from rolling back a newer belief.
 - **The log records deliveries; the slot holds beliefs.** The log is
   exempt from the guard (history outlives belief); the slot is guarded.
+- **Records are data, never content-filtered (R4).** The handler keys a
+  slot for any record its observer names — including one naming a dead or
+  never-existed entity; staleness prunes the slot later. SIM-048's sound
+  records are the tolerance's first real consumers: an entity-less sound
+  publishes with the invalid sentinel as `observed`, and the slot it keys
+  is pruned by staleness like any other — no handler change (SIM-048 D5).
 
 ## Staleness
 
@@ -140,7 +148,10 @@ both agent kinds.
 
 **Disturbances.** A *disturbance* is the domain term (CONTEXT.md) for what
 a hearing observation means to the hearer: "something was heard at point
-P, at time T". The log already records every `kHearing` delivery; the
+P, at time T". Since SIM-048 the records carry the sound's room and
+position — *where it came from*, not where the hearer stands — and their
+producer is the sound module's `emitSound`, not perception (the log
+already records every `kHearing` delivery). The
 query that surfaces them is `recentHearings(world, observer, now[,
 window])` — every record whose `reason` is `kHearing` and whose age is at
 most the window, in delivery order, **copied by value** (the log is
@@ -148,9 +159,10 @@ append-only, but `push_back` can reallocate, so pointers into it would
 dangle). Freshness is the complement of the staleness rule: an age exactly
 equal to the window is still recent; a future-dated record passes (the
 fail-safe direction — belief held longer, never dropped early). The
-production window rides `kKnowledgeStaleDuration` (SIM-041 D3 — a
-dedicated disturbance window is SIM-048's ruling if the acoustic model
-needs one); the explicit-window overload is the test seam. The query is
+production window rides `kKnowledgeStaleDuration` — **SIM-048's Q-D
+ruling (2026-12-31): shared retention window, no split**; heard points age
+like every other fact, and the explicit-window overload stays the seam for
+the day heard points must age differently from seen ones. The query is
 kind-agnostic about the observer (an `EntityId`, the component-based
 shape of every knowledge query) and fail-safe: invalid, garbage, foreign,
 destroyed or component-less tokens answer the empty vector.
@@ -162,6 +174,14 @@ threat "tracks" a character exactly while its belief slot is fresh;
 SIM-042's pursue-vs-search discriminator composes `findKnownEntity` +
 `factIsStale` — the first-consumer rule's wait is over (SIM-041 D4: a
 convenience query is refused before its consumer; SIM-042 is it).
+**SIM-048 makes the producer side real**: the sound module's emitters
+fall silent when their source stops (a still agent emits no footstep —
+D9), so a hearing-driven belief stops refreshing on its own, ages and is
+pruned — the loss-of-track lifecycle now runs from *silence*, not only
+from death or distance. Hearing-driven pursuit becomes "follow the
+noise", and standing still becomes a real counter-play (SIM-048 D4's
+intended behaviour change, pinned); past the unobserved gap, SIM-045's
+`kSearchHidden` rule owns the case it previously could not.
 
 **Investigation is knowledge-layer** (SIM-041 D5, owner ruling): after a
 loss, the remembered position stays queryable within the window and the
@@ -200,9 +220,10 @@ M1 knowledge is deliberately small:
 - Confidence is **no longer constant, but only for one producer**: SIM-045
   gave the field its first grader — a search-discovery observation carries
   the clamped contest probability (the executor publishes it; this layer
-  installs it unchanged). The vision and hearing paths keep stamping 1.0;
-  attribute-driven grading of *those* paths stays SIM-030+'s reserved
-  territory.
+  installs it unchanged). The vision path and the sound module's hearing
+  records keep stamping 1.0 in v1 (SIM-048 D5's sanctioned fallback —
+  arrival-strength grading is a recorded refinement); attribute-driven
+  grading of *those* paths stays SIM-030+'s reserved territory.
 - No attribute-modulated staleness — the deferral above (SIM-036 D10);
   awareness → per-agent windows is a future ruling, not a silent gap.
 - `knownRooms` cumulative and never aged; the observation log unbounded.
@@ -212,10 +233,15 @@ M1 knowledge is deliberately small:
 - Threats attach their own `KnowledgeBase` from SIM-039 (the component is
   agent-level, `EntityId`-keyed — no schema change); SIM-041 builds on it,
   read-side only (*Threat knowledge and disturbances* above).
-- Disturbances are hearing observations — there are no entity-less
-  disturbances yet (`Observation.observed` is an `EntityId`); sounds with
-  no detected source are SIM-048's acoustic model, and the record-shape
-  revisit is recorded there (SIM-041 §6).
+- Entity-less disturbances **ship with SIM-048**: the sound module
+  publishes `kHearing` records whose `observed` may be the invalid
+  sentinel — a sound whose source was not detected — and the handler's
+  documented tolerance (R4, above) keys the slot that staleness prunes;
+  `recentHearings` carries the record regardless (*"the observed token
+  is never validated here"*). All four v1 emitters are entity-sourced;
+  the entity-less input stays supported for future producers (SIM-057's
+  hazards). The wider *Disturbance* sense (CONTEXT.md) is now shipped
+  (SIM-041 §6's record-shape revisit, resolved).
 - No per-definition memory policy (SIM-041 D6, owner ruling): retention
   and depth are uniform until a ticket rules otherwise.
 - The threat-AI consumer contract (SIM-041 D6): decision surfaces read
@@ -242,10 +268,13 @@ M1 knowledge is deliberately small:
 - Proposal and decisions: `docs/proposals/sim-014-character-knowledge.md`,
   `docs/proposals/sim-036-attribute-modifiers.md` (the deferred staleness
   seam, D10), `docs/proposals/sim-045-hiding-and-detection.md` (the
-  graded-confidence observation — the field's first grader)
+  graded-confidence observation — the field's first grader),
+  `docs/proposals/sim-048-sound-propagation.md` (the sound records, the
+  entity-less delivery — D5, the shared retention window — Q-D)
 - Tests: `tests/test_knowledge.cpp`
 - Related: `docs/systems/perception.md` (the observation channel this
-  subscribes to), `docs/systems/characters.md` (the authoritative location
+  subscribes to), `docs/systems/sound.md` (the first real producer of
+  `kHearing` records), `docs/systems/characters.md` (the authoritative location
   state belief is kept against), `docs/systems/objectives.md` (SIM-042 —
   the threat generation rules that consume this component's belief queries),
   `docs/systems/event-system.md` (the delivery model)

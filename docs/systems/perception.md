@@ -20,8 +20,11 @@ functions over `WorldState&` (the SIM-003 access contract; the
   implements it, and the `reason` stamped into the observation it produces.
   M1 ships one: `kSameRoom` (same-room vision). SIM-040 adds `kHearing`:
   same-room acoustic detection by radius, **no line-of-sight requirement**
-  — sound does not need a sightline. Declaration order is priority order
-  (R6): vision claims a target before hearing does.
+  — sound does not need a sightline. SIM-048 retires the `kHearing` rule
+  (owner ruling Q-A): hearing is now **noise-arrival detection**, and
+  `kHearing` records are published by the sound module (like SIM-047's
+  `kMessage`) — see [sound.md](sound.md). Declaration order is priority
+  order (R6): vision claims a target before hearing does.
 - `Senses` — the entt component holding an agent's kinds **and** the
   authored base range per kind (`ranges`, SIM-040). Attached by
   `spawnCharacter` with `{ kSameRoom }` and no range entries (the
@@ -43,9 +46,12 @@ functions over `WorldState&` (the SIM-003 access contract; the
 
 ## The detection rules
 
-Each kind is one free function taking the world state and the observer
-(`detectSameRoom`, `detectHearing`), read-only, fail-safe, deterministic.
-The `kSameRoom` chain, cheapest-first:
+Each kind with a rule is one free function taking the world state and the
+observer (`detectSameRoom`), read-only, fail-safe, deterministic. Since
+SIM-048 only `kSameRoom` has one: `ruleForKind` answers null for `kHearing`
+(retired — the sound module publishes those records, Q-A) and for
+`kMessage` (SIM-047's module-published precedent), and the loop skips
+rule-less kinds silently. The `kSameRoom` chain, cheapest-first:
 
 | Step | Rule |
 |---|---|
@@ -61,23 +67,39 @@ observables seam** — `findObservables` is untouched, the gate is
 per-target inside `detectSameRoom`. It is deterministic: the gate reads
 state, never rolls (the search contest's seeded roll lives in the action
 executor's resolution block —
-[action-execution.md](action-execution.md)). **Hearing is untouched**:
-`detectHearing` (perception.cpp:242) keeps the pure authored radius —
-concealment is **not** hearing-protection, and a concealed agent in
-hearing range is still heard. The noise half of stealth has no model
-(SIM-048's orbit — no noise model exists to gate); lighting (SIM-054)
+[action-execution.md](action-execution.md)). **Hearing is untouched by the
+gate** — and SIM-048 settled the acoustic side by ruling (D4):
+concealment does **not** muffle noise; hide's acoustic teeth come from
+**silence** (a concealed, motionless agent emits nothing), not from
+muffling. SIM-045's *"a concealed agent in hearing range is still heard"*
+survives in substance — a concealed *moving* agent's footsteps are still
+heard (stealth-modulated, [sound.md](sound.md)). Lighting (SIM-054)
 and object interaction (SIM-055) will feed the same gate without rework.
 
-The `kHearing` chain (SIM-040) is the same minus the sightline, with the
-radius as the pure authored value:
+The `kHearing` chain (SIM-040) **retired with SIM-048** (owner ruling
+Q-A): `detectHearing` is removed from the public API, and hearing is now
+**noise-arrival detection** — the sound module ([sound.md](sound.md))
+propagates sounds through the built topology and publishes `kHearing`
+records to the entities holding the sense. What remains of hearing on this
+surface:
 
-| Step | Rule |
-|---|---|
-| Existence | observer resolves through `findAgent`; its radius is `Senses::rangeFor(kHearing)` — absent/zero/non-finite → empty result (no default-wide ear) |
-| Not self | rule-level exclusion |
-| Same room | one `RoomId` compare — cross-room sound is SIM-048's |
-| Radius | Euclidean distance ≤ the authored radius (inclusive; non-finite separation fails closed) |
-| *(no line-of-sight test)* | sound does not need a sightline — a wall around a corner does not muffle a room |
+- **The capability gate**: `Senses::has(kHearing)` is what the sound
+  module reads; the listener set is exactly the entities holding `Senses`
+  with `kHearing` (today: threats — characters are vision-only). The
+  perception loop skips the rule-less kind without warning or crash.
+- **The authored radius is re-documented as listener sensitivity**
+  (SIM-040 D5's reserved landing): `rangeFor(kHearing)` over
+  `kDefaultHearingRange` scales the sound's budget — a listener whose
+  radius equals the anchor hears exactly `range`; a 2×-radius listener
+  hears 2× farther. `rangeFor`'s fail-closed posture (absent/zero/
+  non-finite → 0 → hears nothing) is unchanged — *no default-wide ear*.
+  `ThreatSenses`' authoring API is unchanged; only `hearingRange`'s
+  documented meaning shifted (threat.hpp).
+- **The no-LOS posture is inherited verbatim**: the acoustic model spends
+  the budget on straight-line distance within rooms — *a wall around a
+  corner does not muffle a room* — and walls block only where there is no
+  doorway (rooms connect acoustically exactly where the navigation graph
+  connects them).
 
 The range bound is the **one shared detection calculation** (SIM-036 D6,
 parameterised by SIM-040):
@@ -91,8 +113,11 @@ resolves once per observer, the target's stealth per target, both through
 pre-SIM-036 behaviour); both fractions pass through
 `attributeFractionNormalised` so a non-finite input can never fail the
 gate open. At neutral/neutral the function returns the base bit-for-bit.
-Hearing's radius is **not** attribute-modulated (no audibility policy
-exists yet — SIM-048's orbit).
+Hearing's authored radius is **not** run through `effectiveRangeFrom`:
+SIM-048 reinterprets it as listener sensitivity over `kDefaultHearingRange`
+(above), and awareness → sensitivity remains a recorded seam (SIM-040 D5's
+deferred remainder, SIM-063's tuning pass). Stealth's noise half did land
+— on *emitted* footstep range, in the sound module (D4), not here.
 
 Same-room does not imply visible: rooms may be concave, and in a U-shaped
 room a wall corner stands between occupants. The LOS test closes that gap —
@@ -125,11 +150,16 @@ for each observer:
 
 Properties the loop pins:
 
-- **First kind wins (R6).** Per step, at most one observation per
-  (observer, target) pair, claimed by the earliest kind in enum
-  declaration order. Priority is implicit in enum order — appending a kind
-  gives it the lowest priority; reordering is a priority change, a
-  deliberate act.
+- **First kind wins (R6) — narrowed by SIM-048.** Per step, at most one
+  observation per (observer, target) pair *within the perception loop's
+  run*, claimed by the earliest kind in enum declaration order. Priority
+  is implicit in enum order — appending a kind gives it the lowest
+  priority; reordering is a priority change, a deliberate act. The dedup
+  is scoped to the loop: sound records (SIM-048) and message records
+  (SIM-047) publish outside it, so a vision record and a sound record for
+  the same (observer, observed) pair can coexist in one step — harmless
+  (same belief slot, last-wins by time; `recentHearings` filters by
+  reason), recorded rather than deduped cross-module.
 - **The system stamps; rules return candidates (R5).** Rules fill the
   geometry fields; time, confidence and reason are stamped at publication,
   so published records are always fully stamped and rules cannot drift.
@@ -154,13 +184,18 @@ perception — then discarded. An agent that is not listening at resolution
 time loses the observation forever — the bus is a notification channel, not
 a store.
 
-The channel stays **one** channel: SIM-045's search discovery rides it
-unchanged — the action executor publishes an `ObservationMade` for the
-found contender (reason `kSameRoom`, **confidence = the clamped contest
-probability** — the field's first grader;
-[action-execution.md](action-execution.md)), and the same belief handler
-installs it. Detection rules remain the vision path's only publisher; the
-executor's record is a discovery, not a detection.
+The channel stays **one** channel, and its publishers multiplied without
+the schema changing: SIM-045's search discovery rides it unchanged — the
+action executor publishes an `ObservationMade` for the found contender
+(reason `kSameRoom`, **confidence = the clamped contest probability** — the
+field's first grader; [action-execution.md](action-execution.md)); SIM-047's
+share pass publishes message records mid-phase (reason `kMessage`, the
+first module-published kind); and SIM-048's sound module publishes
+hearing records (reason `kHearing` — module-published like `kMessage`;
+[sound.md](sound.md)). The same belief handler installs all of them. The
+detection rules remain the vision path's only publisher; the executor's
+record is a discovery, and the sound module's records are noise arrivals —
+not detections by this system.
 
 `ThreatDetected` (SIM-040) has its emitter: beside each published
 `ObservationMade`, when the observer resolves through `ThreatState` and
@@ -188,34 +223,43 @@ pinned by a two-run comparison test.
 
 ## Boundaries
 
-Perception is deliberately small — M1's list, updated by SIM-040:
+Perception is deliberately small — M1's list, updated by SIM-040, with
+the sound half resolved by SIM-048:
 
 - No knowledge storage, ageing or staleness — SIM-014 (delivered).
 - Threats and definition-authored senses — SIM-039/040 (delivered: the
   `ThreatSenses` mapping, `kHearing`, the range table; the observables
   seam and the kind-enum shape were the interfaces they reused).
-- No cross-room detection of any kind — sight and sound both stop at the
-  room boundary; cross-room sight, sound propagation, attenuation and
-  noise are SIM-048/054/055 (`kHearing` is the hook the acoustic model
-  replaces internals of). No lighting, no object occlusion.
-- No attribute modulation of hearing — no audibility policy exists yet
-  (SIM-040 D5).
+- No cross-room **sight** — detection stops at the room boundary;
+  cross-room sound propagation, attenuation and noise **landed with
+  SIM-048** (the noise model replaced the radius rule wholesale —
+  [sound.md](sound.md); `kHearing`'s hook was replaced, and hearing now
+  crosses rooms through doors). No lighting, no object occlusion (SIM-054/055).
+- Attribute modulation of hearing is **partial by design**: the authored
+  radius scales the heard budget as listener sensitivity (SIM-048 D4), but
+  awareness → sensitivity remains a recorded seam (SIM-040 D5's deferred
+  remainder, SIM-063's tuning pass).
 - No target selection or pursuit — SIM-015+ (SIM-041/042/043 for threats).
 - Confidence is **no longer constant, but the vision path is still
   flat**: `Observation.confidence` has its first grader — SIM-045's
   search contest (a successful discovery stamps the clamped contest
   probability; the executor publishes the record, not this system). The
-  vision and hearing rules here keep stamping `1.0f`
-  (`kDefaultObservationConfidence` — perception.hpp:220): their gates
-  are deterministic, and attribute-driven grading of *those* paths
-  stays SIM-030+'s reserved territory.
-- Hearing stays **un-gated by concealment** (SIM-045): `detectHearing`
-  is untouched — the noise half of stealth is a recorded change-map
-  entry, not shipped behaviour. Hiding is not hearing-protection; a
-  concealed agent in hearing range is still heard.
-- No noise model — M1 detection is visual and same-room only; stealth's
-  noise half waits for the ticket that introduces sound (SIM-036's
-  change-map entry, still recorded-not-built under SIM-048). Lighting
+  vision rule here keeps stamping `1.0f`
+  (`kDefaultObservationConfidence` — perception.hpp): its gate is
+  deterministic, and attribute-driven grading of *that* path stays
+  SIM-030+'s reserved territory. The sound module's `kHearing` records
+  also stamp flat `kDefaultObservationConfidence` in v1 (SIM-048 D5's
+  sanctioned fallback; arrival-strength grading is a recorded
+  refinement).
+- Hearing is **un-gated by concealment, by ruling** (SIM-045's seam,
+  closed by SIM-048 D4): concealment does not muffle noise — hide's
+  acoustic teeth come from **silence** (a concealed, motionless agent
+  emits nothing), not from muffling; a concealed *moving* agent's
+  footsteps are still heard (stealth-modulated).
+- The **noise model ships** (SIM-048 — the ticket SIM-036's change-map
+  entry waited for): stealth's noise half landed on emitted footstep
+  range; what stays out is recorded in [sound.md](sound.md)'s boundaries
+  (body noise D9, wall transmission, travel time, sound → fear). Lighting
   (SIM-054) and object interaction (SIM-055) will feed the same
   concealment gate without rework.
 
@@ -228,12 +272,15 @@ ticket's (resolved: [turn-resolution.md](turn-resolution.md)).
 - Proposal and decisions: `docs/proposals/sim-013-basic-perception.md`,
   `docs/proposals/sim-036-attribute-modifiers.md` (the detection range,
   D6), `docs/proposals/sim-045-hiding-and-detection.md` (the
-  concealment gate, D3; the search contest's roll, D5)
+  concealment gate, D3; the search contest's roll, D5),
+  `docs/proposals/sim-048-sound-propagation.md` (the hearing-rule
+  retirement and the noise model, D4/Q-A)
 - Tests: `tests/test_perception.cpp`,
   `tests/test_attribute_modifiers.cpp` (the range arithmetic and gate —
   both suites pass **unmodified** with the concealment gate in place:
   the non-hidden path is bit-identical, SIM-045 D3's pin)
-- Related: `docs/systems/movement.md` (the precedent system),
+- Related: [sound.md](sound.md) (the noise model that replaced the
+  hearing rule), `docs/systems/movement.md` (the precedent system),
   `docs/systems/characters.md` (the observables `findAgent` resolves),
   `docs/systems/event-system.md` (the delivery model),
   `docs/systems/doors.md` (why doors are absent from M1 detection),
