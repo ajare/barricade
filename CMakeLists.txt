@@ -63,6 +63,7 @@ add_library(barricade_core STATIC
   src/world/decision_diagnostics.cpp
   src/world/environment.cpp
   src/world/goap_planner.cpp
+  src/world/communication.cpp
   src/world/knowledge.cpp
   src/world/movement.cpp
   src/world/navigation.cpp

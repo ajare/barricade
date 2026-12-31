@@ -383,6 +383,69 @@ sound whose source was not detected — belongs to SIM-048's acoustic model
 and is not shipped.
 _Avoid_: clue, alarm
 
+### Communication
+
+**Communication**:
+The two-channel exchange between agents (SIM-047): **information** — a
+knowledge transfer that installs belief and never becomes an objective —
+and **requests** — proposals other characters consider. Communication
+never commands: the receiver's own pipeline decides what to do with what
+it learns and what it is asked. Characters only in v1; same-room reach;
+one silent delivery mode.
+_Avoid_: signal (the acoustic model's term, SIM-048), command
+
+**Information**:
+The knowledge-transfer channel of communication (SIM-047): a gated,
+per-turn share pass over nearby agents that installs belief into
+receivers' **knowledge** through the single install path — the sender
+recorded as source, the message time as the belief's timestamp.
+Information is never an objective, never an action, and never commands
+the receiver; trust shapes who speaks (the **share gate**), not how much
+is believed.
+_Avoid_: message (the sender's content item), objective
+
+**Request**:
+The proposal channel of communication (SIM-047): a broadcast proposal —
+`kRequestHelp` only in v1 — that enters nearby receivers' objective
+evaluation as a live proposal (SIM-021's collection), where consideration
+is scoring, acceptance is a won **selection decision**, and refusal is a
+lost comparison with a recorded reason. A request is never a command, the
+requester holds no objective for it, and its lifetime is the premise
+check: published once while the premise holds, swept when the premise
+resolves or the requester dies, re-published on a fresh episode.
+_Avoid_: order (the player-intent instruction), objective
+
+**Share gate**:
+The sender's per-recipient decision in the information channel (SIM-047):
+*will this sender share this content with this receiver?* A small
+data-driven predicate over the **relationship** with the receiver (a
+hostility ceiling), content valence against the sender's psychology (bad
+news withheld from a panicked sender), and readability — fail-closed: an
+unreadable input withholds. Every evaluation is recorded in **decision
+diagnostics**, shares and withholds alike.
+_Avoid_: receiver-side filter (the gate is the sender's)
+
+**Message**:
+The sender's shareable content item (SIM-047): kind, sender, subject,
+and the room/position the sender's belief places the subject in. An
+admitted message installs into the receiver's knowledge as a belief with
+the sender as source; the content kind drives the sender's gate and the
+fear nudge and does not ride the belief record.
+_Avoid_: observation (the perception record — the message rides the same
+channel with reason `kMessage`)
+
+**Novelty gate**:
+The stateless, system-level anti-noise bound of the share pass (SIM-047):
+an entity belief shares only when the receiver's belief about the
+subject does not already carry the sender's content — a different room
+or position (a stationary subject shares once; a moved subject re-shares
+because a new position IS new information). A condition report carries
+no per-receiver bound: it rides the request's publication turn, once per
+need episode. It ends the re-share loop without any per-agent
+communication state — a system dedup, not a decision, so its skips
+record nothing.
+_Avoid_: share gate (the character-level decision)
+
 ### Time
 
 **Turn**:

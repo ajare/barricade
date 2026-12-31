@@ -86,6 +86,16 @@ void DiagnosticsStore::appendActionFailed(CharacterId agent, SimTimePoint time,
   appendRecord(std::move(rec));
 }
 
+void DiagnosticsStore::appendShare(CharacterId agent, SimTimePoint time,
+                                   ShareRecord record) {
+  DiagnosticRecord rec;
+  rec.agent = agent;
+  rec.time = time;
+  rec.kind = DiagnosticKind::kShare;
+  rec.share = std::move(record);
+  appendRecord(std::move(rec));
+}
+
 const DiagnosticRecord *DiagnosticsStore::latest(CharacterId agent)
     const noexcept {
   const auto it = byAgent_.find(agent);

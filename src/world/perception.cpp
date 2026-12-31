@@ -50,6 +50,11 @@ ObservationRule ruleForKind(ObservationKind kind) noexcept {
       return &detectSameRoom;
     case ObservationKind::kHearing:
       return &detectHearing;
+    case ObservationKind::kMessage:
+      // SIM-047: the one kind with no rule function — message records are
+      // published directly by the communication pass (the sender's gated
+      // beliefs), never sampled by perception. Null is the right answer.
+      break;
     case ObservationKind::kCount:
       break; // Sentinel: never a real kind; fall through to the null answer.
   }
@@ -359,6 +364,9 @@ void updatePerception(WorldState &world) {
         candidate.time = world.now();
         candidate.confidence = kDefaultObservationConfidence;
         candidate.reason = kind;
+        // SIM-047: the provenance stamp — a perception record comes from
+        // the observer itself (the message path stamps the sender).
+        candidate.source = observer;
         observedThisStep.push_back(candidate.observed);
         world.events().publish(ObservationMade{candidate});
 

@@ -206,6 +206,10 @@ struct Formatter {
            lookup(names.agents, e.target.raw()) + " found=" + (e.found ? "true" : "false") +
            " outcome=" + std::to_string(static_cast<int>(e.outcome)) + "}";
   }
+  std::string operator()(const RequestProposed &e) const {
+    return "RequestProposed{" + lookup(names.agents, e.requester.raw()) +
+           " kind=" + std::to_string(static_cast<int>(e.kind)) + "}";
+  }
 };
 
 }  // namespace

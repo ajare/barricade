@@ -5,7 +5,10 @@
 
 #include "barricade/world/objective_candidates.hpp"
 
+#include "barricade/world/character.hpp"
+#include "barricade/world/communication.hpp"
 #include "barricade/world/objective_instance.hpp"
+#include "barricade/world/physical_condition.hpp"
 #include "barricade/world/world_state.hpp"
 
 #include <optional>
@@ -126,6 +129,67 @@ CollectionResult collectObjectiveCandidatesDetailed(const WorldState &world,
       } else {
         result.excludedGenerated.push_back(
             ExcludedGenerated{candidate, CollectionFilterReason::kPremiseFails});
+      }
+    }
+  }
+
+  // The requested half (SIM-047): pending external proposals — live
+  // proposals whose premises still hold (D8), broadcast to the nearby
+  // (owner ruling Q2). The source is the world's pending-request store;
+  // the candidates land in the same live-proposals vector (CONTEXT.md's
+  // collection contract: "active holdings plus live proposals whose
+  // premises still hold" — generated candidates and external proposals
+  // are both live proposals), in store append order. The filters: the
+  // requester is another live character, in the agent's room (D9's
+  // same-room reach), whose request premise still holds (the v1
+  // kRequestHelp premise: the requester's condition still fails the
+  // shipped action-feasibility rule). A failed premise is recorded
+  // exactly as the pool's (kPremiseFails — the proposal's premise no
+  // longer holds); the provenance is the kCount sentinel — an external
+  // proposal is not a generation-rule candidate (owner ruling Q1: the
+  // request surface is not a rule-table row), and rulePremiseHolds is
+  // never called on it (its premise is checked here, against the
+  // requester's current state).
+  const AgentState *selfState = findAgent(world, agent);
+  if (selfState != nullptr) {
+    for (const RequestProposal &proposal : world.pendingRequests().all()) {
+      if (proposal.requester == EntityId(agent)) {
+        continue; // Self: a help request is never its own candidate.
+      }
+      // The candidate's shape, built once per proposal (the definition
+      // and priority ride the request kind's table row — requestRuleFor
+      // is the bounds-safe read: a corrupted store answers the first
+      // row, never an out-of-range index).
+      const RequestRule &rule = requestRuleFor(proposal.kind);
+      ObjectiveCandidate candidate;
+      candidate.definition = rule.definition;
+      candidate.target = EntityTarget{proposal.requester};
+      candidate.priority = rule.priority;
+      candidate.rule = GenerationRuleId::kCount; // external provenance
+
+      bool admitted = true;
+      if (findCharacter(world, CharacterId(proposal.requester.raw())) ==
+          nullptr) {
+        admitted = false; // Requester destroyed or invalid: dead proposal.
+      } else {
+        const AgentState *requesterState = findAgent(world, proposal.requester);
+        if (requesterState == nullptr ||
+            requesterState->room != selfState->room) {
+          admitted = false; // Not live or not nearby (D9).
+        } else {
+          if (!conditionIndicatesNeed(
+                  findPhysicalCondition(world, proposal.requester))) {
+            admitted = false; // The premise resolved: the request no
+                              // longer holds.
+          }
+        }
+      }
+      if (admitted) {
+        set.generated.push_back(candidate);
+      } else {
+        result.excludedGenerated.push_back(
+            ExcludedGenerated{candidate,
+                              CollectionFilterReason::kPremiseFails});
       }
     }
   }

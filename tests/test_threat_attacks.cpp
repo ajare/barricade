@@ -2178,8 +2178,8 @@ TEST_CASE("Threat attacks: the event catalog — AttackResolved in the "
   static_assert(kVariantIndex<AttackResolved> <
                     std::variant_size_v<AnyEvent>,
                 "AttackResolved must be an AnyEvent alternative");
-  static_assert(std::variant_size_v<AnyEvent> == 31,
-                "the catalog grew 30 → 31 with SearchResolved (SIM-045)");
+  static_assert(std::variant_size_v<AnyEvent> == 32,
+                "the catalog grew 31 → 32 with RequestProposed (SIM-047)");
 
   // The stream order (the D2 composition): the resolution's writes
   // (the condition, the producers) precede AttackResolved, which

@@ -391,6 +391,24 @@ constexpr bool conditionPermitsAction(const PhysicalCondition *condition,
   return condition != nullptr && conditionPermitsAction(*condition, kind);
 }
 
+/// \brief True iff the condition indicates the body is **in need**
+/// (SIM-047's v1 premise): health below \c kMinHealthForAction or fatigue
+/// at or above \c kMaxFatigueForAction — the action-feasibility rule's
+/// own terms, read kind-agnostically.
+///
+/// The premise behind a character's \c kCondition share item and its
+/// \c kRequestHelp proposal (communication.hpp): the same two numbers
+/// \c conditionPermitsAction gates on, stated as "the body is below the
+/// feasibility thresholds" rather than per action kind. Fail-closed on a
+/// missing component (a body that cannot be resolved cannot be proven
+/// able — the house posture).
+constexpr bool
+conditionIndicatesNeed(const PhysicalCondition *condition) noexcept {
+  return condition != nullptr &&
+         (condition->get(PhysicalDimension::kHealth) < kMinHealthForAction ||
+          condition->get(PhysicalDimension::kFatigue) >= kMaxFatigueForAction);
+}
+
 // ---------------------------------------------------------------------------
 // The per-kind effect table — what actions do to the body
 // ---------------------------------------------------------------------------

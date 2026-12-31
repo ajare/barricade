@@ -188,6 +188,13 @@ struct KnownEntity {
   RoomId lastKnownRoom;     ///< The room the observation placed them in.
   SimTimePoint lastObserved; ///< The observation's time: the snapshot instant.
   float confidence = kDefaultObservationConfidence; ///< From the latest observation (1.0f in M1).
+  EntityId source{}; ///< Who the belief came from (SIM-047): copied from
+                     ///< the record's \c Observation::source — the sender
+                     ///< for message-derived beliefs, the observer for
+                     ///< perception-derived ones. The invalid default marks
+                     ///< an unstamped hand-built record; provenance is
+                     ///< informational, never a gate (SIM-047 D5: trust
+                     ///< shapes who speaks, not how much is believed).
 };
 
 /// \brief One agent's knowledge: an entt component attached at spawn,

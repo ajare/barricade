@@ -593,7 +593,7 @@ void resolveSearch(WorldState &world, AgentId searcher) {
       world.events().publish(ObservationMade{Observation{
           searcher, contender, contenderState->room,
           contenderState->position, world.now(), chance,
-          ObservationKind::kSameRoom}});
+          ObservationKind::kSameRoom, searcher}});
     }
     // The raw() domain exit (the resolveAttack precedent): the seam's
     // EntityId re-tags into the executor's AgentId domain for the

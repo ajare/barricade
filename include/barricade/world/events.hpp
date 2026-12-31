@@ -39,6 +39,7 @@
 #include "barricade/core/ids.hpp"
 #include "barricade/core/vec2.hpp"
 #include "barricade/world/action.hpp"
+#include "barricade/world/communication.hpp"
 #include "barricade/world/movement.hpp"
 #include "barricade/world/objective_instance.hpp"
 #include "barricade/world/objective_selection.hpp"
@@ -490,6 +491,23 @@ struct SearchResolved {
   SearchOutcomeReason outcome; ///< How the search resolved.
 };
 
+/// \brief A request was published (SIM-047).
+///
+/// The request channel's publication event: the sender-side record of a
+/// \c RequestProposal entering the world's pending store, broadcast to the
+/// nearby (owner ruling Q2 — the receiver set is resolved at collection
+/// time, not frozen here; the nearby agents are whoever shares the
+/// requester's room when collection reads the proposal). Published once
+/// per proposal — the pending store's requester dedup is what keeps an
+/// injured sender from re-publishing every turn (D7). The consideration
+/// side publishes nothing of its own: acceptance/refusal ride SIM-023's
+/// selection-decision event (D11).
+struct RequestProposed {
+  EntityId requester; ///< Who published the request.
+  RequestKind kind{}; ///< What it asks for.
+  SimTimePoint time{}; ///< When (the world clock at publication).
+};
+
 /// \brief True iff \c T is one of the \c AnyEvent alternatives.
 ///
 /// Explicit specialisations per event type (fail-closed: a type without a
@@ -534,6 +552,8 @@ template <> inline constexpr bool kIsAnyEventAlternative<AttackResolved> =
     true;
 template <> inline constexpr bool kIsAnyEventAlternative<SearchResolved> =
     true;
+template <> inline constexpr bool kIsAnyEventAlternative<RequestProposed> =
+    true;
 
 /// \brief The closed union of all event types.
 ///
@@ -553,6 +573,6 @@ using AnyEvent = std::variant<EntityCreated, EntityDestroyed, CharacterMoved,
                               PlanFailed, PlanReplanned,
                               PhysicalConditionChanged, PsychologyChanged,
                               RelationshipChanged, AttackResolved,
-                              SearchResolved>;
+                              SearchResolved, RequestProposed>;
 
 } // namespace barricade

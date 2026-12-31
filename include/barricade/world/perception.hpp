@@ -112,6 +112,18 @@ enum class ObservationKind {
             ///< model (cross-room, attenuation and noise are SIM-048's);
             ///< the radius is the pure authored value (no attribute
             ///< modulation — SIM-040 D5).
+  kMessage, ///< A communication delivery (SIM-047): the record rode the
+             ///< observation channel from another agent, not from a
+             ///< detection capability. The one kind with **no rule
+             ///< function** — the communication module stamps and publishes
+             ///< it (the SIM-045 non-perception-producer precedent,
+             ///< generalised: the executor's search discovery already
+             ///< published kSameRoom records; a message record is the
+             ///< second). No \c Senses configuration ever holds it, so the
+             ///< perception system never iterates it, and \c ruleForKind's
+             ///< fail-safe null answer covers a hypothetical dispatch.
+             ///< \c source carries the sender (the observer is the receiver
+             ///< the record installs into).
   kCount,    ///< Sentinel: the number of real kinds. Never possessed, never
              ///< evaluated — keeps kAllObservationKinds' completeness
              ///< compile-checked.
@@ -127,7 +139,8 @@ enum class ObservationKind {
 /// static_assert makes a forgotten entry a compile error, not a silent
 /// no-op.
 inline constexpr ObservationKind kAllObservationKinds[] = {
-    ObservationKind::kSameRoom, ObservationKind::kHearing};
+    ObservationKind::kSameRoom, ObservationKind::kHearing,
+    ObservationKind::kMessage};
 
 static_assert(
     std::size(kAllObservationKinds) ==
@@ -253,6 +266,13 @@ struct Observation {
                                                     ///< in M1, D3).
   ObservationKind reason{}; ///< Which capability admitted it (R2; stamped
                             ///< by the system, R5).
+  EntityId source{}; ///< Who the record came from (SIM-047): the sender
+                     ///< for message-derived records (reason \c kMessage);
+                     ///< the observer itself for perception-derived records
+                     ///< (the perception and executor paths stamp it). An
+                     ///< unstamped default (hand-built records in tests)
+                     ///< installs as the invalid token — the field is
+                     ///< informational provenance, never a gate.
 };
 
 /// \brief An agent's perception capabilities (R3).

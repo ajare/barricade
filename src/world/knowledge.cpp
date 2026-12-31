@@ -98,6 +98,7 @@ void installKnowledge(WorldState &world) {
         known.lastKnownRoom = obs.room;
         known.lastObserved = obs.time;
         known.confidence = obs.confidence;
+        known.source = obs.source; // SIM-047: provenance rides the record.
         kb->knownRooms.insert(obs.room);
       });
 

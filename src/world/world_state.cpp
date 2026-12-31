@@ -70,6 +70,14 @@ const ObjectiveCandidatePool &WorldState::candidatePool() const noexcept {
   return candidatePool_;
 }
 
+PendingRequestStore &WorldState::pendingRequests() noexcept {
+  return pendingRequests_;
+}
+
+const PendingRequestStore &WorldState::pendingRequests() const noexcept {
+  return pendingRequests_;
+}
+
 Environment &WorldState::environment() noexcept { return environment_; }
 
 const Environment &WorldState::environment() const noexcept {

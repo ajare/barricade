@@ -3732,6 +3732,40 @@ const char *diagnosticKindName(DiagnosticKind kind) {
       return "interrupted";
     case DiagnosticKind::kActionFailed:
       return "action failed";
+    case DiagnosticKind::kShare:
+      return "share";
+  }
+  return "unknown"; // Fail-closed.
+}
+
+/// \brief The information channel's content kind name (SIM-047) —
+/// communication.hpp's closed vocabulary, the same fail-closed posture.
+const char *contentKindName(ContentKind kind) {
+  switch (kind) {
+    case ContentKind::kSighting:
+      return "sighting";
+    case ContentKind::kDanger:
+      return "danger";
+    case ContentKind::kCondition:
+      return "condition";
+    case ContentKind::kCount:
+      break; // Sentinel: never a real kind.
+  }
+  return "unknown"; // Fail-closed.
+}
+
+/// \brief The share gate's withhold reason name (SIM-047) — the same
+/// fail-closed posture.
+const char *shareWithholdReasonName(ShareWithholdReason reason) {
+  switch (reason) {
+    case ShareWithholdReason::kNone:
+      return "admitted";
+    case ShareWithholdReason::kHostile:
+      return "hostile";
+    case ShareWithholdReason::kPanicked:
+      return "panicked";
+    case ShareWithholdReason::kUnreadable:
+      return "unreadable";
   }
   return "unknown"; // Fail-closed.
 }
@@ -3890,6 +3924,12 @@ std::string objectiveIdText(ObjectiveId id) {
 /// \brief An \c ActionId as a short display token (\c #<raw>) - the same
 /// shape as \c objectiveIdText, for the outcome records' action field.
 std::string actionIdText(ActionId id) {
+  return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
+}
+
+/// \brief An \c EntityId as a short display token (\c #<raw>) - the same
+/// shape, for the share records' subject/receiver fields (SIM-047).
+std::string entityIdText(EntityId id) {
   return "#" + std::to_string(static_cast<unsigned long long>(id.raw()));
 }
 
@@ -7416,6 +7456,18 @@ void drawDecisionPanel(AppState &state) {
                             actionFailureReasonName(failed.reason));
       };
 
+      auto drawShareDetail = [](const ShareRecord &share) {
+        ImGui::TextDisabled("content: %s", contentKindName(share.content));
+        ImGui::TextDisabled("subject: %s", entityIdText(share.subject).c_str());
+        ImGui::TextDisabled("receiver: %s",
+                            entityIdText(share.receiver).c_str());
+        ImGui::TextDisabled("%s", share.admitted ? "admitted" : "withheld");
+        if (!share.admitted) {
+          ImGui::TextDisabled("reason: %s",
+                              shareWithholdReasonName(share.reason));
+        }
+      };
+
       // One row per record, newest-first (the snapshot's own order). The
       // row's label carries the record's identity - agent-scoped by the
       // PushID below, then time, kind and the one-line summary - so imgui's
@@ -7484,6 +7536,21 @@ void drawDecisionPanel(AppState &state) {
               label += actionIdText(record.actionFailed->action);
             }
             break;
+          case DiagnosticKind::kShare:
+            if (record.share.has_value()) {
+              label += " · ";
+              label += contentKindName(record.share->content);
+              label += record.share->admitted ? " · shared" : " · withheld";
+              if (!record.share->admitted) {
+                label += ": ";
+                label += shareWithholdReasonName(record.share->reason);
+              }
+              label += " · subject ";
+              label += entityIdText(record.share->subject);
+              label += " · receiver ";
+              label += entityIdText(record.share->receiver);
+            }
+            break;
         }
         // SIM-087: every kind with its payload engaged expands into its
         // flat detail; a breached record - the kind/payload invariant says
@@ -7542,6 +7609,15 @@ void drawDecisionPanel(AppState &state) {
               expanded = ImGui::TreeNodeEx(label.c_str());
               if (expanded) {
                 drawActionFailedDetail(*record.actionFailed);
+                ImGui::TreePop();
+              }
+            }
+            break;
+          case DiagnosticKind::kShare:
+            if (record.share.has_value()) {
+              expanded = ImGui::TreeNodeEx(label.c_str());
+              if (expanded) {
+                drawShareDetail(*record.share);
                 ImGui::TreePop();
               }
             }

@@ -7,6 +7,7 @@
 #include "barricade/world/simulation.hpp"
 
 #include "barricade/world/action_executor.hpp"
+#include "barricade/world/communication.hpp"
 #include "barricade/world/decision_loop.hpp"
 #include "barricade/world/knowledge.hpp"
 #include "barricade/world/movement.hpp"
@@ -78,7 +79,17 @@ void installSimulationSystems(Scheduler &scheduler) {
   //    leaks into the same turn's reads and processing order grants no
   //    advantage (the fairness argument extends — simulation.hpp).
   scheduler.addSystem(updateGroupFear);
-  // 8. Generation eighth (SIM-020): the first producer — self-generated
+  // 8. Communication eighth (SIM-047): the information share pass and
+  //    the request publication — a snapshot system in SIM-034's shape.
+  //    Runs after this turn's belief installation (resolveObservations)
+  //    and the fear passes, and before generation: it reads the finalized
+  //    beliefs, and the message-derived beliefs it installs (the pass
+  //    resolves its own ObservationMade deliveries — the D2 cascade bound,
+  //    one pass per turn) feed generation and the decision loop later in
+  //    the same turn. Ascending token order; no randomness consumed; the
+  //    fairness argument extends unchanged.
+  scheduler.addSystem(updateCommunication);
+  // 9. Generation ninth (SIM-020): the first producer — self-generated
   //    objectives. Reads each agent's own state, own fresh beliefs and own
   //    holdings only; writes only to the generating agent's set and the
   //    world's candidate pool; ascending token order. Runs after the belief
@@ -90,18 +101,18 @@ void installSimulationSystems(Scheduler &scheduler) {
   // two, so the registration names the world-wide form explicitly.
   scheduler.addSystem(
       [](WorldState &world) { generatePersonalObjectives(world); });
-  // 9. Threat generation ninth (SIM-042): the threat half of the producer
+  // 10. Threat generation tenth (SIM-042): the threat half of the producer
   //    — every live threat proposes, dedups and commits (or pools) its
   //    self-generated objectives, ascending token order, after the
   //    world-wide personal run. Reads each threat's own definition, own
   //    state, own fresh beliefs and own holdings only; writes only to that
   //    threat's set and its own pool entry (the scoped reset — never the
   //    whole pool). SIM-043 ships the threat decision chain, so committed
-  //    threat objectives are no longer inert: the decision loop (system 10)
-  //    selects, plans and reconciles them through the same agent-scoped
-  //    chain as characters.
+  //    threat objectives are no longer inert: the decision loop (system
+  //    11) selects, plans and reconciles them through the same
+  //    agent-scoped chain as characters.
   scheduler.addSystem(generateThreatObjectives);
-  // 10. Decision loop tenth (SIM-028): the integration — the per-agent unit
+  // 11. Decision loop eleventh (SIM-028): the integration — the per-agent unit
   //    of work (selection + reconciliation) that connects the whole M2
   //    decision pipeline. It runs last in phase 4 so it reads the turn's
   //    finalized facts (positions, door states and movement outcomes after

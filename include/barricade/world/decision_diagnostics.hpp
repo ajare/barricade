@@ -103,6 +103,7 @@
 #include "barricade/core/time.hpp"
 
 #include "barricade/world/action.hpp"
+#include "barricade/world/communication.hpp"
 #include "barricade/world/objective_candidates.hpp"
 #include "barricade/world/objective_scoring.hpp"
 #include "barricade/world/objective_selection.hpp"
@@ -144,6 +145,11 @@ enum class DiagnosticKind {
                        ///< the planner's reason (D6).
   kActionInterrupted,  ///< \c ActionInterrupted delivered (D6).
   kActionFailed,       ///< \c ActionFailed delivered (D6).
+  kShare,              ///< A communication share evaluation (SIM-047):
+                       ///< admitted or withheld, with the gate's reason —
+                       ///< the share pass's why-log record (owner ruling
+                       ///< Q3: withholds are diagnostics-only, never bus
+                       ///< events).
 };
 
 // ---------------------------------------------------------------------------
@@ -447,6 +453,33 @@ static_assert(std::is_aggregate_v<ActionFailedRecord>,
               "data, copied from the event payload — no constructor, no "
               "behaviour");
 
+/// \brief One communication share evaluation (SIM-047) — the share
+/// pass's why-log record.
+///
+/// Every gate evaluation the pass records: admitted **and** withheld
+/// (owner ruling Q3 — the withhold is what makes "why didn't anyone warn
+/// anyone?" traceable; the admit's world effect is the receiver's
+/// installed belief and the published record, the diagnostics entry is
+/// the sender-side record of the decision). The sender is the record's
+/// agent (the store is per-agent, the evaluation was the sender's);
+/// \c subject is the believed entity (for \c kCondition, the sender
+/// itself); \c admitted distinguishes the two outcomes; \c reason is the
+/// gate's withhold reason (kNone on the admit path).
+struct ShareRecord {
+  ContentKind content = ContentKind::kSighting; ///< What was considered.
+  EntityId subject{};                           ///< The believed entity.
+  EntityId receiver{};                          ///< Who it was considered for.
+  bool admitted = false;                        ///< Gate outcome.
+  ShareWithholdReason reason = ShareWithholdReason::kNone; ///< Why withheld.
+};
+
+static_assert(std::is_trivially_copyable_v<ShareRecord>,
+              "ShareRecord must be a plain value: records are copied into "
+              "the ring by value");
+static_assert(std::is_aggregate_v<ShareRecord>,
+              "ShareRecord must be a pure aggregate: every field is data, "
+              "supplied by the share pass — no constructor, no behaviour");
+
 // ---------------------------------------------------------------------------
 // The record
 // ---------------------------------------------------------------------------
@@ -474,6 +507,7 @@ struct DiagnosticRecord {
   std::optional<PlanFailureRecord> planFailure;
   std::optional<ActionInterruptRecord> actionInterrupted;
   std::optional<ActionFailedRecord> actionFailed;
+  std::optional<ShareRecord> share;
 };
 
 static_assert(std::is_aggregate_v<DiagnosticRecord>,
@@ -557,6 +591,10 @@ public:
   /// phase-5 delivery).
   void appendActionFailed(CharacterId agent, SimTimePoint time,
                           ActionFailedRecord record);
+
+  /// \brief Append a share evaluation record (SIM-047: admitted or
+  /// withheld — the share pass's why-log).
+  void appendShare(CharacterId agent, SimTimePoint time, ShareRecord record);
 
   // -- The query surface (const, non-throwing) -----------------------------
 

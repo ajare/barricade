@@ -75,6 +75,7 @@
 #include "barricade/world/action_executor.hpp"
 #include "barricade/world/blueprint.hpp"
 #include "barricade/world/character.hpp"
+#include "barricade/world/communication.hpp"
 #include "barricade/world/decision_diagnostics.hpp"
 #include "barricade/world/environment.hpp"
 #include "barricade/world/event_bus.hpp"
@@ -196,6 +197,17 @@ public:
   ObjectiveCandidatePool &candidatePool() noexcept;
   const ObjectiveCandidatePool &candidatePool() const noexcept;
 
+  /// \brief The world's pending communication requests (SIM-047).
+  ///
+  /// The request channel's bounded store: published \c RequestProposal
+  /// values awaiting consideration. SIM-021's collection reads it (the
+  /// live-proposal source, D8); the share pass is the only publisher.
+  /// Write-only with respect to the decision pipeline's internals (the
+  /// \c diagnostics() posture): nothing but collection and the pass
+  /// touches it. See communication.hpp.
+  PendingRequestStore &pendingRequests() noexcept;
+  const PendingRequestStore &pendingRequests() const noexcept;
+
   /// \brief The world's environment runtime (walls, room/door runtime
   /// forms, the navigation graph).
   ///
@@ -279,6 +291,10 @@ private:
                     ///< write-only with respect to the simulation).
   ObjectiveCandidatePool
       candidatePool_; ///< Generated-but-uncommitted candidates (SIM-020).
+  PendingRequestStore
+      pendingRequests_; ///< Pending communication requests (SIM-047):
+                        ///< bounded, append-order, write-only with respect
+                        ///< to the decision pipeline.
   Environment environment_; ///< Runtime environment; compiled from blueprint_.
   EventBus events_;      ///< Typed event queue + subscriptions (SIM-005).
   RandomService random_; ///< Master seed + random streams (SIM-006).

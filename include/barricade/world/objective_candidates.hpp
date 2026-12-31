@@ -82,8 +82,9 @@ class WorldState; ///< Free functions below take it by reference only.
 ///
 /// The ticket's "set of objectives eligible for evaluation", assembled from
 /// SIM-019 §5.1's pair — \c findSet (held, eligibility-filtered) plus \c
-/// findGeneratedCandidates (unaccepted) — and filtered (§3.3 of the
-/// proposal):
+/// findGeneratedCandidates (unaccepted) — extended by SIM-047's external-
+/// proposal source (the pending request store, walked after the generated
+/// half) — and filtered (§3.3 of the proposal):
 ///
 /// - \c held: eligible (\c kActive — SIM-019 D9) **and** world-valid
 ///   (\c checkObjectiveValidity == \c kValid), in slot order (primary, then
@@ -91,10 +92,15 @@ class WorldState; ///< Free functions below take it by reference only.
 ///   determinism facts). Invalid held entries are **excluded** here and
 ///   **ended** by \c sweepInvalidObjectives (D3: exclude, not mark — the
 ///   sweep's \c ObjectiveAbandoned events are the record channel).
-/// - \c generated: unaccepted pool candidates whose premise still holds
-///   (\c rulePremiseHolds), in the pool's production order. Stale-premise
-///   exclusions are silent by design — the pool is a per-turn hand-off
-///   (SIM-020 D3), so an excluded candidate is invisible next turn anyway.
+/// - \c generated: live candidates whose premise still holds, from the
+///   pool's production order and then from the external-proposal source
+///   (SIM-047's pending requests — \c collectObjectiveCandidatesDetailed
+///   walks \c PendingRequestStore after the generated half; the candidate
+///   carries the request kind's table row and \c GenerationRuleId::kCount
+///   as its provenance marker, and the requester's current state is its
+///   premise check). Stale-premise exclusions are silent by design for
+///   the pool half — the pool is a per-turn hand-off (SIM-020 D3), so an
+///   excluded candidate is invisible next turn anyway.
 ///
 /// **A value snapshot, self-contained.** The vectors copy: held entries are
 /// \c ObjectiveEntry copies (id, instance, priority, slot — everything
@@ -120,7 +126,9 @@ struct ObjectiveCandidateSet {
   std::vector<ObjectiveEntry> held;        ///< Eligible ∧ world-valid,
                                            ///< slot order (primary first).
   std::vector<ObjectiveCandidate> generated; ///< Premise holds, pool
-                                             ///< production order.
+                                             ///< production order, then
+                                             ///< SIM-047's pending requests
+                                             ///< (rule = kCount).
 };
 
 static_assert(std::is_aggregate_v<ObjectiveCandidateSet>,

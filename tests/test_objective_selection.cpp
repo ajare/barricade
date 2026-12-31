@@ -69,9 +69,10 @@ static_assert(std::is_trivially_copyable_v<SelectionDecision>,
               "SelectionDecision must be a plain value: decisions are "
               "compared and digested by value (AC4)");
 static_assert(
-    std::variant_size_v<AnyEvent> == 31u,
-    "the event catalog grew by exactly one (SearchResolved, SIM-045) on "
-    "top of AttackResolved (SIM-044), RelationshipChanged (SIM-035), "
+    std::variant_size_v<AnyEvent> == 32u,
+    "the event catalog grew by exactly one (RequestProposed, SIM-047) on "
+    "top of SearchResolved (SIM-045), AttackResolved (SIM-044), "
+    "RelationshipChanged (SIM-035), "
     "PsychologyChanged (SIM-033), PhysicalConditionChanged (SIM-032), "
     "the action lifecycle endings (SIM-027) and the plan lifecycle six "
     "(SIM-026) — the three-place change is deliberate and counted");
